@@ -104,6 +104,22 @@ pub struct OverlayState {
     pub shared: Arc<Mutex<OverlayShared>>,
 }
 
+/// Decide whether the Explorer overlay should appear for the given selection.
+///
+/// By default (`normal_file_popup == false`), the overlay appears only for:
+/// - a single supported archive file, OR
+/// - 2 or more selected items (multi-select).
+#[must_use]
+pub fn should_show_overlay_for_paths(paths: &[PathBuf], normal_file_popup: bool) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    if normal_file_popup || paths.len() >= 2 {
+        return true;
+    }
+    paths.len() == 1 && !paths[0].is_dir() && FormatId::from_path(&paths[0]).is_some()
+}
+
 impl OverlayState {
     #[must_use]
     pub fn new(
@@ -151,10 +167,7 @@ impl OverlayState {
             self.hide();
             return;
         }
-        let all_archives = paths
-            .iter()
-            .all(|p| p.is_file() && FormatId::from_path(p).is_some());
-        if !all_archives && !settings.normal_file_popup {
+        if !should_show_overlay_for_paths(&paths, settings.normal_file_popup) {
             self.hide();
             return;
         }
@@ -654,5 +667,39 @@ fn paint_radial_vector_icon(painter: &Painter, c: Pos2, kind: RadialKind, col: C
                 painter.circle_filled(c + Vec2::new(dx, 0.0), 1.8, col);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_filter_only_shows_archives_or_multi_select_by_default() {
+        assert!(!should_show_overlay_for_paths(&[], false));
+        assert!(!should_show_overlay_for_paths(
+            &[PathBuf::from("notes.txt")],
+            false
+        ));
+        assert!(!should_show_overlay_for_paths(
+            &[std::env::temp_dir()],
+            false
+        ));
+        assert!(should_show_overlay_for_paths(
+            &[PathBuf::from("bundle.zip")],
+            false
+        ));
+        assert!(should_show_overlay_for_paths(
+            &[PathBuf::from("bundle.mpch")],
+            false
+        ));
+        assert!(should_show_overlay_for_paths(
+            &[PathBuf::from("a.txt"), PathBuf::from("b.txt")],
+            false
+        ));
+        assert!(should_show_overlay_for_paths(
+            &[PathBuf::from("notes.txt")],
+            true
+        ));
     }
 }

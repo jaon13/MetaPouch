@@ -68,10 +68,12 @@ impl JellyMood {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetaPouchSettings {
+    pub schema_version: u32,
     pub mood: JellyMood,
     pub dark_mode: bool,
     pub assistant_enabled: bool,
     pub normal_file_popup: bool,
+    pub mpch_file_assoc: bool,
     pub dup_check: bool,
     pub metapy_pocket: bool,
     pub clean_compress: bool,
@@ -82,10 +84,12 @@ pub struct MetaPouchSettings {
 impl Default for MetaPouchSettings {
     fn default() -> Self {
         Self {
+            schema_version: 2,
             mood: JellyMood::Blush,
             dark_mode: true,
             assistant_enabled: true,
-            normal_file_popup: true,
+            normal_file_popup: false,
+            mpch_file_assoc: true,
             dup_check: true,
             metapy_pocket: true,
             clean_compress: true,
@@ -148,7 +152,18 @@ impl MetaPouchSettings {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str::<Self>(&raw).unwrap_or_default()
+        let saved_version = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("schema_version").and_then(serde_json::Value::as_u64))
+            .unwrap_or(0);
+        let mut settings = serde_json::from_str::<Self>(&raw).unwrap_or_default();
+        if saved_version < 2 {
+            // Migrate legacy default where `normal_file_popup` was unintentionally ON.
+            settings.normal_file_popup = false;
+            settings.mpch_file_assoc = true;
+            settings.schema_version = 2;
+        }
+        settings
     }
 
     fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -217,10 +232,12 @@ mod tests {
         let path = dir.join("settings.json");
 
         let custom = MetaPouchSettings {
+            schema_version: 2,
             mood: JellyMood::Azure,
             dark_mode: false,
             assistant_enabled: true,
-            normal_file_popup: false,
+            normal_file_popup: true,
+            mpch_file_assoc: false,
             dup_check: true,
             metapy_pocket: false,
             clean_compress: true,
@@ -233,11 +250,19 @@ mod tests {
         let loaded = MetaPouchSettings::load_from(&path);
         assert_eq!(loaded, custom);
 
+        // Legacy settings without schema_version migrate `normal_file_popup` to false
+        assert!(std::fs::write(&path, r#"{"mood":"Blush","normal_file_popup":true}"#).is_ok());
+        let migrated = MetaPouchSettings::load_from(&path);
+        assert_eq!(migrated.schema_version, 2);
+        assert!(!migrated.normal_file_popup);
+        assert!(migrated.mpch_file_assoc);
+
         // Partial JSON keeps defaults for unspecified fields
         assert!(std::fs::write(&path, r#"{"mood":"Aurora"}"#).is_ok());
         let partial = MetaPouchSettings::load_from(&path);
         assert_eq!(partial.mood, JellyMood::Aurora);
         assert!(partial.dark_mode);
+        assert!(!partial.normal_file_popup);
         assert!(partial.metapy_pocket);
         assert!(!partial.mcp_ai_enabled);
 

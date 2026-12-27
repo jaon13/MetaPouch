@@ -7,6 +7,7 @@ mod app;
 mod assistant;
 mod components;
 mod fonts;
+mod icon_gen;
 mod settings;
 mod theme;
 mod worker;
@@ -42,6 +43,47 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if args.iter().any(|a| a == "--register-mpch") {
+        return match assistant::register_mpch_association() {
+            Ok(()) => {
+                println!("registered .mpch association and icons");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("register-mpch failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if args.iter().any(|a| a == "--unregister-mpch") {
+        return match assistant::unregister_mpch_association() {
+            Ok(()) => {
+                println!("unregistered .mpch association");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("unregister-mpch failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--export-icon-previews")
+        && let Some(dir) = args.get(pos + 1)
+    {
+        return match icon_gen::export_icon_previews(std::path::Path::new(dir)) {
+            Ok(()) => {
+                println!("exported icon previews to {dir}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("export-icon-previews failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let demo_mode = args.iter().any(|a| a == "--demo");
     let tray_mode = args.iter().any(|a| a == "--tray" || a == "--assistant");
     let test_overlay = args.iter().any(|a| a == "--test-overlay");
@@ -59,6 +101,16 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| PathBuf::from("sample_archive.zip"))
     });
 
+    // Prevent duplicate processes: forward open path or wake the existing window instead.
+    let _instance_guard = if test_overlay {
+        None
+    } else {
+        match assistant::acquire_single_instance(initial_archive.as_deref(), tray_mode) {
+            Some(guard) => Some(guard),
+            None => return ExitCode::SUCCESS,
+        }
+    };
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MetaPouch")
@@ -66,6 +118,7 @@ fn main() -> ExitCode {
             .with_resizable(true)
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([840.0, 560.0])
+            .with_icon(std::sync::Arc::new(icon_gen::app_window_icon()))
             .with_drag_and_drop(true),
         ..Default::default()
     };

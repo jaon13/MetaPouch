@@ -2,13 +2,16 @@
 //! fullscreen suppression check, and system tray icon (`Shell_NotifyIconW`).
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::Sender;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
+    POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
@@ -20,29 +23,35 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, IServiceProvider,
 };
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RegCreateKeyW, RegDeleteTreeW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
     IFolderView, IShellBrowser, IShellItemArray, IShellWindows, IWebBrowserApp, NIF_ICON,
     NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, SID_STopLevelBrowser,
-    SIGDN_FILESYSPATH, SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH, Shell_NotifyIconW,
-    ShellWindows,
+    QUNS_RUNNING_D3D_FULL_SCREEN, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
+    SHQueryUserNotificationState, SID_STopLevelBrowser, SIGDN_FILESYSPATH, SVGIO_SELECTION,
+    SWC_DESKTOP, SWFO_NEEDDISPATCH, Shell_NotifyIconW, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EVENT_OBJECT_FOCUS,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EVENT_OBJECT_FOCUS,
     EVENT_OBJECT_SELECTIONWITHIN, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPSTART,
     FindWindowExW, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, IDI_APPLICATION,
-    KillTimer, LWA_COLORKEY, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    PostMessageW, PostThreadMessageW, RegisterClassExW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HICON, HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, KillTimer, LR_LOADFROMFILE, LWA_COLORKEY,
+    LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
+    PostThreadMessageW, RegisterClassExW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_USER,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{Interface, PCWSTR, VARIANT, w};
 
@@ -51,6 +60,8 @@ use super::AssistantEvent;
 const WM_TRAYICON: u32 = WM_USER + 41;
 const WM_REFRESH_STATE: u32 = WM_USER + 42;
 const WM_CLEAR_SELECTION: u32 = WM_USER + 43;
+const WM_SHOW_MAIN: u32 = WM_USER + 44;
+const COPYDATA_OPEN_PATH: usize = 0x4D50_4348;
 const TRAY_ICON_ID: u32 = 1;
 const TIMER_DEBOUNCE_ID: usize = 7;
 const TIMER_POLL_ID: usize = 8;
@@ -61,6 +72,73 @@ const ID_TRAY_OPEN: usize = 1001;
 const ID_TRAY_TOGGLE: usize = 1002;
 const ID_TRAY_QUIT: usize = 1003;
 
+/// RAII handle keeping the process-wide single-instance mutex alive.
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            // SAFETY: `self.handle` was returned by `CreateMutexW` and is closed exactly once.
+            drop(unsafe { CloseHandle(self.handle) });
+        }
+    }
+}
+
+/// Ensure only one `metapouch-gui` process runs at a time.
+///
+/// If another instance is already running, wakes it (or forwards `open_path` via `WM_COPYDATA`)
+/// and returns `None` so this duplicate process can exit immediately.
+pub fn acquire_single_instance(
+    open_path: Option<&Path>,
+    tray_only: bool,
+) -> Option<SingleInstanceGuard> {
+    // SAFETY: Creates/opens a named per-session mutex with static NUL-terminated UTF-16 name.
+    let Ok(handle) =
+        (unsafe { CreateMutexW(None, false, w!("Local\\MetaPouch_SingleInstance_v1")) })
+    else {
+        return None;
+    };
+    // SAFETY: Called immediately after `CreateMutexW` on the same thread.
+    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if already_exists {
+        // SAFETY: Looks up the existing instance's hidden message window by class name.
+        if let Ok(hwnd) = unsafe { FindWindowW(w!("MetaPouchAssistantMsgWin"), PCWSTR::null()) }
+            && !hwnd.is_invalid()
+        {
+            if let Some(path) = open_path {
+                let wide: Vec<u16> = path
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let cds = COPYDATASTRUCT {
+                    dwData: COPYDATA_OPEN_PATH,
+                    cbData: (wide.len() * std::mem::size_of::<u16>()) as u32,
+                    lpData: wide.as_ptr().cast_mut().cast(),
+                };
+                // SAFETY: `cds` and `wide` stay alive on the stack throughout synchronous `SendMessageW`.
+                let _sent = unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_COPYDATA,
+                        WPARAM(0),
+                        LPARAM(&raw const cds as isize),
+                    )
+                };
+            } else if !tray_only {
+                // SAFETY: Posts wake message to the existing instance's message window.
+                drop(unsafe { PostMessageW(hwnd, WM_SHOW_MAIN, WPARAM(0), LPARAM(0)) });
+            }
+        }
+        // SAFETY: Closes duplicate mutex handle before returning `None`.
+        drop(unsafe { CloseHandle(handle) });
+        return None;
+    }
+    Some(SingleInstanceGuard { handle })
+}
+
 struct HookRuntime {
     tx: Sender<AssistantEvent>,
     ctx: egui::Context,
@@ -69,6 +147,8 @@ struct HookRuntime {
     hwnd: HWND,
     own_pid: u32,
     last_paths: Vec<PathBuf>,
+    last_fg_hwnd: isize,
+    last_folder_key: String,
     timer_active: bool,
 }
 
@@ -119,6 +199,8 @@ impl Drop for WinEventGuard {
 struct TrayGuard {
     hwnd: HWND,
     added: bool,
+    hicon: HICON,
+    owns_icon: bool,
 }
 
 impl Drop for TrayGuard {
@@ -133,6 +215,12 @@ impl Drop for TrayGuard {
             // SAFETY: `nid` is fully initialized with matching `cbSize`, valid `hwnd`, and tray icon ID.
             let _deleted = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
             self.added = false;
+        }
+        if self.owns_icon && !self.hicon.is_invalid() {
+            // SAFETY: `self.hicon` was loaded from file via `LoadImageW` and is destroyed once.
+            drop(unsafe { DestroyIcon(self.hicon) });
+            self.hicon = HICON::default();
+            self.owns_icon = false;
         }
     }
 }
@@ -254,6 +342,187 @@ pub fn apply_main_window_chrome(title: &str) -> bool {
     true
 }
 
+/// Park the main window off-screen as a hidden toolwindow (no taskbar/Alt-Tab entry)
+/// without calling `SW_HIDE` permanently, so `eframe` keeps rendering the Explorer overlay.
+pub fn park_main_window_to_tray(title: &str) -> Option<(i32, i32, i32, i32)> {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) }) else {
+        return None;
+    };
+    if hwnd.is_invalid() {
+        return None;
+    }
+
+    let mut rect = RECT::default();
+    // SAFETY: Queries current outer window rectangle into valid stack variable `rect`.
+    let saved = if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() && rect.left > -20_000 {
+        Some((
+            rect.left,
+            rect.top,
+            (rect.right - rect.left).max(840),
+            (rect.bottom - rect.top).max(560),
+        ))
+    } else {
+        None
+    };
+
+    // Hide briefly before toggling taskbar-related extended styles so Windows updates the taskbar.
+    // SAFETY: Standard Win32 style transition on our own top-level window.
+    unsafe {
+        let _was_visible = ShowWindow(hwnd, SW_HIDE).as_bool();
+        drop(SetWindowPos(
+            hwnd,
+            HWND::default(),
+            -32_000,
+            -32_000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        ));
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let desired = (cur & !(WS_EX_APPWINDOW.0 as isize))
+            | (WS_EX_TOOLWINDOW.0 as isize)
+            | (WS_EX_NOACTIVATE.0 as isize);
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+        let _shown = ShowWindow(hwnd, SW_SHOWNOACTIVATE).as_bool();
+    }
+    saved
+}
+
+/// Restore the main window from off-screen tray park back onto the desktop and taskbar.
+pub fn unpark_main_window_from_tray(title: &str, saved: Option<(i32, i32, i32, i32)>) -> bool {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) }) else {
+        return false;
+    };
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let (x, y, w, h) = saved.unwrap_or((120, 90, 1120, 720));
+    // SAFETY: Restores extended window styles, position, visibility, and foreground focus on our HWND.
+    unsafe {
+        let _was_visible = ShowWindow(hwnd, SW_HIDE).as_bool();
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let desired = (cur & !((WS_EX_TOOLWINDOW.0 as isize) | (WS_EX_NOACTIVATE.0 as isize)))
+            | (WS_EX_APPWINDOW.0 as isize);
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+        drop(SetWindowPos(
+            hwnd,
+            HWND::default(),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_FRAMECHANGED,
+        ));
+        let _shown = ShowWindow(hwnd, SW_SHOW).as_bool();
+        let _focused = SetForegroundWindow(hwnd).as_bool();
+    }
+    apply_main_window_chrome(title)
+}
+
+/// Register `.mpch` file association and custom Metapy pouch icon under `HKCU\Software\Classes`
+/// (no administrator privileges required) and notify Explorer to refresh icons immediately.
+pub fn register_mpch_association() -> Result<(), String> {
+    let (app_ico, mpch_ico) =
+        crate::icon_gen::ensure_icon_files().ok_or_else(|| "아이콘 파일 생성 실패".to_owned())?;
+    let exe = std::env::current_exe().map_err(|e| format!("실행 경로 조회 실패: {e}"))?;
+
+    let mpch_icon_val = format!("{},0", mpch_ico.display());
+    let app_icon_val = format!("{},0", app_ico.display());
+    let cmd_val = format!("\"{}\" \"%1\"", exe.display());
+
+    reg_set_sz(r"Software\Classes\.mpch", None, "MetaPouch.Archive")?;
+    reg_set_sz(
+        r"Software\Classes\.mpch",
+        Some("Content Type"),
+        "application/x-metapouch",
+    )?;
+    reg_set_sz(
+        r"Software\Classes\MetaPouch.Archive",
+        None,
+        "MetaPouch 압축 파일",
+    )?;
+    reg_set_sz(
+        r"Software\Classes\MetaPouch.Archive\DefaultIcon",
+        None,
+        &mpch_icon_val,
+    )?;
+    reg_set_sz(
+        r"Software\Classes\MetaPouch.Archive\shell\open",
+        None,
+        "MetaPouch로 열기",
+    )?;
+    reg_set_sz(
+        r"Software\Classes\MetaPouch.Archive\shell\open",
+        Some("Icon"),
+        &app_icon_val,
+    )?;
+    reg_set_sz(
+        r"Software\Classes\MetaPouch.Archive\shell\open\command",
+        None,
+        &cmd_val,
+    )?;
+
+    // SAFETY: Notifies Windows Shell that file-type associations and icons changed.
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+    Ok(())
+}
+
+/// Remove `.mpch` file association keys created under `HKCU\Software\Classes`.
+pub fn unregister_mpch_association() -> Result<(), String> {
+    reg_delete_tree(r"Software\Classes\.mpch");
+    reg_delete_tree(r"Software\Classes\MetaPouch.Archive");
+    // SAFETY: Notifies Windows Shell to refresh Explorer icon cache.
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+    Ok(())
+}
+
+fn reg_set_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Option<Vec<u16>> =
+        value_name.map(|s| s.encode_utf16().chain(std::iter::once(0)).collect());
+    let data_w: Vec<u16> = data.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `data_w` is an aligned, initialized slice of `u16` reinterpreted as bytes for `REG_SZ`.
+    let data_bytes = unsafe {
+        std::slice::from_raw_parts(
+            data_w.as_ptr().cast::<u8>(),
+            data_w.len() * std::mem::size_of::<u16>(),
+        )
+    };
+    let mut hkey = Default::default();
+    // SAFETY: Creates/opens a key under `HKEY_CURRENT_USER` using a NUL-terminated UTF-16 subkey.
+    let status = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()), &mut hkey) };
+    if status.is_err() {
+        return Err(format!("레지스트리 키 생성 실패: {subkey} ({status:?})"));
+    }
+    let name_ptr = val_w
+        .as_ref()
+        .map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
+    // SAFETY: Writes a NUL-terminated UTF-16 `REG_SZ` value and closes the handle.
+    let set_status = unsafe { RegSetValueExW(hkey, name_ptr, 0, REG_SZ, Some(data_bytes)) };
+    // SAFETY: Closes the key returned by `RegCreateKeyW`.
+    let _close_err = unsafe { windows::Win32::System::Registry::RegCloseKey(hkey) };
+    if set_status.is_err() {
+        return Err(format!(
+            "레지스트리 값 쓰기 실패: {subkey} ({set_status:?})"
+        ));
+    }
+    Ok(())
+}
+
+fn reg_delete_tree(subkey: &str) {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Deletes our app-owned subkey under `HKEY_CURRENT_USER` if present.
+    let _status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr())) };
+}
+
 fn run_assistant_loop(
     tx: Sender<AssistantEvent>,
     ctx: egui::Context,
@@ -267,10 +536,12 @@ fn run_assistant_loop(
     };
     let _win_guard = WindowGuard { hwnd };
 
-    let tray_added = add_tray_icon(hwnd);
+    let (tray_added, tray_hicon, tray_owns_icon) = add_tray_icon(hwnd);
     let _tray_guard = TrayGuard {
         hwnd,
         added: tray_added,
+        hicon: tray_hicon,
+        owns_icon: tray_owns_icon,
     };
 
     HOOK_STATE.with(|cell| {
@@ -282,6 +553,8 @@ fn run_assistant_loop(
             hwnd,
             own_pid: std::process::id(),
             last_paths: Vec::new(),
+            last_fg_hwnd: 0,
+            last_folder_key: String::new(),
             timer_active: false,
         });
     });
@@ -369,11 +642,19 @@ fn create_message_window() -> Option<HWND> {
     if hwnd.is_invalid() { None } else { Some(hwnd) }
 }
 
-fn add_tray_icon(hwnd: HWND) -> bool {
-    // SAFETY: Loading the built-in `IDI_APPLICATION` icon has no ownership leak risk.
-    let Ok(hicon) = (unsafe { LoadIconW(None, IDI_APPLICATION) }) else {
-        return false;
-    };
+fn add_tray_icon(hwnd: HWND) -> (bool, HICON, bool) {
+    let mut owns_icon = false;
+    let hicon = load_metapy_tray_icon()
+        .inspect(|_| {
+            owns_icon = true;
+        })
+        // SAFETY: Loading the built-in `IDI_APPLICATION` icon has no ownership leak risk.
+        .or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION) }.ok())
+        .unwrap_or_default();
+    if hicon.is_invalid() {
+        return (false, HICON::default(), false);
+    }
+
     let mut tip = [0u16; 128];
     let text = "MetaPouch — 매타피 어시스턴트 (우클릭: 메뉴/종료)";
     for (dst, ch) in tip.iter_mut().zip(text.encode_utf16()) {
@@ -394,7 +675,38 @@ fn add_tray_icon(hwnd: HWND) -> bool {
         ..Default::default()
     };
     // SAFETY: `nid` is initialized with valid `cbSize`, `hwnd`, icon, callback message, and UTF-16 tip.
-    unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool()
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
+    (added, hicon, owns_icon)
+}
+
+fn load_metapy_tray_icon() -> Option<HICON> {
+    let (app_ico, _mpch_ico) = crate::icon_gen::ensure_icon_files()?;
+    let wide: Vec<u16> = app_ico
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `GetSystemMetrics` has no preconditions and returns small icon pixel dimensions.
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    // SAFETY: Same as above.
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path; returned handle is owned and freed in `TrayGuard::drop`.
+    let handle = unsafe {
+        LoadImageW(
+            None,
+            PCWSTR(wide.as_ptr()),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_LOADFROMFILE,
+        )
+    }
+    .ok()?;
+    if handle.is_invalid() {
+        None
+    } else {
+        Some(HICON(handle.0))
+    }
 }
 
 fn install_win_event_hooks() -> Vec<HWINEVENTHOOK> {
@@ -537,6 +849,43 @@ unsafe extern "system" fn wnd_proc(
             let cmd = wparam.0 & 0xFFFF;
             handle_tray_command(cmd);
             LRESULT(0)
+        }
+        WM_SHOW_MAIN => {
+            HOOK_STATE.with(|cell| {
+                if let Ok(borrow) = cell.try_borrow()
+                    && let Some(rt) = borrow.as_ref()
+                {
+                    emit_event(rt, AssistantEvent::TrayOpenMain);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_COPYDATA => {
+            if lparam.0 != 0 {
+                // SAFETY: Valid only during synchronous `WM_COPYDATA` dispatch from `acquire_single_instance`.
+                let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+                if cds.dwData == COPYDATA_OPEN_PATH && !cds.lpData.is_null() && cds.cbData >= 2 {
+                    let units = (cds.cbData as usize) / std::mem::size_of::<u16>();
+                    // SAFETY: Caller guarantees `lpData` points to `units` readable `u16` code units.
+                    let slice =
+                        unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u16>(), units) };
+                    let trimmed = slice.split(|&u| u == 0).next().unwrap_or(slice);
+                    let path_str = String::from_utf16_lossy(trimmed);
+                    if !path_str.is_empty() {
+                        HOOK_STATE.with(|cell| {
+                            if let Ok(borrow) = cell.try_borrow()
+                                && let Some(rt) = borrow.as_ref()
+                            {
+                                emit_event(
+                                    rt,
+                                    AssistantEvent::OpenExternalPath(PathBuf::from(path_str)),
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+            LRESULT(1)
         }
         WM_DESTROY => LRESULT(0),
         // SAFETY: Delegates all unhandled window messages to the default Win32 window proc.
@@ -688,17 +1037,30 @@ fn poll_explorer_selection(rt: &mut HookRuntime) {
     }
 
     let class = window_class_name(fg);
-    let paths = if class == "CabinetWClass" || class == "ExploreWClass" {
-        query_explorer_selected_paths(fg)
+    let fg_raw = fg.0 as isize;
+    let (folder_key, paths) = if class == "CabinetWClass" || class == "ExploreWClass" {
+        query_explorer_context(fg)
     } else if class == "Progman" || class == "WorkerW" {
-        query_desktop_selected_paths()
+        ("desktop".to_owned(), query_desktop_selected_paths())
     } else {
+        rt.last_fg_hwnd = 0;
+        rt.last_folder_key.clear();
         if !rt.last_paths.is_empty() {
             rt.last_paths.clear();
             emit_event(rt, AssistantEvent::SelectionCleared);
         }
         return;
     };
+
+    // Entering a folder, switching tabs, or just focusing Explorer often carries a default
+    // item selection. Sync it silently as the baseline so no popup fires automatically.
+    if fg_raw != rt.last_fg_hwnd || folder_key != rt.last_folder_key {
+        rt.last_fg_hwnd = fg_raw;
+        rt.last_folder_key = folder_key;
+        rt.last_paths = paths;
+        emit_event(rt, AssistantEvent::SelectionCleared);
+        return;
+    }
 
     if paths.is_empty() {
         if !rt.last_paths.is_empty() {
@@ -767,16 +1129,16 @@ fn read_browser_selection(browser: &IShellBrowser) -> Vec<PathBuf> {
     out
 }
 
-fn query_explorer_selected_paths(target_hwnd: HWND) -> Vec<PathBuf> {
+fn query_explorer_context(target_hwnd: HWND) -> (String, Vec<PathBuf>) {
     // SAFETY: Called on our STA COM-initialized thread to enumerate open Shell Explorer windows.
     let Ok(shell_windows) =
         (unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) })
     else {
-        return Vec::new();
+        return (String::new(), Vec::new());
     };
     // SAFETY: `shell_windows` is a valid COM interface pointer.
     let Ok(count) = (unsafe { shell_windows.Count() }) else {
-        return Vec::new();
+        return (String::new(), Vec::new());
     };
 
     // Windows 11 tabbed Explorer places the active tab's `ShellTabWindowClass` first in Z-order.
@@ -793,7 +1155,7 @@ fn query_explorer_selected_paths(target_hwnd: HWND) -> Vec<PathBuf> {
     .filter(|h| !h.is_invalid());
 
     let target_raw = target_hwnd.0 as isize;
-    let mut fallback = Vec::new();
+    let mut fallback = (String::new(), Vec::new());
     for i in 0..count {
         let idx = VARIANT::from(i);
         // SAFETY: `idx` is a valid VT_I4 `VARIANT` indexing `0..count`.
@@ -810,6 +1172,10 @@ fn query_explorer_selected_paths(target_hwnd: HWND) -> Vec<PathBuf> {
         if hwnd_ptr.0 != target_raw {
             continue;
         }
+        // SAFETY: Reads the tab's current folder URL as a `BSTR`.
+        let loc_url = unsafe { web_app.LocationURL() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
         let Ok(sp) = web_app.cast::<IServiceProvider>() else {
             continue;
         };
@@ -823,14 +1189,14 @@ fn query_explorer_selected_paths(target_hwnd: HWND) -> Vec<PathBuf> {
             && let Ok(tab_hwnd) = (unsafe { browser.GetWindow() })
             && tab_hwnd == active_tab
         {
-            return read_browser_selection(&browser);
+            return (loc_url, read_browser_selection(&browser));
         }
         let sel = read_browser_selection(&browser);
         if active_tab_hwnd.is_none() && !sel.is_empty() {
-            return sel;
+            return (loc_url, sel);
         }
-        if fallback.is_empty() && !sel.is_empty() {
-            fallback = sel;
+        if fallback.1.is_empty() && !sel.is_empty() {
+            fallback = (loc_url, sel);
         }
     }
     fallback

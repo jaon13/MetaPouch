@@ -29,6 +29,7 @@ pub enum AssistantEvent {
     TrayOpenMain,
     TrayToggleAssistant,
     TrayQuit,
+    OpenExternalPath(PathBuf),
 }
 
 /// Shared JSON inbox payload matching `fastarc-cli/src/inbox.rs`.
@@ -170,6 +171,82 @@ pub fn configure_main_window_chrome() -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         true
+    }
+}
+
+/// Process-wide single-instance guard (Windows named mutex; no-op on non-Windows).
+#[cfg(target_os = "windows")]
+pub type SingleInstanceGuard = win_hook::SingleInstanceGuard;
+
+#[cfg(not(target_os = "windows"))]
+pub struct SingleInstanceGuard;
+
+/// Acquire single-instance ownership; if already running, wakes the existing instance
+/// (forwarding `open_path` if provided) and returns `None`.
+#[must_use]
+pub fn acquire_single_instance(
+    open_path: Option<&Path>,
+    tray_only: bool,
+) -> Option<SingleInstanceGuard> {
+    #[cfg(target_os = "windows")]
+    {
+        win_hook::acquire_single_instance(open_path, tray_only)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (open_path, tray_only);
+        Some(SingleInstanceGuard)
+    }
+}
+
+/// Park the main window off-screen without taskbar clutter while keeping `eframe` active.
+#[must_use]
+pub fn park_main_window_to_tray() -> Option<(i32, i32, i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        win_hook::park_main_window_to_tray("MetaPouch")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Restore the main window from off-screen tray park back onto the desktop and taskbar.
+#[must_use]
+pub fn unpark_main_window_from_tray(saved: Option<(i32, i32, i32, i32)>) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_hook::unpark_main_window_from_tray("MetaPouch", saved)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = saved;
+        true
+    }
+}
+
+/// Register `.mpch` file association & custom Metapy pouch icon under `HKCU\Software\Classes`.
+pub fn register_mpch_association() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_hook::register_mpch_association()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(())
+    }
+}
+
+/// Remove `.mpch` file association keys from `HKCU\Software\Classes`.
+pub fn unregister_mpch_association() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_hook::unregister_mpch_association()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(())
     }
 }
 

@@ -310,7 +310,10 @@ pub struct FastArcApp {
     overlay_tx: Sender<OverlayAction>,
     overlay_rx: Receiver<OverlayAction>,
     tray_minimize_pending: bool,
+    parked_in_tray: bool,
+    saved_window_rect: Option<(i32, i32, i32, i32)>,
     allow_exit: bool,
+    exit_requested_at: Option<Instant>,
     main_chrome_applied: bool,
 }
 
@@ -372,6 +375,10 @@ impl FastArcApp {
             "압축할 파일을 담아주세요".to_owned()
         };
 
+        if settings.mpch_file_assoc {
+            let _reg = crate::assistant::register_mpch_association();
+        }
+
         let assistant = AssistantHandle::start(cc.egui_ctx.clone(), settings.assistant_enabled);
         let overlay = OverlayState::new(settings.mood, settings.dark_mode, gl_renderer.clone());
         let (overlay_tx, overlay_rx) = unbounded();
@@ -426,7 +433,10 @@ impl FastArcApp {
             overlay_tx,
             overlay_rx,
             tray_minimize_pending: tray_mode,
+            parked_in_tray: false,
+            saved_window_rect: None,
             allow_exit: false,
+            exit_requested_at: None,
             main_chrome_applied: false,
         }
     }
@@ -565,15 +575,54 @@ impl FastArcApp {
         self.compress.show_pw = false;
         self.mode = AppMode::Compress;
         self.status_headline = "압축할 파일을 담아주세요".to_owned();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if cfg!(target_os = "windows") {
+            if let Some(rect) = crate::assistant::park_main_window_to_tray() {
+                self.saved_window_rect = Some(rect);
+            }
+            self.parked_in_tray = true;
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
     }
 
     /// Restore the main window from the system tray and re-apply native rounded corners.
     fn restore_main_window(&mut self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        if cfg!(target_os = "windows") {
+            let _ok = crate::assistant::unpark_main_window_from_tray(self.saved_window_rect);
+            self.parked_in_tray = false;
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.main_chrome_applied = false;
+    }
+
+    /// Fully exit MetaPouch: stop active jobs, wipe secrets, tear down the tray/hook thread,
+    /// close secondary & root viewports, and guarantee process exit.
+    fn request_full_exit(&mut self, ctx: &egui::Context) {
+        if self.exit_requested_at.is_some() {
+            return;
+        }
+        self.allow_exit = true;
+        self.exit_requested_at = Some(Instant::now());
+        if let Some(job) = self.active_job.take() {
+            job.cancel.cancel();
+        }
+        self.clear_unlock_secret();
+        self.compress.password.zeroize();
+        self.compress.keyfile = None;
+        self.overlay.hide();
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::from_hash_of("metapy_overlay"),
+            egui::ViewportCommand::Close,
+        );
+        self.assistant.shutdown();
+        if self.parked_in_tray && cfg!(target_os = "windows") {
+            let _ok = crate::assistant::unpark_main_window_from_tray(self.saved_window_rect);
+            self.parked_in_tray = false;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// Force the floating Explorer overlay visible for visual/diagnostic verification.
@@ -1516,8 +1565,35 @@ impl FastArcApp {
                             }
                         }
                         changed |= ui
-                            .checkbox(&mut self.settings.normal_file_popup, "일반 파일 팝업")
+                            .checkbox(
+                                &mut self.settings.normal_file_popup,
+                                "단일 일반 파일/폴더도 팝업 (기본 OFF)",
+                            )
                             .changed();
+                        let assoc_changed = ui
+                            .checkbox(&mut self.settings.mpch_file_assoc, ".mpch 아이콘·파일 연결")
+                            .changed();
+                        changed |= assoc_changed;
+                        if assoc_changed {
+                            let res = if self.settings.mpch_file_assoc {
+                                crate::assistant::register_mpch_association()
+                            } else {
+                                crate::assistant::unregister_mpch_association()
+                            };
+                            match res {
+                                Ok(()) => self.toasts.push(
+                                    ToastKind::Success,
+                                    if self.settings.mpch_file_assoc {
+                                        ".mpch 아이콘과 연결을 등록했어요."
+                                    } else {
+                                        ".mpch 파일 연결을 해제했어요."
+                                    },
+                                ),
+                                Err(err) => self
+                                    .toasts
+                                    .push(ToastKind::Danger, format!("연결 변경 실패: {err}")),
+                            }
+                        }
                         let dup_changed = ui
                             .checkbox(&mut self.settings.dup_check, "BLAKE3 중복 파일 검사")
                             .changed();
@@ -1561,9 +1637,7 @@ impl FastArcApp {
                         .corner_radius(CornerRadius::same(10))
                         .min_size(Vec2::new(ui.available_width(), 28.0));
                         if ui.add(quit_btn).clicked() {
-                            self.allow_exit = true;
-                            self.overlay.hide();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            self.request_full_exit(ctx);
                         }
                     });
             });
@@ -2656,9 +2730,11 @@ impl FastArcApp {
                     );
                 }
                 AssistantEvent::TrayQuit => {
-                    self.allow_exit = true;
-                    self.overlay.hide();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.request_full_exit(ctx);
+                }
+                AssistantEvent::OpenExternalPath(path) => {
+                    self.restore_main_window(ctx);
+                    self.open_archive_path(path, None, ctx);
                 }
             }
         }
@@ -2891,10 +2967,31 @@ impl eframe::App for FastArcApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(t) = self.exit_requested_at {
+            if t.elapsed() >= Duration::from_millis(300) {
+                std::process::exit(0);
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+
         if self.tray_minimize_pending {
-            self.tray_minimize_pending = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        } else if !self.main_chrome_applied {
+            if cfg!(target_os = "windows") {
+                // Wait until winit finishes initial window setup so `WS_EX_TOOLWINDOW` sticks.
+                if ctx.cumulative_pass_nr() >= 2
+                    && let Some(rect) = crate::assistant::park_main_window_to_tray()
+                {
+                    self.saved_window_rect = Some(rect);
+                    self.parked_in_tray = true;
+                    self.tray_minimize_pending = false;
+                } else {
+                    ctx.request_repaint();
+                }
+            } else {
+                self.tray_minimize_pending = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        } else if !self.parked_in_tray && !self.main_chrome_applied {
             self.main_chrome_applied = crate::assistant::configure_main_window_chrome();
         }
 
