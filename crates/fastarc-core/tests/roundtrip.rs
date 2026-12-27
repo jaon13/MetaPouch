@@ -1833,3 +1833,73 @@ fn rar_and_lzh_extract_and_format_detection() {
         payload
     );
 }
+
+#[test]
+fn ar_flat_basenames_and_duplicate_rejected() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Directory with unique basenames flattens cleanly and extracts byte-exact.
+    let uniq_dir = tmp.path().join("uniq_ar");
+    fs::create_dir_all(uniq_dir.join("sub")).expect("create sub");
+    let f1 = uniq_dir.join("one.txt");
+    let f2 = uniq_dir.join("sub").join("two_long_filename_example.bin");
+    fs::write(&f1, b"first ar payload\n".repeat(20)).expect("write f1");
+    fs::write(&f2, b"second ar payload\n".repeat(30)).expect("write f2");
+
+    let ar_ok = tmp.path().join("flat.ar");
+    FastArcEngine::compress(
+        std::slice::from_ref(&uniq_dir),
+        &ar_ok,
+        &CompressOptions {
+            format: Some(FormatId::Ar),
+            ..CompressOptions::default()
+        },
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("ar compress unique dir");
+
+    let entries = FastArcEngine::list(&ar_ok).expect("ar list");
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().any(|e| e.path == "one.txt"));
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.path == "two_long_filename_example.bin")
+    );
+
+    let out_dir = tmp.path().join("out_flat_ar");
+    FastArcEngine::extract(
+        &ar_ok,
+        &out_dir,
+        &ExtractOptions::default(),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("ar extract flat");
+    assert_file_bytes_and_hashes_match(&f1, &out_dir.join("one.txt"));
+    assert_file_bytes_and_hashes_match(&f2, &out_dir.join("two_long_filename_example.bin"));
+
+    // 2. Duplicate basenames across subdirectories are rejected cleanly.
+    let dup_dir = tmp.path().join("dup_ar");
+    fs::create_dir_all(dup_dir.join("a")).expect("create a");
+    fs::create_dir_all(dup_dir.join("b")).expect("create b");
+    fs::write(dup_dir.join("a").join("same.txt"), b"alpha").expect("write a");
+    fs::write(dup_dir.join("b").join("same.txt"), b"beta").expect("write b");
+
+    let ar_dup = tmp.path().join("dup.ar");
+    let err = FastArcEngine::compress(
+        std::slice::from_ref(&dup_dir),
+        &ar_dup,
+        &CompressOptions {
+            format: Some(FormatId::Ar),
+            ..CompressOptions::default()
+        },
+        &NoopProgress,
+        &CancelToken::new(),
+    );
+    assert!(
+        matches!(err, Err(FastArcError::InvalidArchive(_))),
+        "expected InvalidArchive for duplicate ar basenames, got {err:?}"
+    );
+}

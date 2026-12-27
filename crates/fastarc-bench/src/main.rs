@@ -197,6 +197,14 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         argon2_time_cost: ARGON2_TIME_COST,
         argon2_lanes: ARGON2_LANES,
     };
+    let sevenz_aes_cfg = EncryptionConfig {
+        cipher: CipherId::SevenZAes256,
+        password: Some(BENCH_PASSWORD.to_owned()),
+        keyfile: None,
+        argon2_mem_kib: ARGON2_MEM_KIB,
+        argon2_time_cost: ARGON2_TIME_COST,
+        argon2_lanes: ARGON2_LANES,
+    };
     let bench_creds = DecryptCredentials {
         password: Some(BENCH_PASSWORD.to_owned()),
         keyfile: None,
@@ -612,80 +620,334 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             runs,
         )?);
 
-        // 11. 7z extraction comparison (bz.exe creates .7z, both extract)
-        if env.bz_present && corpus.name != "large_text" {
+        // 11. 7z (LZMA2 L5): MetaPouch vs Bandizip full compress + extract
+        let mp_7z = arc_dir.join(format!("{}_metapouch.7z", corpus.name));
+        rows.push(bench_metapouch(
+            corpus,
+            "7z (LZMA2 L5)",
+            &mp_7z,
+            &ext_dir,
+            FormatId::SevenZ,
+            CodecId::Xz,
+            Some(5),
+            None,
+            runs,
+        )?);
+        if env.bz_present {
             let bz_7z = arc_dir.join(format!("{}_bz.7z", corpus.name));
-            let c_start = Instant::now();
-            let status = Command::new(&env.bz_exe)
-                .args(["c", "-fmt:7z", "-l:5", "-r", "-y"])
-                .arg(&bz_7z)
-                .arg(&corpus.dir)
-                .output()?
-                .status;
-            let bz_c_ms = c_start.elapsed().as_secs_f64() * 1000.0;
-            if status.success() && bz_7z.is_file() {
-                let arc_sz = fs::metadata(&bz_7z)?.len();
-                let mb = corpus.raw_bytes as f64 / 1_048_576.0;
-                let bz_ext_out = ext_dir.join(format!("{}_bz_7z_ext", corpus.name));
-                let mp_ext_out = ext_dir.join(format!("{}_mp_7z_ext", corpus.name));
-                let bz_e_ms = median_ms(runs, || {
-                    clean_dir(&bz_ext_out)?;
-                    let t = Instant::now();
-                    let out = Command::new(&env.bz_exe)
-                        .args(["x", "-aoa", "-y"])
-                        .arg(format!("-o:{}", bz_ext_out.display()))
-                        .arg(&bz_7z)
-                        .output()?;
-                    if !out.status.success() {
-                        return Err("bz 7z extract failed".into());
-                    }
-                    Ok(t.elapsed().as_secs_f64() * 1000.0)
-                })?;
-                let mp_e_ms = median_ms(runs, || {
-                    clean_dir(&mp_ext_out)?;
-                    let t = Instant::now();
-                    let _stats = FastArcEngine::extract(
-                        &bz_7z,
-                        &mp_ext_out,
-                        &ExtractOptions::default(),
-                        &NoopProgress,
-                        &CancelToken::new(),
-                    )?;
-                    Ok(t.elapsed().as_secs_f64() * 1000.0)
-                })?;
-                let mp_ok = verify_tree(&mp_ext_out, &corpus.manifest);
-                clean_dir(&bz_ext_out)?;
-                clean_dir(&mp_ext_out)?;
+            rows.push(bench_bandizip(
+                &env.bz_exe,
+                corpus,
+                "7z (LZMA2 L5)",
+                &bz_7z,
+                &ext_dir,
+                "7z",
+                Some(5),
+                None,
+                runs,
+            )?);
 
-                rows.push(BenchRow {
-                    corpus: corpus.name.to_owned(),
-                    scenario: "7z (Extract)".to_owned(),
-                    tool: "Bandizip".to_owned(),
-                    comp_ms: bz_c_ms,
-                    comp_mbs: mb / (bz_c_ms / 1000.0),
-                    ext_ms: bz_e_ms,
-                    ext_mbs: mb / (bz_e_ms / 1000.0),
-                    archive_mb: arc_sz as f64 / 1_048_576.0,
-                    ratio_pct: (arc_sz as f64 / corpus.raw_bytes as f64) * 100.0,
-                    verified: true,
-                });
-                rows.push(BenchRow {
-                    corpus: corpus.name.to_owned(),
-                    scenario: "7z (Extract)".to_owned(),
-                    tool: "MetaPouch".to_owned(),
-                    comp_ms: 0.0,
-                    comp_mbs: 0.0,
-                    ext_ms: mp_e_ms,
-                    ext_mbs: mb / (mp_e_ms / 1000.0),
-                    archive_mb: arc_sz as f64 / 1_048_576.0,
-                    ratio_pct: (arc_sz as f64 / corpus.raw_bytes as f64) * 100.0,
-                    verified: mp_ok,
-                });
+            let bz_test_7z = Command::new(&env.bz_exe)
+                .args(["t", "-y"])
+                .arg(&mp_7z)
+                .output()?
+                .status
+                .success();
+            let cross_dir = ext_dir.join(format!("{}_cross_bz_7z", corpus.name));
+            clean_dir(&cross_dir)?;
+            let mp_ext_bz_ok = FastArcEngine::extract(
+                &bz_7z,
+                &cross_dir,
+                &ExtractOptions::default(),
+                &NoopProgress,
+                &CancelToken::new(),
+            )
+            .is_ok()
+                && verify_tree(&cross_dir, &corpus.manifest);
+            clean_dir(&cross_dir)?;
+            compat_notes.push(format!(
+                "- `{}` 7z cross-compat: `bz.exe t metapouch.7z` = {}, `metapouch x bz.7z` SHA-256 = {}",
+                corpus.name,
+                pass_str(bz_test_7z),
+                pass_str(mp_ext_bz_ok)
+            ));
+        }
+
+        // 12. 7z (AES-256 L5): MetaPouch vs Bandizip encrypted compress + extract
+        if corpus.name != "many_small" {
+            let mp_7z_aes = arc_dir.join(format!("{}_metapouch_aes.7z", corpus.name));
+            rows.push(bench_metapouch(
+                corpus,
+                "7z (AES-256 L5)",
+                &mp_7z_aes,
+                &ext_dir,
+                FormatId::SevenZ,
+                CodecId::Xz,
+                Some(5),
+                Some(&sevenz_aes_cfg),
+                runs,
+            )?);
+            if env.bz_present {
+                let bz_7z_aes = arc_dir.join(format!("{}_bz_aes.7z", corpus.name));
+                rows.push(bench_bandizip(
+                    &env.bz_exe,
+                    corpus,
+                    "7z (AES-256 L5)",
+                    &bz_7z_aes,
+                    &ext_dir,
+                    "7z",
+                    Some(5),
+                    Some(BENCH_PASSWORD),
+                    runs,
+                )?);
+
+                let bz_test_7z_aes = Command::new(&env.bz_exe)
+                    .args(["t", "-y", &format!("-p:{BENCH_PASSWORD}")])
+                    .arg(&mp_7z_aes)
+                    .output()?
+                    .status
+                    .success();
+                let cross_dir = ext_dir.join(format!("{}_cross_bz_7z_aes", corpus.name));
+                clean_dir(&cross_dir)?;
+                let mp_ext_bz_aes_ok = FastArcEngine::extract(
+                    &bz_7z_aes,
+                    &cross_dir,
+                    &ExtractOptions {
+                        credentials: Some(bench_creds.clone()),
+                        ..ExtractOptions::default()
+                    },
+                    &NoopProgress,
+                    &CancelToken::new(),
+                )
+                .is_ok()
+                    && verify_tree(&cross_dir, &corpus.manifest);
+                clean_dir(&cross_dir)?;
                 compat_notes.push(format!(
-                    "- `{}` 7z cross-compat: `metapouch x bz.7z` SHA-256 = {}",
+                    "- `{}` 7z (AES-256) cross-compat: `bz.exe t -p:... metapouch_aes.7z` = {}, `metapouch x -p:... bz_aes.7z` SHA-256 = {}",
                     corpus.name,
-                    pass_str(mp_ok)
+                    pass_str(bz_test_7z_aes),
+                    pass_str(mp_ext_bz_aes_ok)
                 ));
+            }
+        }
+
+        // 13. CAB (MSZIP): MetaPouch compress + extract, opponent extract probes
+        if corpus.name != "many_small" {
+            let mp_cab = arc_dir.join(format!("{}_metapouch.cab", corpus.name));
+            rows.push(bench_metapouch(
+                corpus,
+                "CAB (MSZIP)",
+                &mp_cab,
+                &ext_dir,
+                FormatId::Cab,
+                CodecId::Deflate,
+                None,
+                None,
+                runs,
+            )?);
+            if env.bz_present {
+                let bz_test_cab = Command::new(&env.bz_exe)
+                    .args(["t", "-y"])
+                    .arg(&mp_cab)
+                    .output()?
+                    .status
+                    .success();
+                compat_notes.push(format!(
+                    "- `{}` CAB cross-compat: `bz.exe t metapouch.cab` = {}",
+                    corpus.name,
+                    pass_str(bz_test_cab)
+                ));
+                if let Some(row) = bench_extract_only_tool(
+                    corpus,
+                    "CAB (MSZIP)",
+                    "Bandizip",
+                    &mp_cab,
+                    &ext_dir,
+                    runs,
+                    |arc, out| {
+                        Command::new(&env.bz_exe)
+                            .args(["x", "-aoa", "-y"])
+                            .arg(format!("-o:{}", out.display()))
+                            .arg(arc)
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false)
+                    },
+                )? {
+                    rows.push(row);
+                }
+            }
+            if env.tar_present {
+                if let Some(row) = bench_extract_only_tool(
+                    corpus,
+                    "CAB (MSZIP)",
+                    "tar.exe",
+                    &mp_cab,
+                    &ext_dir,
+                    runs,
+                    |arc, out| {
+                        Command::new(&env.tar_exe)
+                            .arg("-xf")
+                            .arg(arc)
+                            .arg("-C")
+                            .arg(out)
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false)
+                    },
+                )? {
+                    rows.push(row);
+                } else {
+                    skipped_notes.push(format!(
+                        "- `{}` `tar.exe` `CAB (MSZIP)` extract: skipped — `tar.exe` probe failed or did not match manifest.",
+                        corpus.name
+                    ));
+                }
+            }
+        }
+
+        // 14. AR (GNU): MetaPouch compress + extract (flat filenames only)
+        if corpus.name == "large_text" {
+            let mp_ar = arc_dir.join(format!("{}_metapouch.ar", corpus.name));
+            rows.push(bench_metapouch(
+                corpus,
+                "AR (GNU)",
+                &mp_ar,
+                &ext_dir,
+                FormatId::Ar,
+                CodecId::Store,
+                None,
+                None,
+                runs,
+            )?);
+            if env.tar_present
+                && let Some(row) = bench_extract_only_tool(
+                    corpus,
+                    "AR (GNU)",
+                    "tar.exe",
+                    &mp_ar,
+                    &ext_dir,
+                    runs,
+                    |arc, out| {
+                        Command::new(&env.tar_exe)
+                            .arg("-xf")
+                            .arg(arc)
+                            .arg("-C")
+                            .arg(out)
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false)
+                    },
+                )?
+            {
+                rows.push(row);
+            }
+        }
+
+        // 15. ISO (9660+Joliet), RAR5 (Stored), LZH (-lh0-) extract benchmarks on large_text (120 MiB)
+        if corpus.name == "large_text" {
+            let flat_files = read_flat_corpus_files(&corpus.dir)?;
+
+            // Build deterministic ISO, RAR5, and LZH fixtures (not timed).
+            let iso_fix = arc_dir.join("large_text_fixture.iso");
+            build_iso_fixture(&flat_files, &iso_fix, corpus.raw_bytes)?;
+            let rar_fix = arc_dir.join("large_text_fixture.rar");
+            build_stored_rar5_fixture(&flat_files, &rar_fix)?;
+            let lzh_fix = arc_dir.join("large_text_fixture.lzh");
+            build_stored_lzh_fixture(&flat_files, &lzh_fix)?;
+
+            for (scenario, fixture, ext_tag) in [
+                ("ISO (9660+Joliet)", iso_fix.as_path(), "iso"),
+                ("RAR5 (Stored)", rar_fix.as_path(), "rar"),
+                ("LZH (-lh0-)", lzh_fix.as_path(), "lzh"),
+            ] {
+                if let Some(row) = bench_extract_only_tool(
+                    corpus,
+                    scenario,
+                    "MetaPouch",
+                    fixture,
+                    &ext_dir,
+                    runs,
+                    |arc, out| {
+                        FastArcEngine::extract(
+                            arc,
+                            out,
+                            &ExtractOptions::default(),
+                            &NoopProgress,
+                            &CancelToken::new(),
+                        )
+                        .is_ok()
+                    },
+                )? {
+                    rows.push(row);
+                } else {
+                    return Err(
+                        format!("MetaPouch extract verification failed for {scenario}").into(),
+                    );
+                }
+
+                if env.bz_present {
+                    if let Some(row) = bench_extract_only_tool(
+                        corpus,
+                        scenario,
+                        "Bandizip",
+                        fixture,
+                        &ext_dir,
+                        runs,
+                        |arc, out| {
+                            Command::new(&env.bz_exe)
+                                .args(["x", "-aoa", "-y"])
+                                .arg(format!("-o:{}", out.display()))
+                                .arg(arc)
+                                .output()
+                                .map(|o| o.status.success())
+                                .unwrap_or(false)
+                        },
+                    )? {
+                        compat_notes.push(format!(
+                            "- `{}` {scenario} cross-compat: `bz.exe x fixture.{ext_tag}` SHA-256 = PASS",
+                            corpus.name
+                        ));
+                        rows.push(row);
+                    } else {
+                        skipped_notes.push(format!(
+                            "- `{}` `Bandizip` `{scenario}` extract: skipped — `bz.exe` probe failed or did not match manifest.",
+                            corpus.name
+                        ));
+                    }
+                }
+
+                if env.tar_present {
+                    if let Some(row) = bench_extract_only_tool(
+                        corpus,
+                        scenario,
+                        "tar.exe",
+                        fixture,
+                        &ext_dir,
+                        runs,
+                        |arc, out| {
+                            Command::new(&env.tar_exe)
+                                .arg("-xf")
+                                .arg(arc)
+                                .arg("-C")
+                                .arg(out)
+                                .output()
+                                .map(|o| o.status.success())
+                                .unwrap_or(false)
+                        },
+                    )? {
+                        compat_notes.push(format!(
+                            "- `{}` {scenario} cross-compat (`tar.exe`): `tar.exe -xf fixture.{ext_tag}` SHA-256 = PASS",
+                            corpus.name
+                        ));
+                        rows.push(row);
+                    } else {
+                        skipped_notes.push(format!(
+                            "- `{}` `tar.exe` `{scenario}` extract: skipped — `tar.exe` probe failed or did not match manifest.",
+                            corpus.name
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1373,7 +1635,224 @@ fn render_markdown(
     ));
     md.push_str("- `ZIP (WinZip AES-256)` uses WinZip AE-2 with PBKDF2-HMAC-SHA1 (1,000 rounds) + AES-256-CTR + HMAC-SHA1-80, keeping overhead minimal compared to Argon2id while maintaining broad archiver compatibility.\n");
     md.push_str("- `MetaPouch` verification uses SHA-256 tree comparison across all extracted files against the source corpus manifest.\n");
+    md.push_str("- `ISO (9660+Joliet)`, `RAR5 (Stored)`, and `LZH (-lh0-)` measure extraction throughput on deterministic 120 MiB fixtures generated from `large_text` (RAR write is proprietary; ISO and LZH are extract-only in MetaPouch).\n");
+    md.push_str("- `AR (GNU)` is a flat-filename container (Unix `ar` spec uses `/` as the GNU name-table terminator); tested on `large_text` (3 flat files) only, and MetaPouch rejects duplicate basenames when archiving subdirectories.\n");
     md
+}
+
+fn bench_extract_only_tool(
+    corpus: &Corpus,
+    scenario: &str,
+    tool: &str,
+    archive: &Path,
+    ext_root: &Path,
+    runs: usize,
+    mut extract_fn: impl FnMut(&Path, &Path) -> bool,
+) -> Result<Option<BenchRow>, Box<dyn std::error::Error>> {
+    let out_dir = ext_root.join(format!(
+        "{}_{}_{}",
+        corpus.name,
+        tool.replace('.', "_").to_ascii_lowercase(),
+        scenario.replace([' ', '(', ')', '.', '-', '+'], "_")
+    ));
+    clean_dir(&out_dir)?;
+    if !extract_fn(archive, &out_dir) || !verify_tree(&out_dir, &corpus.manifest) {
+        clean_dir(&out_dir)?;
+        return Ok(None);
+    }
+
+    let ext_ms = median_ms(runs, || {
+        clean_dir(&out_dir)?;
+        let t = Instant::now();
+        if !extract_fn(archive, &out_dir) {
+            return Err(format!("{tool} extract failed on {scenario}").into());
+        }
+        Ok(t.elapsed().as_secs_f64() * 1000.0)
+    })?;
+    let verified = verify_tree(&out_dir, &corpus.manifest);
+    clean_dir(&out_dir)?;
+
+    let arc_sz = fs::metadata(archive)?.len();
+    let mb = corpus.raw_bytes as f64 / 1_048_576.0;
+    let row = BenchRow {
+        corpus: corpus.name.to_owned(),
+        scenario: scenario.to_owned(),
+        tool: tool.to_owned(),
+        comp_ms: 0.0,
+        comp_mbs: 0.0,
+        ext_ms,
+        ext_mbs: mb / (ext_ms / 1000.0),
+        archive_mb: arc_sz as f64 / 1_048_576.0,
+        ratio_pct: (arc_sz as f64 / corpus.raw_bytes as f64) * 100.0,
+        verified,
+    };
+    println!(
+        "  [{:<9}] {:<25} comp       - (      - MB/s) | ext {:>7.1} ms ({:>7.1} MB/s) | {:.1}% | ok={}",
+        row.tool, row.scenario, row.ext_ms, row.ext_mbs, row.ratio_pct, row.verified
+    );
+    Ok(Some(row))
+}
+
+type FlatFile = (String, Vec<u8>);
+
+fn read_flat_corpus_files(dir: &Path) -> Result<Vec<FlatFile>, Box<dyn std::error::Error>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bytes = fs::read(entry.path())?;
+            files.push((name, bytes));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+fn build_iso_fixture(
+    files: &[(String, Vec<u8>)],
+    out_path: &Path,
+    raw_bytes: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use hadris_iso::joliet::JolietLevel;
+    use hadris_iso::read::PathSeparator;
+    use hadris_iso::write::options::{CreationFeatures, IsoFormatOptions};
+    use hadris_iso::write::{File as IsoFile, InputFiles, IsoImageWriter};
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let input_files = InputFiles {
+        path_separator: PathSeparator::ForwardSlash,
+        files: files
+            .iter()
+            .map(|(name, bytes)| IsoFile::File {
+                name: Arc::new(name.clone()),
+                contents: bytes.clone(),
+            })
+            .collect(),
+    };
+    let options = IsoFormatOptions {
+        volume_name: "METAPOUCH".to_owned(),
+        system_id: None,
+        volume_set_id: None,
+        publisher_id: None,
+        preparer_id: None,
+        application_id: None,
+        sector_size: 2048,
+        path_separator: PathSeparator::ForwardSlash,
+        features: CreationFeatures {
+            joliet: Some(JolietLevel::Level3),
+            ..CreationFeatures::default()
+        },
+        strict_charset: false,
+    };
+    let cap = (raw_bytes as usize).saturating_add(8 * 1024 * 1024);
+    let mut buf = Cursor::new(vec![0u8; cap]);
+    IsoImageWriter::create(&mut buf, input_files, options)?;
+    fs::write(out_path, buf.into_inner())?;
+    Ok(())
+}
+
+fn push_rar5_vint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn build_rar5_block(hdr_type: u64, flags: u64, body: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_rar5_vint(&mut payload, hdr_type);
+    push_rar5_vint(&mut payload, flags);
+    if (flags & 0x0002) != 0 {
+        push_rar5_vint(&mut payload, data.len() as u64);
+    }
+    payload.extend_from_slice(body);
+
+    let mut framed = Vec::new();
+    push_rar5_vint(&mut framed, payload.len() as u64);
+    framed.extend_from_slice(&payload);
+    let crc = crc32fast::hash(&framed);
+
+    let mut block = Vec::with_capacity(4 + framed.len() + data.len());
+    block.extend_from_slice(&crc.to_le_bytes());
+    block.extend_from_slice(&framed);
+    block.extend_from_slice(data);
+    block
+}
+
+fn build_stored_rar5_fixture(
+    files: &[(String, Vec<u8>)],
+    out_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut out = b"Rar!\x1A\x07\x01\x00".to_vec();
+    out.extend_from_slice(&build_rar5_block(1, 0, &[0x00], &[]));
+    for (name, data) in files {
+        let mut body = Vec::new();
+        push_rar5_vint(&mut body, 0x0004);
+        push_rar5_vint(&mut body, data.len() as u64);
+        push_rar5_vint(&mut body, 0x20);
+        body.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+        push_rar5_vint(&mut body, 0);
+        push_rar5_vint(&mut body, 0);
+        push_rar5_vint(&mut body, name.len() as u64);
+        body.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&build_rar5_block(2, 0x0002, &body, data));
+    }
+    out.extend_from_slice(&build_rar5_block(5, 0, &[0x00], &[]));
+    fs::write(out_path, out)?;
+    Ok(())
+}
+
+fn lzh_crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &b in data {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn build_stored_lzh_fixture(
+    files: &[(String, Vec<u8>)],
+    out_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for (name, data) in files {
+        let name_bytes = name.as_bytes();
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"-lh0-");
+        hdr.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        hdr.extend_from_slice(&0x5821_0000u32.to_le_bytes());
+        hdr.push(0x20);
+        hdr.push(0x00);
+        hdr.push(name_bytes.len() as u8);
+        hdr.extend_from_slice(name_bytes);
+        hdr.extend_from_slice(&lzh_crc16(data).to_le_bytes());
+
+        let sum: u8 = hdr.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        out.push(hdr.len() as u8);
+        out.push(sum);
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(data);
+    }
+    out.push(0);
+    fs::write(out_path, out)?;
+    Ok(())
 }
 
 fn append_speedup_section(md: &mut String, rows: &[BenchRow], opponent: &str) {
@@ -1456,10 +1935,13 @@ fn verify_tree(extracted_root: &Path, expected: &BTreeMap<String, String>) -> bo
             Ok(p) => p.to_string_lossy().replace('\\', "/"),
             Err(_) => return false,
         };
-        // Strip leading corpus directory name added when archiving a directory.
-        let key = match rel.split_once('/') {
-            Some((_, rest)) => rest.to_owned(),
-            None => rel,
+        // Strip leading corpus directory name only when needed (keeps root-level ISO/RAR/LZH intact).
+        let key = if expected.contains_key(&rel) {
+            rel
+        } else if let Some((_, rest)) = rel.split_once('/') {
+            rest.to_owned()
+        } else {
+            rel
         };
         if let Ok((_, digest)) = sha256_file(dent.path()) {
             found.insert(key, digest);

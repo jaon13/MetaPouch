@@ -55,10 +55,28 @@ pub fn compress_ar(
         fs::create_dir_all(parent)?;
     }
 
-    let names: Vec<Vec<u8>> = files
-        .iter()
-        .map(|it| it.entry_name.as_bytes().to_vec())
-        .collect();
+    let mut seen_names: HashSet<String> = HashSet::with_capacity(files.len());
+    let mut flat_names: Vec<String> = Vec::with_capacity(files.len());
+    for item in &files {
+        let base = Path::new(&item.entry_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\0'))
+            .ok_or_else(|| {
+                FastArcError::InvalidArchive(format!(
+                    "ar format requires valid flat filenames: '{}'",
+                    item.entry_name
+                ))
+            })?;
+        if !seen_names.insert(base.to_owned()) {
+            return Err(FastArcError::InvalidArchive(format!(
+                "ar format stores flat filenames only; duplicate filename '{base}'"
+            )));
+        }
+        flat_names.push(base.to_owned());
+    }
+
+    let names: Vec<Vec<u8>> = flat_names.iter().map(|n| n.as_bytes().to_vec()).collect();
     let out_file = BufWriter::with_capacity(256 * 1024, File::create(output)?);
     let mut builder = GnuBuilder::new(out_file, names);
 
@@ -66,12 +84,12 @@ pub fn compress_ar(
     let mut files_done = 0u64;
     let total_files = files.len() as u64;
 
-    for item in &files {
+    for (item, flat_name) in files.iter().zip(flat_names.iter()) {
         if cancel.is_cancelled() {
             return Err(FastArcError::Cancelled);
         }
         let mut src = File::open(&item.abs_path)?;
-        let mut header = Header::new(item.entry_name.as_bytes().to_vec(), item.size);
+        let mut header = Header::new(flat_name.as_bytes().to_vec(), item.size);
         header.set_mtime(item.modified_unix_secs.max(0) as u64);
         header.set_mode(0o100_644);
         builder.append(&header, &mut src)?;
@@ -83,7 +101,7 @@ pub fn compress_ar(
                 files_total: Some(total_files),
                 bytes_done: total_in,
                 bytes_total: None,
-                current_entry: item.entry_name.clone(),
+                current_entry: flat_name.clone(),
             });
         }
     }
