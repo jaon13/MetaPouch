@@ -881,7 +881,7 @@ pub fn show_metapy_widget(
             callback: Arc::new(callback),
         });
     } else {
-        paint_fallback_jelly(&painter, rect, phys, state, dark_mode);
+        paint_fallback_jelly(&painter, rect, phys, state, dark_mode, false);
     }
 
     // 6. Floating droplets around the jelly body
@@ -895,6 +895,33 @@ pub fn show_metapy_widget(
         paint_locked_pill(&painter, rect, dark_mode);
     }
 
+    response
+}
+
+/// Render a crisp, opaque-edged Metapy mascot tailored for the Windows color-keyed
+/// Explorer overlay (no translucent outer halo/shadow that would fringe against `#000000`).
+pub fn show_metapy_overlay_widget(
+    ui: &mut Ui,
+    rect: Rect,
+    mood: JellyMood,
+    state: MetapyVisualState,
+    phys: &mut MetapyPhysics,
+    dark_mode: bool,
+) -> egui::Response {
+    let response = ui.allocate_rect(rect, Sense::click());
+    if response.clicked() {
+        phys.poke();
+        phys.spawn_droplets(4, true, mood);
+    }
+
+    if !rect.is_positive() {
+        return response;
+    }
+
+    let painter = ui.painter_at(rect);
+    paint_fallback_jelly(&painter, rect, phys, state, dark_mode, true);
+    paint_droplets(&painter, rect, phys);
+    paint_metapy_face(&painter, rect, phys, state);
     response
 }
 
@@ -1087,12 +1114,14 @@ fn paint_fallback_jelly(
     phys: &MetapyPhysics,
     state: MetapyVisualState,
     _dark_mode: bool,
+    opaque_colorkey: bool,
 ) {
     let half = rect.width().min(rect.height()) * 0.5;
     let (c1, c2, c3, _c4) = phys.colors();
-    let mut base = rgb_f32_to_color32(c1, 224);
-    let mid = rgb_f32_to_color32(c2, 232);
-    let light = rgb_f32_to_color32(c3, 215);
+    let body_alpha = if opaque_colorkey { 255 } else { 232 };
+    let mut base = rgb_f32_to_color32(c1, body_alpha);
+    let mid = rgb_f32_to_color32(c2, body_alpha);
+    let light = rgb_f32_to_color32(c3, if opaque_colorkey { 255 } else { 215 });
     if phys.wrong_tint > 0.01 {
         base = lerp_color(
             base,
@@ -1101,50 +1130,87 @@ fn paint_fallback_jelly(
         );
     }
 
-    let body_c = metapy_to_screen([0.0, -0.10], rect, phys);
-    let rx = half * 0.54 * phys.sx;
-    let ry = half * 0.46 * phys.sy;
-    painter.add(EllipseShape::filled(body_c, Vec2::new(rx, ry), base));
-
-    // Teardrop crown swaying smoothly
+    // Single smooth 48-segment parametric teardrop silhouette (triangle fan mesh).
+    let segs: usize = 48;
     let sway = (phys.time_s * (2.0 + phys.energy * 2.4)).sin() * 0.045;
-    let tip_c = metapy_to_screen([sway, 0.36], rect, phys);
-    painter.add(EllipseShape::filled(
-        tip_c,
-        Vec2::new(half * 0.21 * phys.sx, half * 0.22 * phys.sy),
-        lerp_color(base, mid, 0.55),
+    let center_pos = metapy_to_screen([0.0, -0.08], rect, phys);
+    let center_col = lerp_color(mid, light, 0.72);
+
+    let mut mesh = Mesh::default();
+    mesh.vertices.push(Vertex {
+        pos: center_pos,
+        uv: WHITE_UV,
+        color: center_col,
+    });
+
+    let mut rim_pts = Vec::with_capacity(segs);
+    for i in 0..segs {
+        let t = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let s = t.sin();
+        let c = t.cos();
+        let h = (s + 1.0) * 0.5;
+        let taper = (1.0 - h.powf(1.75) * 0.82).max(0.14);
+        let x = c * 0.60 * taper + sway * h.powf(2.0);
+        let y = -0.48 + h * 0.98 + h.powf(3.5) * 0.10;
+        let pos = metapy_to_screen([x, y], rect, phys);
+        let v_col = lerp_color(base, mid, h * 0.65);
+        mesh.vertices.push(Vertex {
+            pos,
+            uv: WHITE_UV,
+            color: v_col,
+        });
+        rim_pts.push(pos);
+    }
+    for i in 0..segs {
+        let a = (i + 1) as u32;
+        let b = ((i + 1) % segs + 1) as u32;
+        mesh.indices.extend_from_slice(&[0, a, b]);
+    }
+    painter.add(Shape::mesh(mesh));
+
+    // Crisp rim stroke so the teardrop reads cleanly like a sticker with zero dark fringe.
+    let rim_col = lerp_color(base, Color32::from_rgb(0x3B, 0x1E, 0x2E), 0.22);
+    painter.add(Shape::closed_line(
+        rim_pts.clone(),
+        Stroke::new(1.4_f32, rim_col),
     ));
 
     // Inner bright belly & caustic glow
     let inner_c = metapy_to_screen([0.0, -0.18], rect, phys);
+    let inner_rx = half * 0.38 * phys.sx;
+    let inner_ry = half * 0.27 * phys.sy;
+    let inner_col = if opaque_colorkey {
+        lerp_color(center_col, Color32::WHITE, 0.35)
+    } else {
+        Color32::from_rgba_unmultiplied(light.r(), light.g(), light.b(), 135)
+    };
     painter.add(EllipseShape::filled(
         inner_c,
-        Vec2::new(rx * 0.72, ry * 0.62),
-        Color32::from_rgba_unmultiplied(light.r(), light.g(), light.b(), 135),
+        Vec2::new(inner_rx, inner_ry),
+        inner_col,
     ));
 
-    // Top-left dewdrop specular highlight
-    let spec_c = metapy_to_screen([-0.22, 0.14], rect, phys);
+    // Top-left dewdrop specular highlights inside the body
+    let spec_c = metapy_to_screen([-0.20, 0.12], rect, phys);
     painter.add(EllipseShape::filled(
         spec_c,
-        Vec2::new(half * 0.11 * phys.sx, half * 0.065 * phys.sy),
-        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 200),
+        Vec2::new(half * 0.105 * phys.sx, half * 0.062 * phys.sy),
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 210),
     ));
-    let mini_c = metapy_to_screen([-0.13, 0.27], rect, phys);
+    let mini_c = metapy_to_screen([-0.10, 0.26], rect, phys);
     painter.circle_filled(
         mini_c,
         half * 0.036,
-        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 190),
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 200),
     );
 
     if state == MetapyVisualState::Locked {
         let amber = Color32::from_rgb(0xFB, 0xBF, 0x24);
-        painter.add(EllipseShape::stroke(
-            body_c,
-            Vec2::new(rx, ry),
+        painter.add(Shape::closed_line(
+            rim_pts,
             Stroke::new(
                 2.0_f32,
-                Color32::from_rgba_unmultiplied(amber.r(), amber.g(), amber.b(), 165),
+                Color32::from_rgba_unmultiplied(amber.r(), amber.g(), amber.b(), 190),
             ),
         ));
     }

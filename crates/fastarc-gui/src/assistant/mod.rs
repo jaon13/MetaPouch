@@ -21,6 +21,7 @@ pub enum AssistantEvent {
     SelectionChanged {
         paths: Vec<PathBuf>,
         anchor: (f32, f32),
+        work_area: (f32, f32, f32, f32),
         is_fullscreen: bool,
     },
     ContextMenuOpened,
@@ -101,6 +102,25 @@ impl AssistantHandle {
         win_hook::notify_state_change(&self.thread_id);
     }
 
+    /// Clear cached last-selected paths so re-clicking the same file triggers the overlay again.
+    pub fn clear_last_selection(&self) {
+        #[cfg(target_os = "windows")]
+        win_hook::clear_last_selection(&self.thread_id);
+    }
+
+    /// Probe currently open Windows Explorer / Desktop selections (read-only diagnostic).
+    #[must_use]
+    pub fn probe_explorer_selections() -> Vec<(String, Vec<PathBuf>)> {
+        #[cfg(target_os = "windows")]
+        {
+            win_hook::probe_all_explorer_selections()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Vec::new()
+        }
+    }
+
     /// Signal the background assistant thread to exit and clean up tray/hook resources.
     pub fn shutdown(&self) {
         if self.stop.swap(true, Ordering::SeqCst) {
@@ -125,11 +145,19 @@ impl Drop for AssistantHandle {
     }
 }
 
-/// Apply `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` and topmost non-activating placement
-/// to the overlay viewport window on Windows so it never steals Explorer focus.
-pub fn configure_overlay_noactivate() {
+/// Apply `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED` (with `LWA_COLORKEY`)
+/// and topmost non-activating placement to the overlay viewport window on Windows
+/// so it never steals Explorer focus and pure black pixels are click-through transparent.
+#[must_use]
+pub fn configure_overlay_noactivate() -> bool {
     #[cfg(target_os = "windows")]
-    win_hook::apply_overlay_noactivate("MetaPouch Overlay");
+    {
+        win_hook::apply_overlay_noactivate("MetaPouch Overlay")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
 }
 
 /// Platform-standard MCP inbox JSON path:

@@ -536,6 +536,18 @@ impl FastArcApp {
         }
     }
 
+    /// Force the floating Explorer overlay visible for visual/diagnostic verification.
+    pub fn show_test_overlay(&mut self, sample_path: PathBuf) {
+        self.settings.assistant_enabled = true;
+        self.overlay.update_selection(
+            vec![sample_path],
+            (960.0, 540.0),
+            (0.0, 0.0, 1920.0, 1040.0),
+            false,
+            &self.settings,
+        );
+    }
+
     fn drain_worker_events(&mut self, ctx: &egui::Context) {
         while let Ok(evt) = self.worker.rx.try_recv() {
             match evt {
@@ -2455,11 +2467,13 @@ impl FastArcApp {
                 AssistantEvent::SelectionChanged {
                     paths,
                     anchor,
+                    work_area,
                     is_fullscreen,
                 } => {
                     self.overlay.update_selection(
                         paths.clone(),
                         anchor,
+                        work_area,
                         is_fullscreen,
                         &self.settings,
                     );
@@ -2511,7 +2525,10 @@ impl FastArcApp {
         let pending: Vec<OverlayAction> = self.overlay_rx.try_iter().collect();
         for action in pending {
             match action {
-                OverlayAction::Dismiss => self.overlay.hide(),
+                OverlayAction::Dismiss => {
+                    self.overlay.hide();
+                    self.assistant.clear_last_selection();
+                }
                 OverlayAction::OpenInMain(path) => {
                     self.overlay.hide();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -2729,6 +2746,10 @@ impl FastArcApp {
 }
 
 impl eframe::App for FastArcApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::TRANSPARENT.to_array()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.tray_minimize_pending {
             self.tray_minimize_pending = false;

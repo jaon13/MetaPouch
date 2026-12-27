@@ -31,9 +31,21 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if args.iter().any(|a| a == "--probe-explorer") {
+        let probes = assistant::AssistantHandle::probe_explorer_selections();
+        for (label, paths) in probes {
+            println!("{label}: {} selected", paths.len());
+            for p in paths {
+                println!("  -> {}", p.display());
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let demo_mode = args.iter().any(|a| a == "--demo");
     let tray_mode = args.iter().any(|a| a == "--tray" || a == "--assistant");
-    let initial_archive = if demo_mode {
+    let test_overlay = args.iter().any(|a| a == "--test-overlay");
+    let initial_archive = if demo_mode || test_overlay {
         build_demo_archive()
     } else {
         args.iter()
@@ -41,6 +53,11 @@ fn main() -> ExitCode {
             .map(PathBuf::from)
             .filter(|p| p.exists())
     };
+    let overlay_sample = test_overlay.then(|| {
+        initial_archive
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("sample_archive.zip"))
+    });
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -55,12 +72,11 @@ fn main() -> ExitCode {
         "MetaPouch",
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(FastArcApp::new(
-                cc,
-                initial_archive,
-                demo_mode,
-                tray_mode,
-            )))
+            let mut app = FastArcApp::new(cc, initial_archive, demo_mode, tray_mode);
+            if let Some(sample) = overlay_sample {
+                app.show_test_overlay(sample);
+            }
+            Ok(Box::new(app))
         }),
     );
     match res {

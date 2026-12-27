@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::Sender;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, IServiceProvider,
@@ -20,20 +23,22 @@ use windows::Win32::UI::Shell::{
     IFolderView, IShellBrowser, IShellItemArray, IShellWindows, IWebBrowserApp, NIF_ICON,
     NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, QUNS_BUSY, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, SID_STopLevelBrowser,
-    SIGDN_FILESYSPATH, SVGIO_SELECTION, Shell_NotifyIconW, ShellWindows,
+    SIGDN_FILESYSPATH, SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH, Shell_NotifyIconW,
+    ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EVENT_OBJECT_FOCUS,
-    EVENT_OBJECT_SELECTION, EVENT_SYSTEM_MENUPOPUPSTART, FindWindowW, GWL_EXSTYLE, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HWND_TOPMOST, IDI_APPLICATION, KillTimer, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, PostMessageW, PostThreadMessageW, RegisterClassExW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    EVENT_OBJECT_SELECTIONWITHIN, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPSTART,
+    FindWindowExW, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_TOPMOST, IDI_APPLICATION,
+    KillTimer, LWA_COLORKEY, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    PostMessageW, PostThreadMessageW, RegisterClassExW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{Interface, PCWSTR, VARIANT, w};
 
@@ -41,9 +46,12 @@ use super::AssistantEvent;
 
 const WM_TRAYICON: u32 = WM_USER + 41;
 const WM_REFRESH_STATE: u32 = WM_USER + 42;
+const WM_CLEAR_SELECTION: u32 = WM_USER + 43;
 const TRAY_ICON_ID: u32 = 1;
 const TIMER_DEBOUNCE_ID: usize = 7;
+const TIMER_POLL_ID: usize = 8;
 const DEBOUNCE_MS: u32 = 80;
+const FALLBACK_POLL_MS: u32 = 200;
 
 const ID_TRAY_OPEN: usize = 1001;
 const ID_TRAY_TOGGLE: usize = 1002;
@@ -173,23 +181,37 @@ pub fn notify_state_change(thread_id_slot: &AtomicU32) {
     }
 }
 
-pub fn apply_overlay_noactivate(title: &str) {
+pub fn clear_last_selection(thread_id_slot: &AtomicU32) {
+    let tid = thread_id_slot.load(Ordering::Acquire);
+    if tid != 0 {
+        // SAFETY: Posting a custom `WM_USER`-based message wakes the assistant thread safely.
+        drop(unsafe { PostThreadMessageW(tid, WM_CLEAR_SELECTION, WPARAM(0), LPARAM(0)) });
+    }
+}
+
+pub fn apply_overlay_noactivate(title: &str) -> bool {
     let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
     let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) }) else {
-        return;
+        return false;
     };
     if hwnd.is_invalid() {
-        return;
+        return false;
     }
     // SAFETY: `hwnd` is a valid top-level window handle belonging to our process.
     let cur = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-    let desired = cur | (WS_EX_TOOLWINDOW.0 as isize) | (WS_EX_NOACTIVATE.0 as isize);
+    let desired = cur
+        | (WS_EX_TOOLWINDOW.0 as isize)
+        | (WS_EX_NOACTIVATE.0 as isize)
+        | (WS_EX_LAYERED.0 as isize);
     if desired != cur {
         // SAFETY: Updating extended window styles on our own overlay window preserves invariants.
         let _ = unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired) };
     }
-    // SAFETY: Keeps the overlay topmost without activating or moving/resizing it.
+    // SAFETY: `hwnd` belongs to our process and has `WS_EX_LAYERED`; pure `#000000` pixels become
+    // visually transparent and mouse click-through without WGL/DWM alpha-buffer quirks.
+    let layered_res = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_COLORKEY) };
+    // SAFETY: Keeps the overlay topmost without activating or moving/resizing it, applying style changes.
     drop(unsafe {
         SetWindowPos(
             hwnd,
@@ -198,9 +220,10 @@ pub fn apply_overlay_noactivate(title: &str) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )
     });
+    layered_res.is_ok()
 }
 
 fn run_assistant_loop(
@@ -237,12 +260,23 @@ fn run_assistant_loop(
 
     let hooks = install_win_event_hooks();
     let _hooks_guard = WinEventGuard { hooks };
+    // Lightweight fallback poll only runs COM queries when Explorer or Desktop is foreground.
+    // SAFETY: Starts a periodic timer on our thread's hidden message window.
+    let _poll_timer = unsafe { SetTimer(hwnd, TIMER_POLL_ID, FALLBACK_POLL_MS, None) };
 
     let mut msg = MSG::default();
     // SAFETY: `msg` points to a valid stack `MSG` structure on this thread's message queue.
     while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.as_bool() {
         if stop.load(Ordering::Acquire) {
             break;
+        }
+        if msg.message == WM_CLEAR_SELECTION {
+            HOOK_STATE.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    rt.last_paths.clear();
+                }
+            });
+            continue;
         }
         if msg.message == WM_REFRESH_STATE {
             HOOK_STATE.with(|cell| {
@@ -265,6 +299,8 @@ fn run_assistant_loop(
     HOOK_STATE.with(|cell| {
         let _ = cell.borrow_mut().take();
     });
+    // SAFETY: Stops the periodic fallback timer before destroying the message window.
+    drop(unsafe { KillTimer(hwnd, TIMER_POLL_ID) });
 }
 
 fn create_message_window() -> Option<HWND> {
@@ -336,11 +372,12 @@ fn add_tray_icon(hwnd: HWND) -> bool {
 fn install_win_event_hooks() -> Vec<HWINEVENTHOOK> {
     let mut hooks = Vec::new();
     let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    // Hook FOCUS..=SELECTIONWITHIN (0x8005..=0x8009) so single/multi/shift-clicks all trigger.
     // SAFETY: Out-of-context WinEventHooks invoke `win_event_proc` on this thread's message loop.
     let sel_hook = unsafe {
         SetWinEventHook(
             EVENT_OBJECT_FOCUS,
-            EVENT_OBJECT_SELECTION,
+            EVENT_OBJECT_SELECTIONWITHIN,
             None,
             Some(win_event_proc),
             0,
@@ -350,6 +387,23 @@ fn install_win_event_hooks() -> Vec<HWINEVENTHOOK> {
     };
     if !sel_hook.is_invalid() {
         hooks.push(sel_hook);
+    }
+
+    // Hook foreground window changes so switching into Explorer checks its selection immediately.
+    // SAFETY: Out-of-context WinEventHook runs on this thread's message loop.
+    let fg_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            flags,
+        )
+    };
+    if !fg_hook.is_invalid() {
+        hooks.push(fg_hook);
     }
 
     // SAFETY: Out-of-context WinEventHook notifies when a context menu popup starts.
@@ -390,10 +444,13 @@ unsafe extern "system" fn win_event_proc(
             return;
         }
         if event == EVENT_SYSTEM_MENUPOPUPSTART {
+            rt.last_paths.clear();
             emit_event(rt, AssistantEvent::ContextMenuOpened);
             return;
         }
-        if event == EVENT_OBJECT_FOCUS || event == EVENT_OBJECT_SELECTION {
+        if (EVENT_OBJECT_FOCUS..=EVENT_OBJECT_SELECTIONWITHIN).contains(&event)
+            || event == EVENT_SYSTEM_FOREGROUND
+        {
             // SAFETY: Resets/starts a one-shot debounce timer on our hidden message window.
             let _timer = unsafe { SetTimer(rt.hwnd, TIMER_DEBOUNCE_ID, DEBOUNCE_MS, None) };
             rt.timer_active = true;
@@ -417,6 +474,17 @@ unsafe extern "system" fn wnd_proc(
                 };
                 if let Some(rt) = borrow.as_mut() {
                     rt.timer_active = false;
+                    poll_explorer_selection(rt);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_POLL_ID => {
+            HOOK_STATE.with(|cell| {
+                let Ok(mut borrow) = cell.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(rt) = borrow.as_mut() {
                     poll_explorer_selection(rt);
                 }
             });
@@ -552,6 +620,26 @@ fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
+fn monitor_work_area_for(pt: POINT) -> (f32, f32, f32, f32) {
+    // SAFETY: Queries the monitor containing `pt` (falling back to nearest).
+    let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is properly initialized with matching `cbSize`.
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        (
+            info.rcWork.left as f32,
+            info.rcWork.top as f32,
+            info.rcWork.right as f32,
+            info.rcWork.bottom as f32,
+        )
+    } else {
+        (0.0, 0.0, 1920.0, 1080.0)
+    }
+}
+
 fn poll_explorer_selection(rt: &mut HookRuntime) {
     if !rt.enabled.load(Ordering::Relaxed) {
         if !rt.last_paths.is_empty() {
@@ -572,15 +660,18 @@ fn poll_explorer_selection(rt: &mut HookRuntime) {
     }
 
     let class = window_class_name(fg);
-    if class != "CabinetWClass" && class != "ExploreWClass" {
+    let paths = if class == "CabinetWClass" || class == "ExploreWClass" {
+        query_explorer_selected_paths(fg)
+    } else if class == "Progman" || class == "WorkerW" {
+        query_desktop_selected_paths()
+    } else {
         if !rt.last_paths.is_empty() {
             rt.last_paths.clear();
             emit_event(rt, AssistantEvent::SelectionCleared);
         }
         return;
-    }
+    };
 
-    let paths = query_explorer_selected_paths(fg);
     if paths.is_empty() {
         if !rt.last_paths.is_empty() {
             rt.last_paths.clear();
@@ -591,35 +682,90 @@ fn poll_explorer_selection(rt: &mut HookRuntime) {
     if paths != rt.last_paths {
         rt.last_paths.clone_from(&paths);
         let mut pt = POINT::default();
-        // SAFETY: Reads the current mouse position to anchor the overlay near the user's selection.
+        // SAFETY: Reads the current mouse position in physical screen coordinates.
         drop(unsafe { GetCursorPos(&mut pt) });
-        let anchor = ((pt.x as f32 + 18.0).max(0.0), (pt.y as f32 - 36.0).max(0.0));
+        let work_area = monitor_work_area_for(pt);
+        let anchor = (pt.x as f32, pt.y as f32);
         let is_fullscreen = is_fullscreen_busy();
         emit_event(
             rt,
             AssistantEvent::SelectionChanged {
                 paths,
                 anchor,
+                work_area,
                 is_fullscreen,
             },
         );
     }
 }
 
-fn query_explorer_selected_paths(target_hwnd: HWND) -> Vec<PathBuf> {
+fn read_browser_selection(browser: &IShellBrowser) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    // SAFETY: Retrieves the active tab's `IShellView`.
+    let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else {
+        return out;
+    };
+    let Ok(folder_view) = view.cast::<IFolderView>() else {
+        return out;
+    };
+    // SAFETY: Requests the currently selected items as an `IShellItemArray`.
+    let Ok(items) = (unsafe { folder_view.Items::<IShellItemArray>(SVGIO_SELECTION) }) else {
+        return out;
+    };
+    // SAFETY: Queries the number of selected shell items.
+    let Ok(sel_count) = (unsafe { items.GetCount() }) else {
+        return out;
+    };
+    for j in 0..sel_count {
+        // SAFETY: `j` is within `0..sel_count`.
+        let Ok(item) = (unsafe { items.GetItemAt(j) }) else {
+            continue;
+        };
+        // SAFETY: Requests a filesystem path allocated via the COM task allocator.
+        let Ok(pwstr) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
+            continue;
+        };
+        if !pwstr.is_null() {
+            // SAFETY: `pwstr` is a valid NUL-terminated UTF-16 string owned until `CoTaskMemFree`.
+            if let Ok(path_str) = unsafe { pwstr.to_string() }
+                && !path_str.is_empty()
+            {
+                out.push(PathBuf::from(path_str));
+            }
+            // SAFETY: Balances the allocation returned by `IShellItem::GetDisplayName`.
+            unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+        }
+    }
+    out
+}
+
+fn query_explorer_selected_paths(target_hwnd: HWND) -> Vec<PathBuf> {
     // SAFETY: Called on our STA COM-initialized thread to enumerate open Shell Explorer windows.
     let Ok(shell_windows) =
         (unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) })
     else {
-        return out;
+        return Vec::new();
     };
     // SAFETY: `shell_windows` is a valid COM interface pointer.
     let Ok(count) = (unsafe { shell_windows.Count() }) else {
-        return out;
+        return Vec::new();
     };
 
+    // Windows 11 tabbed Explorer places the active tab's `ShellTabWindowClass` first in Z-order.
+    // SAFETY: Searches direct child windows of the foreground Explorer window.
+    let active_tab_hwnd = unsafe {
+        FindWindowExW(
+            target_hwnd,
+            HWND::default(),
+            w!("ShellTabWindowClass"),
+            None,
+        )
+    }
+    .ok()
+    .filter(|h| !h.is_invalid());
+
     let target_raw = target_hwnd.0 as isize;
+    let mut fallback = Vec::new();
     for i in 0..count {
         let idx = VARIANT::from(i);
         // SAFETY: `idx` is a valid VT_I4 `VARIANT` indexing `0..count`.
@@ -639,47 +785,94 @@ fn query_explorer_selected_paths(target_hwnd: HWND) -> Vec<PathBuf> {
         let Ok(sp) = web_app.cast::<IServiceProvider>() else {
             continue;
         };
-        // SAFETY: Queries the active `IShellBrowser` service for this Explorer window.
+        // SAFETY: Queries the `IShellBrowser` service for this tab/window.
         let Ok(browser) = (unsafe { sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) })
         else {
             continue;
         };
-        // SAFETY: Retrieves the active tab's `IShellView`.
-        let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else {
-            continue;
-        };
-        let Ok(folder_view) = view.cast::<IFolderView>() else {
-            continue;
-        };
-        // SAFETY: Requests the currently selected items as an `IShellItemArray`.
-        let Ok(items) = (unsafe { folder_view.Items::<IShellItemArray>(SVGIO_SELECTION) }) else {
-            continue;
-        };
-        // SAFETY: Queries the number of selected shell items.
-        let Ok(sel_count) = (unsafe { items.GetCount() }) else {
-            continue;
-        };
-        for j in 0..sel_count {
-            // SAFETY: `j` is within `0..sel_count`.
-            let Ok(item) = (unsafe { items.GetItemAt(j) }) else {
-                continue;
-            };
-            // SAFETY: Requests a filesystem path allocated via the COM task allocator.
-            let Ok(pwstr) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
-                continue;
-            };
-            if !pwstr.is_null() {
-                // SAFETY: `pwstr` is a valid NUL-terminated UTF-16 string owned until `CoTaskMemFree`.
-                if let Ok(path_str) = unsafe { pwstr.to_string() }
-                    && !path_str.is_empty()
-                {
-                    out.push(PathBuf::from(path_str));
-                }
-                // SAFETY: Balances the allocation returned by `IShellItem::GetDisplayName`.
-                unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
-            }
+        if let Some(active_tab) = active_tab_hwnd
+            // SAFETY: `IShellBrowser` inherits `IOleWindow::GetWindow`, returning the tab HWND.
+            && let Ok(tab_hwnd) = (unsafe { browser.GetWindow() })
+            && tab_hwnd == active_tab
+        {
+            return read_browser_selection(&browser);
         }
-        break;
+        let sel = read_browser_selection(&browser);
+        if active_tab_hwnd.is_none() && !sel.is_empty() {
+            return sel;
+        }
+        if fallback.is_empty() && !sel.is_empty() {
+            fallback = sel;
+        }
     }
-    out
+    fallback
+}
+
+fn query_desktop_selected_paths() -> Vec<PathBuf> {
+    // SAFETY: Called on our STA COM-initialized thread to query the Shell Desktop view.
+    let Ok(shell_windows) =
+        (unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) })
+    else {
+        return Vec::new();
+    };
+    let empty = VARIANT::default();
+    let mut hwnd_int = 0i32;
+    // SAFETY: Queries the desktop shell browser window via `SWC_DESKTOP | SWFO_NEEDDISPATCH`.
+    let Ok(disp) = (unsafe {
+        shell_windows.FindWindowSW(
+            &empty,
+            &empty,
+            SWC_DESKTOP,
+            &mut hwnd_int,
+            SWFO_NEEDDISPATCH,
+        )
+    }) else {
+        return Vec::new();
+    };
+    let Ok(sp) = disp.cast::<IServiceProvider>() else {
+        return Vec::new();
+    };
+    // SAFETY: Queries the desktop `IShellBrowser` service.
+    let Ok(browser) = (unsafe { sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) }) else {
+        return Vec::new();
+    };
+    read_browser_selection(&browser)
+}
+
+/// Read-only diagnostic enumerating all open Shell Explorer windows/tabs and Desktop selection.
+pub fn probe_all_explorer_selections() -> Vec<(String, Vec<PathBuf>)> {
+    let _co_guard = CoGuard::init_sta();
+    let mut results = Vec::new();
+    // SAFETY: Called on our COM-initialized thread for read-only inspection.
+    let shell_windows_opt =
+        unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) }.ok();
+    if let Some(shell_windows) = shell_windows_opt {
+        // SAFETY: `shell_windows` is a valid COM interface pointer.
+        let count = unsafe { shell_windows.Count() }.unwrap_or(0);
+        for i in 0..count {
+            let idx = VARIANT::from(i);
+            // SAFETY: `idx` is a valid VT_I4 `VARIANT` within `0..count`.
+            let Ok(disp) = (unsafe { shell_windows.Item(&idx) }) else {
+                continue;
+            };
+            let Ok(web_app) = disp.cast::<IWebBrowserApp>() else {
+                continue;
+            };
+            // SAFETY: Queries the Explorer top-level HWND and active selection.
+            let hwnd_val = unsafe { web_app.HWND() }.map(|h| h.0).unwrap_or(0);
+            let Ok(sp) = web_app.cast::<IServiceProvider>() else {
+                continue;
+            };
+            // SAFETY: Queries `IShellBrowser` for this Explorer tab.
+            let Ok(browser) = (unsafe { sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) })
+            else {
+                continue;
+            };
+            let sel = read_browser_selection(&browser);
+            results.push((format!("Explorer HWND={hwnd_val}"), sel));
+        }
+    }
+    let desk = query_desktop_selected_paths();
+    results.push(("Desktop".to_owned(), desk));
+    results
 }

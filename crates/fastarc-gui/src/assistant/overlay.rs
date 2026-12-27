@@ -9,7 +9,9 @@ use crossbeam_channel::Sender;
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke, Vec2};
 use fastarc_core::FormatId;
 
-use crate::components::metapy_jelly::{MetapyPhysics, MetapyVisualState, show_metapy_widget};
+use crate::components::metapy_jelly::{
+    MetapyPhysics, MetapyVisualState, show_metapy_overlay_widget,
+};
 use crate::settings::{JellyMood, MetaPouchSettings};
 use crate::theme::{CleanroomPalette, ThemeVariant, mood_accent};
 
@@ -92,7 +94,9 @@ pub struct OverlayShared {
 pub struct OverlayState {
     pub visible: bool,
     pub paths: Vec<PathBuf>,
-    pub anchor: (f32, f32),
+    pub anchor_phys: (f32, f32),
+    pub work_area_phys: Option<(f32, f32, f32, f32)>,
+    pub anchor_dirty: bool,
     pub radial_page: usize,
     pub pocket: Vec<PathBuf>,
     pub dup_identical: Option<bool>,
@@ -119,7 +123,9 @@ impl OverlayState {
         Self {
             visible: false,
             paths: Vec::new(),
-            anchor: (200.0, 200.0),
+            anchor_phys: (600.0, 400.0),
+            work_area_phys: None,
+            anchor_dirty: false,
             radial_page: 0,
             pocket: Vec::new(),
             dup_identical: None,
@@ -130,7 +136,8 @@ impl OverlayState {
     pub fn update_selection(
         &mut self,
         paths: Vec<PathBuf>,
-        anchor: (f32, f32),
+        anchor_phys: (f32, f32),
+        work_area_phys: (f32, f32, f32, f32),
         is_fullscreen: bool,
         settings: &MetaPouchSettings,
     ) {
@@ -147,7 +154,9 @@ impl OverlayState {
         }
 
         self.paths = paths;
-        self.anchor = anchor;
+        self.anchor_phys = anchor_phys;
+        self.work_area_phys = Some(work_area_phys);
+        self.anchor_dirty = true;
         self.radial_page = 0;
         self.dup_identical = None;
         self.visible = true;
@@ -156,6 +165,7 @@ impl OverlayState {
 
     pub fn hide(&mut self) {
         self.visible = false;
+        self.anchor_dirty = false;
         self.dup_identical = None;
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         s.hover_tip = None;
@@ -186,22 +196,45 @@ impl OverlayState {
         }
         self.sync_shared(settings);
 
+        // Convert physical screen coordinates into egui logical points and clamp inside work area.
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let mut lx = self.anchor_phys.0 / ppp - OVERLAY_SIZE[0] * 0.5;
+        let mut ly = self.anchor_phys.1 / ppp - 148.0;
+        if let Some((wl, wt, wr, wb)) = self.work_area_phys {
+            let min_x = wl / ppp;
+            let min_y = wt / ppp;
+            let max_x = (wr / ppp - OVERLAY_SIZE[0]).max(min_x);
+            let max_y = (wb / ppp - OVERLAY_SIZE[1]).max(min_y);
+            lx = lx.clamp(min_x, max_x);
+            ly = ly.clamp(min_y, max_y);
+        }
+
         let vp_id = egui::ViewportId::from_hash_of("metapy_overlay");
         let builder = egui::ViewportBuilder::default()
             .with_title("MetaPouch Overlay")
             .with_decorations(false)
             .with_transparent(true)
+            .with_active(false)
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(false)
             .with_inner_size(OVERLAY_SIZE)
-            .with_position([self.anchor.0, self.anchor.1]);
+            .with_position([lx, ly]);
 
         let shared = Arc::clone(&self.shared);
         let tx = action_tx.clone();
         ctx.show_viewport_deferred(vp_id, builder, move |ctx, _class| {
             render_overlay_viewport(ctx, &shared, &tx);
         });
+
+        if self.anchor_dirty {
+            ctx.send_viewport_cmd_to(
+                vp_id,
+                egui::ViewportCommand::OuterPosition(Pos2::new(lx, ly)),
+            );
+            ctx.request_repaint_of(vp_id);
+            self.anchor_dirty = false;
+        }
     }
 }
 
@@ -250,8 +283,7 @@ fn render_overlay_viewport(
 ) {
     let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
     if !state.style_applied {
-        configure_overlay_noactivate();
-        state.style_applied = true;
+        state.style_applied = configure_overlay_noactivate();
     }
 
     let now = Instant::now();
@@ -297,20 +329,26 @@ fn render_overlay_viewport(
         .phys
         .step(dt, MetapyVisualState::Idle, mood, (0.0, 0.0));
 
+    let panel_fill = if cfg!(target_os = "windows") {
+        // Matches `LWA_COLORKEY` (`COLORREF(0)`) so empty overlay pixels are transparent & click-through.
+        Color32::BLACK
+    } else {
+        Color32::TRANSPARENT
+    };
+
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+        .frame(egui::Frame::new().fill(panel_fill))
         .show(ctx, |ui| {
             let rect = ui.max_rect();
             let center = Pos2::new(rect.center().x, rect.top() + 114.0);
             let metapy_rect = Rect::from_center_size(center, Vec2::splat(METAPY_OVERLAY_PX));
 
-            let resp = show_metapy_widget(
+            let resp = show_metapy_overlay_widget(
                 ui,
                 metapy_rect,
                 mood,
                 MetapyVisualState::Idle,
                 &mut state.phys,
-                None,
                 dark_mode,
             );
             if resp.clicked()
@@ -397,19 +435,15 @@ fn render_overlay_viewport(
 
                 let is_danger = kind == RadialKind::Delete;
                 let bg = if dark_mode {
-                    Color32::from_rgba_unmultiplied(
-                        0x14,
-                        0x16,
-                        0x2C,
-                        if hovered { 250 } else { 226 },
-                    )
+                    if hovered {
+                        Color32::from_rgb(0x22, 0x26, 0x4A)
+                    } else {
+                        Color32::from_rgb(0x16, 0x19, 0x33)
+                    }
+                } else if hovered {
+                    Color32::from_rgb(0xEE, 0xF1, 0xFF)
                 } else {
-                    Color32::from_rgba_unmultiplied(
-                        0xFF,
-                        0xFF,
-                        0xFF,
-                        if hovered { 252 } else { 234 },
-                    )
+                    Color32::from_rgb(0xFA, 0xFB, 0xFF)
                 };
                 let stroke_col = if hovered {
                     if is_danger { palette.danger } else { accent_a }
@@ -428,7 +462,7 @@ fn render_overlay_viewport(
                 ui.painter().circle_stroke(
                     pos,
                     ACTION_CIRCLE_RADIUS,
-                    Stroke::new(1.3_f32, stroke_col),
+                    Stroke::new(1.4_f32, stroke_col),
                 );
                 paint_radial_vector_icon(ui.painter(), pos, kind, fg);
 
@@ -487,9 +521,9 @@ fn render_overlay_viewport(
             // 1-line summary pill directly beneath Metapy
             let summary = summarize_selection(&state.paths, state.dup_identical);
             let pill_bg = if dark_mode {
-                Color32::from_rgba_unmultiplied(0x10, 0x12, 0x26, 228)
+                Color32::from_rgb(0x16, 0x19, 0x33)
             } else {
-                Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 236)
+                Color32::from_rgb(0xFA, 0xFB, 0xFF)
             };
             let pill_text = state.hover_tip.as_deref().unwrap_or(summary.as_str());
             let pill_rect = Rect::from_center_size(
@@ -501,7 +535,7 @@ fn render_overlay_viewport(
             ui.painter().rect_stroke(
                 pill_rect,
                 CornerRadius::same(13),
-                Stroke::new(1.0_f32, palette.border),
+                Stroke::new(1.4_f32, palette.border),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
