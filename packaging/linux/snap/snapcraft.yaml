@@ -15,10 +15,12 @@ description: |
 grade: stable
 confinement: strict
 license: Proprietary
-# Resolved from the unpacked release tarball; alternatively export into snap/gui/ before building
-icon: share/icons/hicolor/256x256/apps/io.github.jaon13.MetaPouch.png
+icon: snap/gui/icon.png
 website: https://github.com/jaon13/MetaPouch-Public
 issues: https://github.com/jaon13/MetaPouch-Public/issues
+
+platforms:
+  amd64:
 
 apps:
   meta-pouch:
@@ -29,7 +31,6 @@ apps:
       - home
       - removable-media
       - network
-      - opengl
   cli:
     command: bin/metapouch
     plugs:
@@ -43,3 +44,11 @@ parts:
     source-type: tar
     stage-packages:
       - curl
+    override-build: |
+      set -e
+      craftctl default
+      DESKTOP="$CRAFT_PART_INSTALL/share/applications/io.github.jaon13.MetaPouch.desktop"
+      if [ -f "$DESKTOP" ]; then
+        sed -i 's|^Exec=.*|Exec=meta-pouch %F|' "$DESKTOP"
+        sed -i 's|^Icon=.*|Icon=${SNAP}/meta/gui/icon.png|' "$DESKTOP"
+      fi

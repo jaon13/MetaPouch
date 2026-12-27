@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>io.github.jaon13.MetaPouch</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>LicenseRef-proprietary</project_license>
+  <project_license>LicenseRef-proprietary=https://github.com/jaon13/MetaPouch-Public/blob/main/LICENSE-COMMERCIAL.md</project_license>
 
   <name>Meta-Pouch</name>
   <summary>Fast, local-first archive manager and encryptor</summary>
@@ -32,6 +32,21 @@
   </description>
 
   <launchable type="desktop-id">io.github.jaon13.MetaPouch.desktop</launchable>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Main archive workbench with Metapy assistant (English)</caption>
+      <image>https://raw.githubusercontent.com/jaon13/MetaPouch-Public/main/screenshots/store_02_main_en.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Main archive workbench in Korean</caption>
+      <image>https://raw.githubusercontent.com/jaon13/MetaPouch-Public/main/screenshots/store_01_main_ko.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Explorer floating assistant preview</caption>
+      <image>https://raw.githubusercontent.com/jaon13/MetaPouch-Public/main/screenshots/store_03_overlay_stage_ko.png</image>
+    </screenshot>
+  </screenshots>
 
   <categories>
     <category>Utility</category>
