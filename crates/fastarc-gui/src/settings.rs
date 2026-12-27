@@ -6,6 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::LanguagePref;
 
+/// Default cooldown between brief Metapy sponsor appearances (1 hour).
+pub const DEFAULT_AD_COOLDOWN_SECS: u64 = 3600;
+/// Maximum duration of each brief Metapy sponsor appearance (<= 15 seconds).
+pub const AD_SHOW_DURATION_SECS: f32 = 13.5;
+
 /// Selectable liquid-jelly color moods for the Metapy mascot and UI accents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum JellyMood {
@@ -83,6 +88,7 @@ pub struct MetaPouchSettings {
     pub mcp_ai_enabled: bool,
     pub language: LanguagePref,
     pub online_feed_enabled: bool,
+    pub last_ad_shown_unix_secs: u64,
 }
 
 impl Default for MetaPouchSettings {
@@ -101,11 +107,19 @@ impl Default for MetaPouchSettings {
             mcp_ai_enabled: false,
             language: LanguagePref::Auto,
             online_feed_enabled: true,
+            last_ad_shown_unix_secs: 0,
         }
     }
 }
 
 impl MetaPouchSettings {
+    /// Returns `true` when enough time has passed since the last sponsor appearance.
+    #[must_use]
+    pub const fn is_ad_cooldown_ready(&self, now_unix_secs: u64, cooldown_secs: u64) -> bool {
+        self.last_ad_shown_unix_secs == 0
+            || now_unix_secs.saturating_sub(self.last_ad_shown_unix_secs) >= cooldown_secs
+    }
+
     /// Platform-standard settings file path:
     /// - Windows: `%APPDATA%/MetaPouch/settings.json`
     /// - Unix: `$XDG_CONFIG_HOME/metapouch/settings.json` or `~/.config/metapouch/settings.json`
@@ -251,6 +265,7 @@ mod tests {
             mcp_ai_enabled: true,
             language: LanguagePref::Ja,
             online_feed_enabled: false,
+            last_ad_shown_unix_secs: 1_700_000_000,
         };
         let save_res = custom.save_to(&path);
         assert!(save_res.is_ok());
@@ -275,6 +290,7 @@ mod tests {
         assert!(!partial.mcp_ai_enabled);
         assert_eq!(partial.language, LanguagePref::Auto);
         assert!(partial.online_feed_enabled);
+        assert_eq!(partial.last_ad_shown_unix_secs, 0);
 
         // Corrupt JSON falls back cleanly to Default
         assert!(std::fs::write(&path, "{not valid json").is_ok());
@@ -282,5 +298,16 @@ mod tests {
         assert_eq!(corrupt, MetaPouchSettings::default());
 
         assert!(std::fs::remove_dir_all(&dir).is_ok());
+    }
+
+    #[test]
+    fn ad_cooldown_respects_elapsed_seconds_and_clock_skew() {
+        let mut s = MetaPouchSettings::default();
+        assert!(s.is_ad_cooldown_ready(1_000, DEFAULT_AD_COOLDOWN_SECS));
+        s.last_ad_shown_unix_secs = 1_000;
+        assert!(!s.is_ad_cooldown_ready(900, DEFAULT_AD_COOLDOWN_SECS));
+        assert!(!s.is_ad_cooldown_ready(1_000 + 3_599, DEFAULT_AD_COOLDOWN_SECS));
+        assert!(s.is_ad_cooldown_ready(1_000 + 3_600, DEFAULT_AD_COOLDOWN_SECS));
+        assert!(s.is_ad_cooldown_ready(1_000 + 7_200, DEFAULT_AD_COOLDOWN_SECS));
     }
 }

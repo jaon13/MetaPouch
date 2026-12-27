@@ -6,22 +6,36 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
+    epaint::EllipseShape,
+};
 use fastarc_core::FormatId;
 
 use crate::components::metapy_jelly::{
-    MetapyGlRenderer, MetapyPhysics, MetapyVisualState, show_metapy_overlay_widget,
+    MetapyGlRenderer, MetapyPhysics, MetapyVisualState, lerp_rgb, paint_four_point_sparkle,
+    rgb_f32_to_color32, rotated_rounded_rect_pts, show_metapy_overlay_widget,
 };
 use crate::i18n::{UiLanguage, tr};
-use crate::settings::{JellyMood, MetaPouchSettings};
-use crate::theme::{CleanroomPalette, ThemeVariant, mood_accent};
+use crate::settings::{AD_SHOW_DURATION_SECS, JellyMood, MetaPouchSettings};
+use crate::theme::{CleanroomPalette, ThemeVariant, lerp_color, mood_accent};
 
 use super::{configure_overlay_noactivate, paginate_actions, summarize_selection_in};
 
 const OVERLAY_SIZE: [f32; 2] = [320.0, 260.0];
+const OVERLAY_AD_SIZE: [f32; 2] = [420.0, 308.0];
 const METAPY_OVERLAY_PX: f32 = 96.0;
 const RADIAL_RADIUS: f32 = 74.0;
 const ACTION_CIRCLE_RADIUS: f32 = 21.0;
+
+/// Localized sponsor copy presented on the temporary Explorer overlay Mini Stage.
+#[derive(Debug, Clone)]
+pub struct OverlayAdContent {
+    pub speech: String,
+    pub panel_title: String,
+    pub panel_sub: String,
+    pub url: String,
+}
 
 /// Actions triggered from the floating Explorer Metapy overlay.
 #[derive(Debug, Clone)]
@@ -37,6 +51,8 @@ pub enum OverlayAction {
     PocketAdd(Vec<PathBuf>),
     PocketCompress,
     SendToMcpInbox(Vec<PathBuf>),
+    OpenSponsorUrl(String),
+    DismissAd,
     Dismiss,
 }
 
@@ -90,6 +106,10 @@ pub struct OverlayShared {
     pub language: UiLanguage,
     pub metapy_pocket_enabled: bool,
     pub mcp_ai_enabled: bool,
+    pub ad_content: Option<OverlayAdContent>,
+    pub ad_started_at: Option<Instant>,
+    pub ad_duration_secs: f32,
+    pub last_size_is_ad: bool,
     pub last_frame: Instant,
     pub style_applied: bool,
 }
@@ -146,6 +166,10 @@ impl OverlayState {
             language,
             metapy_pocket_enabled: true,
             mcp_ai_enabled: false,
+            ad_content: None,
+            ad_started_at: None,
+            ad_duration_secs: AD_SHOW_DURATION_SECS,
+            last_size_is_ad: false,
             last_frame: Instant::now(),
             style_applied: false,
         };
@@ -192,12 +216,42 @@ impl OverlayState {
         self.sync_shared(settings);
     }
 
+    /// Launch the temporary Mini Stage (`미니 무대`) sponsor performance inside the overlay.
+    pub fn trigger_ad_stage(&mut self, content: OverlayAdContent, duration_secs: f32) {
+        let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        s.ad_content = Some(content);
+        s.ad_started_at = Some(Instant::now());
+        s.ad_duration_secs = duration_secs.clamp(3.0, 15.0);
+        let mood = s.mood;
+        s.phys.poke();
+        s.phys.spawn_droplets(6, true, mood);
+        self.anchor_dirty = true;
+    }
+
+    /// Immediately fold away any active Mini Stage sponsor performance without closing the overlay.
+    pub fn clear_ad_stage(&self) {
+        let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        s.ad_content = None;
+        s.ad_started_at = None;
+        s.phys.set_speaking(false);
+    }
+
+    /// Returns `true` while the Mini Stage sponsor performance is still active.
+    #[must_use]
+    pub fn is_ad_stage_active(&self) -> bool {
+        let s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        s.ad_started_at.is_some()
+    }
+
     pub fn hide(&mut self) {
         self.visible = false;
         self.anchor_dirty = false;
         self.dup_identical = None;
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         s.hover_tip = None;
+        s.ad_content = None;
+        s.ad_started_at = None;
+        s.phys.set_speaking(false);
         s.style_applied = false;
     }
 
@@ -229,15 +283,38 @@ impl OverlayState {
         }
         self.sync_shared(settings);
 
+        // Choose viewport size cleanly between compact normal overlay and Mini Stage showcase.
+        let ad_mode = {
+            let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(started) = s.ad_started_at
+                && started.elapsed().as_secs_f32() >= s.ad_duration_secs
+            {
+                s.ad_started_at = None;
+                s.ad_content = None;
+                s.phys.set_speaking(false);
+            }
+            let active = s.ad_started_at.is_some();
+            if active != s.last_size_is_ad {
+                s.last_size_is_ad = active;
+                self.anchor_dirty = true;
+            }
+            active
+        };
+        let vp_size = if ad_mode {
+            OVERLAY_AD_SIZE
+        } else {
+            OVERLAY_SIZE
+        };
+
         // Convert physical screen coordinates into egui logical points and clamp inside work area.
         let ppp = ctx.pixels_per_point().max(1.0);
-        let mut lx = self.anchor_phys.0 / ppp - OVERLAY_SIZE[0] * 0.5;
-        let mut ly = self.anchor_phys.1 / ppp - 148.0;
+        let mut lx = self.anchor_phys.0 / ppp - vp_size[0] * 0.5;
+        let mut ly = self.anchor_phys.1 / ppp - if ad_mode { 182.0 } else { 148.0 };
         if let Some((wl, wt, wr, wb)) = self.work_area_phys {
             let min_x = wl / ppp;
             let min_y = wt / ppp;
-            let max_x = (wr / ppp - OVERLAY_SIZE[0]).max(min_x);
-            let max_y = (wb / ppp - OVERLAY_SIZE[1]).max(min_y);
+            let max_x = (wr / ppp - vp_size[0]).max(min_x);
+            let max_y = (wb / ppp - vp_size[1]).max(min_y);
             lx = lx.clamp(min_x, max_x);
             ly = ly.clamp(min_y, max_y);
         }
@@ -251,7 +328,7 @@ impl OverlayState {
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(false)
-            .with_inner_size(OVERLAY_SIZE)
+            .with_inner_size(vp_size)
             .with_position([lx, ly]);
 
         let shared = Arc::clone(&self.shared);
@@ -261,6 +338,7 @@ impl OverlayState {
         });
 
         if self.anchor_dirty {
+            ctx.send_viewport_cmd_to(vp_id, egui::ViewportCommand::InnerSize(vp_size.into()));
             ctx.send_viewport_cmd_to(
                 vp_id,
                 egui::ViewportCommand::OuterPosition(Pos2::new(lx, ly)),
@@ -364,6 +442,35 @@ fn render_overlay_viewport(
         emit_action(tx, OverlayAction::Dismiss);
     }
 
+    // Check Mini Stage sponsor timing and auto-exit cleanly when duration expires.
+    let mut ad_frame: Option<(OverlayAdContent, f32, f32, f32)> = None;
+    if let Some(started) = state.ad_started_at {
+        let elapsed = started.elapsed().as_secs_f32();
+        let dur = state.ad_duration_secs.max(1.0);
+        if elapsed >= dur {
+            state.ad_started_at = None;
+            state.ad_content = None;
+            state.phys.set_speaking(false);
+        } else if let Some(content) = state.ad_content.clone() {
+            let enter = (elapsed / 0.45).clamp(0.0, 1.0);
+            let exit = ((dur - elapsed) / 0.50).clamp(0.0, 1.0);
+            let stage_scale = if elapsed < 0.45 {
+                let c1 = 1.70158_f32;
+                let c3 = c1 + 1.0;
+                1.0 + c3 * (enter - 1.0).powi(3) + c1 * (enter - 1.0).powi(2)
+            } else if dur - elapsed < 0.50 {
+                exit * exit * (3.0 - 2.0 * exit)
+            } else {
+                1.0
+            };
+            let rem_frac = (1.0 - elapsed / dur).clamp(0.0, 1.0);
+            state.phys.set_speaking(elapsed < 4.8 && stage_scale > 0.5);
+            ad_frame = Some((content, stage_scale.clamp(0.0, 1.08), rem_frac, elapsed));
+        }
+    } else {
+        state.phys.set_speaking(false);
+    }
+
     state
         .phys
         .step(dt, MetapyVisualState::Idle, mood, (0.0, 0.0));
@@ -383,8 +490,31 @@ fn render_overlay_viewport(
             if bg_resp.secondary_clicked() {
                 emit_action(tx, OverlayAction::Dismiss);
             }
-            let center = Pos2::new(rect.center().x, rect.top() + 114.0);
-            let metapy_rect = Rect::from_center_size(center, Vec2::splat(METAPY_OVERLAY_PX));
+            let ad_active = ad_frame.is_some();
+            let base_center_y = if ad_active {
+                rect.top() + 162.0
+            } else {
+                rect.top() + 114.0
+            };
+            let center = Pos2::new(rect.center().x, base_center_y);
+            let bounce_y = ad_frame.as_ref().map_or(0.0, |(_, sc, _, _)| {
+                (state.phys.time_s() * 5.2).sin().abs() * 5.5 * sc
+            });
+            let metapy_center = Pos2::new(center.x, center.y - bounce_y);
+            let metapy_rect = Rect::from_center_size(metapy_center, Vec2::splat(METAPY_OVERLAY_PX));
+
+            // 1. Mini Stage platform painted BEHIND Metapy (100% opaque colors for colorkey cleanliness)
+            if let Some((_, stage_scale, rem_frac, _)) = &ad_frame {
+                paint_mini_stage(
+                    ui.painter(),
+                    Pos2::new(center.x, center.y + 42.0),
+                    *stage_scale,
+                    *rem_frac,
+                    state.phys.time_s(),
+                    mood,
+                    dark_mode,
+                );
+            }
 
             let gl_ref = state.gl_renderer.clone();
             let resp = show_metapy_overlay_widget(
@@ -578,8 +708,12 @@ fn render_overlay_viewport(
             state.hover_tip = next_hover;
 
             // Subtle page indicator dots when multiple pages exist
+            let dots_y = if ad_active {
+                center.y + 72.0
+            } else {
+                metapy_rect.bottom() + 6.0
+            };
             if page_count > 1 {
-                let dots_y = metapy_rect.bottom() + 6.0;
                 let spacing = 10.0_f32;
                 let total_w = (page_count.saturating_sub(1)) as f32 * spacing;
                 let start_x = center.x - total_w * 0.5;
@@ -598,7 +732,7 @@ fn render_overlay_viewport(
                 }
             }
 
-            // 1-line summary pill directly beneath Metapy
+            // 1-line summary pill directly beneath Metapy (or beneath Mini Stage when active)
             let summary = summarize_selection_in(&state.paths, state.dup_identical, lang);
             let pill_bg = if dark_mode {
                 Color32::from_rgb(0x16, 0x19, 0x33)
@@ -606,10 +740,13 @@ fn render_overlay_viewport(
                 Color32::from_rgb(0xFA, 0xFB, 0xFF)
             };
             let pill_text = state.hover_tip.as_deref().unwrap_or(summary.as_str());
-            let pill_rect = Rect::from_center_size(
-                Pos2::new(center.x, metapy_rect.bottom() + 26.0),
-                Vec2::new(268.0, 26.0),
-            );
+            let pill_y = if ad_active {
+                center.y + 92.0
+            } else {
+                metapy_rect.bottom() + 26.0
+            };
+            let pill_rect =
+                Rect::from_center_size(Pos2::new(center.x, pill_y), Vec2::new(268.0, 26.0));
             ui.painter()
                 .rect_filled(pill_rect, CornerRadius::same(13), pill_bg);
             ui.painter().rect_stroke(
@@ -629,9 +766,351 @@ fn render_overlay_viewport(
                     palette.text_primary
                 },
             );
+
+            // Overlay speech bubble & waving mini signboard when Mini Stage ad is active
+            if let Some((content, stage_scale, _rem_frac, elapsed)) = ad_frame {
+                let s_ui = tr(lang);
+                let total_chars = content.speech.chars().count();
+                let frac = (elapsed / 1.35).clamp(0.0, 1.0);
+                let vis = ((total_chars as f32 * frac).ceil() as usize).max(1);
+                let typed: String = content.speech.chars().take(vis).collect();
+                paint_overlay_ad_props(
+                    ui,
+                    center,
+                    metapy_center,
+                    mood,
+                    &state.phys,
+                    &typed,
+                    &content,
+                    stage_scale,
+                    dark_mode,
+                    s_ui.ad_close_tooltip,
+                    s_ui.ad_panel_tooltip,
+                    tx,
+                );
+            }
         });
 
-    ctx.request_repaint_after(Duration::from_millis(32));
+    ctx.request_repaint_after(Duration::from_millis(if state.ad_started_at.is_some() {
+        16
+    } else {
+        32
+    }));
+}
+
+fn paint_mini_stage(
+    painter: &Painter,
+    stage_center: Pos2,
+    scale: f32,
+    remaining_frac: f32,
+    time_s: f32,
+    mood: JellyMood,
+    dark_mode: bool,
+) {
+    let sc = scale.clamp(0.01, 1.15);
+    let (accent_a, accent_b, _ring) = mood_accent(mood);
+    let deck_rx = 94.0 * sc;
+    let deck_ry = 17.0 * sc;
+
+    // 3D curved velvet stage skirt (opaque non-black colors to prevent LWA_COLORKEY fringe)
+    let skirt_fill = if dark_mode {
+        Color32::from_rgb(0x1B, 0x1E, 0x3C)
+    } else {
+        Color32::from_rgb(0xD5, 0xDA, 0xF2)
+    };
+    let deck_fill = if dark_mode {
+        Color32::from_rgb(0x28, 0x2E, 0x5C)
+    } else {
+        Color32::from_rgb(0xF5, 0xF6, 0xFF)
+    };
+    let spot_fill = if dark_mode {
+        Color32::from_rgb(0x4C, 0x48, 0x86)
+    } else {
+        Color32::from_rgb(0xFE, 0xF3, 0xC7)
+    };
+    let rim_col = lerp_color(accent_a, accent_b, 0.45);
+
+    painter.add(EllipseShape {
+        center: Pos2::new(stage_center.x, stage_center.y + 9.0 * sc),
+        radius: Vec2::new(deck_rx, deck_ry * 1.05),
+        fill: skirt_fill,
+        stroke: Stroke::new(1.2_f32, rim_col),
+    });
+    painter.add(EllipseShape {
+        center: stage_center,
+        radius: Vec2::new(deck_rx, deck_ry),
+        fill: deck_fill,
+        stroke: Stroke::new(1.7_f32, rim_col),
+    });
+    painter.add(EllipseShape::filled(
+        Pos2::new(stage_center.x, stage_center.y - 1.5 * sc),
+        Vec2::new(deck_rx * 0.62, deck_ry * 0.62),
+        spot_fill,
+    ));
+
+    // Twinkling golden footlight bulbs along the front curved lip
+    let bulbs = 7usize;
+    for i in 0..bulbs {
+        let t = -0.78 + (1.56 * i as f32 / (bulbs - 1) as f32);
+        let bx = stage_center.x + t * deck_rx;
+        let by = stage_center.y + (1.0 - t * t).max(0.0).sqrt() * deck_ry * 0.94;
+        let pulse = 0.72 + (time_s * 6.0 + i as f32 * 0.9).sin() * 0.28;
+        let glow_col = if dark_mode {
+            Color32::from_rgb(0xFD, 0xE0, 0x47)
+        } else {
+            Color32::from_rgb(0xF5, 0x9E, 0x0B)
+        };
+        painter.circle_filled(Pos2::new(bx, by), (2.7 * sc * pulse).max(1.2), glow_col);
+    }
+
+    // Thin remaining-time countdown bar along the front apron of the Mini Stage
+    let bar_w = 128.0 * sc;
+    let bar_h = 4.0 * sc.max(0.5);
+    let bar_rect = Rect::from_center_size(
+        Pos2::new(stage_center.x, stage_center.y + 19.0 * sc),
+        Vec2::new(bar_w, bar_h),
+    );
+    let track_col = if dark_mode {
+        Color32::from_rgb(0x11, 0x13, 0x2A)
+    } else {
+        Color32::from_rgb(0xCB, 0xD2, 0xEC)
+    };
+    painter.rect_filled(bar_rect, CornerRadius::same(2), track_col);
+    let fill_w = (bar_w * remaining_frac.clamp(0.0, 1.0)).max(0.0);
+    if fill_w > 1.0 {
+        let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_h));
+        painter.rect_filled(fill_rect, CornerRadius::same(2), rim_col);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_overlay_ad_props(
+    ui: &mut Ui,
+    base_center: Pos2,
+    metapy_center: Pos2,
+    mood: JellyMood,
+    phys: &MetapyPhysics,
+    typed_speech: &str,
+    content: &OverlayAdContent,
+    stage_scale: f32,
+    dark_mode: bool,
+    close_tooltip: &str,
+    panel_tooltip: &str,
+    tx: &Sender<OverlayAction>,
+) {
+    let sc = stage_scale.clamp(0.05, 1.08);
+    let (accent_a, accent_b, _ring) = mood_accent(mood);
+    let rim_col = lerp_color(accent_a, accent_b, 0.45);
+    let text_col = if dark_mode {
+        Color32::from_rgb(0xF8, 0xFA, 0xFC)
+    } else {
+        Color32::from_rgb(0x1E, 0x1B, 0x2E)
+    };
+
+    // --- A. Floating opaque frosted speech bubble cleanly ABOVE radial icons ---
+    let bob = (phys.time_s() * 3.0).sin() * 1.8;
+    let galley = ui.painter().layout(
+        typed_speech.to_owned(),
+        FontId::proportional(11.4),
+        text_col,
+        290.0,
+    );
+    let bw = (galley.size().x + 38.0).clamp(130.0, 348.0);
+    let bh = (galley.size().y + 12.0).max(28.0);
+    let bubble_rect = Rect::from_center_size(
+        Pos2::new(base_center.x, 22.0 + bob),
+        Vec2::new(bw * sc, bh * sc),
+    );
+    let bubble_bg = if dark_mode {
+        Color32::from_rgb(0x18, 0x1B, 0x36)
+    } else {
+        Color32::from_rgb(0xFF, 0xFF, 0xFF)
+    };
+    let close_c = Pos2::new(bubble_rect.right() - 12.0, bubble_rect.center().y);
+    let close_r = ui
+        .interact(
+            Rect::from_center_size(close_c, Vec2::splat(16.0)),
+            ui.id().with("ov_ad_close"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(close_tooltip);
+    let bubble_r = ui.interact(bubble_rect, ui.id().with("ov_ad_bubble"), Sense::click());
+    if close_r.clicked() || bubble_r.secondary_clicked() {
+        emit_action(tx, OverlayAction::DismissAd);
+        return;
+    }
+
+    let painter = ui.painter();
+    let cr = CornerRadius::same(13);
+    painter.rect_filled(bubble_rect, cr, bubble_bg);
+    painter.rect_stroke(
+        bubble_rect,
+        cr,
+        Stroke::new(1.3_f32, rim_col),
+        egui::StrokeKind::Inside,
+    );
+    let tail_l = Pos2::new(base_center.x - 5.5, bubble_rect.bottom() - 1.0);
+    let tail_r = Pos2::new(base_center.x + 5.5, bubble_rect.bottom() - 1.0);
+    let tail_tip = Pos2::new(base_center.x, bubble_rect.bottom() + 6.5 * sc);
+    painter.add(Shape::convex_polygon(
+        vec![tail_l, tail_r, tail_tip],
+        bubble_bg,
+        Stroke::NONE,
+    ));
+    painter.line_segment([tail_l, tail_tip], Stroke::new(1.3_f32, rim_col));
+    painter.line_segment([tail_r, tail_tip], Stroke::new(1.3_f32, rim_col));
+
+    if sc > 0.55 {
+        let text_area_w = bubble_rect.width() - 20.0;
+        let text_pos = Pos2::new(
+            bubble_rect.left() + (text_area_w - galley.size().x) * 0.5 + 2.0,
+            bubble_rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, text_col);
+        let close_col = if close_r.hovered() {
+            text_col
+        } else if dark_mode {
+            Color32::from_rgb(0x94, 0xA3, 0xB8)
+        } else {
+            Color32::from_rgb(0x64, 0x74, 0x8B)
+        };
+        let xs = Stroke::new(1.2_f32, close_col);
+        painter.line_segment(
+            [
+                close_c + Vec2::new(-3.0, -3.0),
+                close_c + Vec2::new(3.0, 3.0),
+            ],
+            xs,
+        );
+        painter.line_segment(
+            [
+                close_c + Vec2::new(-3.0, 3.0),
+                close_c + Vec2::new(3.0, -3.0),
+            ],
+            xs,
+        );
+    }
+
+    // --- B. Waving mini signboard ("판넬") + squishy jelly paw on lower-right ---
+    let hand_pos = Pos2::new(metapy_center.x + 48.0 * sc, metapy_center.y + 12.0 * sc);
+    let wave_angle = 0.14 + (phys.time_s() * 5.2).sin() * 0.10;
+    let right_dir = Vec2::new(wave_angle.cos(), wave_angle.sin());
+    let down_dir = Vec2::new(-wave_angle.sin(), wave_angle.cos());
+    let up_dir = -down_dir;
+
+    let board_w = 82.0 * sc;
+    let board_h = 46.0 * sc;
+    let stick_bottom = hand_pos - right_dir * 8.0 * sc;
+    let stick_top = hand_pos + right_dir * 32.0 * sc + up_dir * 6.0 * sc;
+    let board_center = stick_top + right_dir * (board_w * 0.42);
+
+    let panel_r = ui
+        .interact(
+            Rect::from_center_size(board_center, Vec2::new(board_w + 8.0, board_h + 8.0)),
+            ui.id().with("ov_ad_panel"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(panel_tooltip);
+    if panel_r.secondary_clicked() {
+        emit_action(tx, OverlayAction::DismissAd);
+        return;
+    }
+    if panel_r.clicked() {
+        emit_action(tx, OverlayAction::OpenSponsorUrl(content.url.clone()));
+        return;
+    }
+
+    let painter = ui.painter();
+    painter.line_segment(
+        [stick_bottom, stick_top],
+        Stroke::new(4.4_f32, Color32::from_rgb(0x8B, 0x5A, 0x3C)),
+    );
+    painter.line_segment(
+        [stick_bottom, stick_top],
+        Stroke::new(2.2_f32, Color32::from_rgb(0xD9, 0xA7, 0x7A)),
+    );
+
+    let board_bg = if dark_mode {
+        if panel_r.hovered() {
+            Color32::from_rgb(0x28, 0x2E, 0x58)
+        } else {
+            Color32::from_rgb(0x1B, 0x1E, 0x38)
+        }
+    } else if panel_r.hovered() {
+        Color32::from_rgb(0xEE, 0xF2, 0xFF)
+    } else {
+        Color32::from_rgb(0xFF, 0xFD, 0xF9)
+    };
+    let board_pts =
+        rotated_rounded_rect_pts(board_center, right_dir, down_dir, board_w, board_h, 8.0);
+    painter.add(Shape::convex_polygon(
+        board_pts,
+        board_bg,
+        Stroke::new(1.7_f32, rim_col),
+    ));
+
+    let strip_pts = rotated_rounded_rect_pts(
+        board_center + down_dir * (-board_h * 0.5 + 5.0 * sc),
+        right_dir,
+        down_dir,
+        (board_w - 14.0 * sc).max(8.0),
+        3.5 * sc,
+        1.5,
+    );
+    painter.add(Shape::convex_polygon(strip_pts, rim_col, Stroke::NONE));
+
+    if sc > 0.55 {
+        let sub_g =
+            painter.layout_no_wrap(content.panel_sub.clone(), FontId::monospace(7.5), accent_a);
+        let sub_pos = board_center
+            + right_dir * (-sub_g.size().x * 0.5)
+            + down_dir * (-6.5 - sub_g.size().y * 0.5);
+        let mut sub_s = egui::epaint::TextShape::new(sub_pos, sub_g, accent_a);
+        sub_s.angle = wave_angle;
+        painter.add(Shape::Text(sub_s));
+
+        let title_col = if dark_mode {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0x22, 0x1A, 0x33)
+        };
+        let title_g = painter.layout_no_wrap(
+            content.panel_title.clone(),
+            FontId::proportional(11.8),
+            title_col,
+        );
+        let title_pos = board_center
+            + right_dir * (-title_g.size().x * 0.5)
+            + down_dir * (8.5 - title_g.size().y * 0.5);
+        let mut title_s = egui::epaint::TextShape::new(title_pos, title_g, title_col);
+        title_s.angle = wave_angle;
+        painter.add(Shape::Text(title_s));
+
+        let sp = 0.72 + (phys.time_s() * 4.5).sin() * 0.28;
+        paint_four_point_sparkle(
+            painter,
+            board_center + right_dir * (board_w * 0.5 + 3.0) + down_dir * (-board_h * 0.5 + 1.0),
+            5.2 * sp,
+            Color32::from_rgb(0xFD, 0xE0, 0x47),
+        );
+    }
+
+    // Squishy jelly arm & paw gripping ON TOP of the stick
+    let (c1, c2, _c3, _c4) = phys.colors();
+    painter.add(EllipseShape::filled(
+        Pos2::new(metapy_center.x + 36.0 * sc, metapy_center.y + 12.0 * sc),
+        Vec2::new(14.0 * sc, 5.5 * sc),
+        rgb_f32_to_color32(lerp_rgb(c1, c2, 0.5), 255),
+    ));
+    painter.add(EllipseShape {
+        center: hand_pos,
+        radius: Vec2::new(7.5 * sc, 6.2 * sc),
+        fill: rgb_f32_to_color32(c2, 255),
+        stroke: Stroke::new(1.1_f32, rgb_f32_to_color32(c1, 255)),
+    });
+    painter.circle_filled(hand_pos + Vec2::new(-2.0, -2.0), 1.7 * sc, Color32::WHITE);
 }
 
 fn emit_action(tx: &Sender<OverlayAction>, action: OverlayAction) {
@@ -816,5 +1295,30 @@ mod tests {
         assert!(pages.len() >= 2);
         assert!(!pages[0].contains(&RadialKind::Delete));
         assert!(pages[1].contains(&RadialKind::Delete));
+    }
+
+    #[test]
+    fn ad_stage_triggers_clears_and_respects_cap() {
+        let settings = MetaPouchSettings::default();
+        let mut ov = OverlayState::new(settings.mood, settings.dark_mode, UiLanguage::Ko, None);
+        assert!(!ov.is_ad_stage_active());
+
+        ov.trigger_ad_stage(
+            OverlayAdContent {
+                speech: "hello".to_owned(),
+                panel_title: "Sponsor".to_owned(),
+                panel_sub: "AD".to_owned(),
+                url: "https://github.com/jaon13/MetaPouch/issues".to_owned(),
+            },
+            30.0,
+        );
+        assert!(ov.is_ad_stage_active());
+        assert_eq!(
+            ov.shared.lock().map(|s| s.ad_duration_secs).unwrap_or(0.0),
+            15.0
+        );
+
+        ov.clear_ad_stage();
+        assert!(!ov.is_ad_stage_active());
     }
 }

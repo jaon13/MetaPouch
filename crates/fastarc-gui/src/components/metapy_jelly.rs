@@ -1392,6 +1392,8 @@ pub struct MetapyAdProps<'a> {
     pub close_tooltip: &'a str,
     pub panel_tooltip: &'a str,
     pub dark_mode: bool,
+    pub reveal: f32,
+    pub remaining_frac: Option<f32>,
 }
 
 /// Render Metapy's floating frosted speech bubble above its head and a waving wooden-stick
@@ -1406,6 +1408,7 @@ pub fn paint_metapy_ad_props(
     phys: &MetapyPhysics,
     props: &MetapyAdProps<'_>,
 ) -> (egui::Response, bool) {
+    let rev = props.reveal.clamp(0.0, 1.0);
     let unit = metapy_rect.width().min(metapy_rect.height()) / 2.64;
     let body_cx = metapy_rect.center().x + phys.ox * unit;
     let body_cy = metapy_rect.center().y - phys.oy * unit;
@@ -1413,21 +1416,30 @@ pub fn paint_metapy_ad_props(
     let container = ui.max_rect();
 
     // --- A. Floating Frosted Speech Bubble ABOVE Metapy ---
-    let bob = (phys.time_s * 2.6).sin() * 2.4;
+    let bob = (phys.time_s * 2.6).sin() * 2.4 + (1.0 - rev) * 14.0;
     let text_color = if props.dark_mode {
         Color32::from_rgb(0xF8, 0xFA, 0xFC)
     } else {
         Color32::from_rgb(0x1E, 0x1B, 0x2E)
     };
+    let text_alpha = (255.0 * rev).round() as u8;
+    let text_color_a =
+        Color32::from_rgba_unmultiplied(text_color.r(), text_color.g(), text_color.b(), text_alpha);
     let wrap_w = (container.width() - 56.0).clamp(140.0, 290.0);
     let speech_galley = ui.painter().layout(
         props.speech_text.to_owned(),
         FontId::proportional(12.2),
-        text_color,
+        text_color_a,
         wrap_w,
     );
     let bw = (speech_galley.size().x + 42.0).clamp(120.0, (container.width() - 12.0).max(140.0));
-    let bh = (speech_galley.size().y + 16.0).max(34.0);
+    let bh = (speech_galley.size().y
+        + if props.remaining_frac.is_some() {
+            20.0
+        } else {
+            16.0
+        })
+    .max(34.0);
     let bubble_bottom = body_cy - unit * 1.12 + bob;
     let bubble_top = bubble_bottom - bh;
     let min_cx = container.left() + 6.0 + bw * 0.5;
@@ -1443,13 +1455,18 @@ pub fn paint_metapy_ad_props(
     );
 
     // Reserve interaction rects before painting visuals
+    let bubble_resp = ui.interact(
+        bubble_rect,
+        ui.id().with("metapy_ad_bubble"),
+        Sense::click(),
+    );
     let close_center = Pos2::new(bubble_rect.right() - 13.0, bubble_rect.center().y);
     let close_rect = Rect::from_center_size(close_center, Vec2::splat(16.0));
     let close_resp = ui
         .interact(close_rect, ui.id().with("metapy_ad_close"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(props.close_tooltip);
-    let mut dismiss_clicked = close_resp.clicked();
+    let mut dismiss_clicked = close_resp.clicked() || bubble_resp.secondary_clicked();
 
     // --- B. Handheld Waving Signboard ("판넬") + Squishy Jelly Paw ---
     let hand_pos = Pos2::new(
@@ -1465,10 +1482,10 @@ pub fn paint_metapy_ad_props(
     let down_dir = Vec2::new(-wave_angle.sin(), wave_angle.cos());
     let up_dir = -down_dir;
 
-    let stick_bottom = hand_pos - up_dir * (unit * 0.22);
-    let stick_top = hand_pos + up_dir * (unit * 0.26);
-    let board_w = 94.0_f32;
-    let board_h = 54.0_f32;
+    let stick_bottom = hand_pos - up_dir * (unit * 0.22 * rev);
+    let stick_top = hand_pos + up_dir * (unit * 0.26 * rev);
+    let board_w = 94.0_f32 * rev;
+    let board_h = 54.0_f32 * rev;
     let board_center = stick_top + up_dir * (board_h * 0.44);
 
     let panel_hit_rect =
@@ -1489,18 +1506,27 @@ pub fn paint_metapy_ad_props(
 
     // Paint speech bubble drop shadow, body, tail, text, and dismiss ×
     let bubble_bg = if props.dark_mode {
-        Color32::from_rgba_unmultiplied(0x16, 0x18, 0x2E, 236)
+        Color32::from_rgba_unmultiplied(0x16, 0x18, 0x2E, (236.0 * rev).round() as u8)
     } else {
-        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 244)
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, (244.0 * rev).round() as u8)
     };
-    let bubble_border =
-        Color32::from_rgba_unmultiplied(accent_a.r(), accent_a.g(), accent_a.b(), 155);
+    let bubble_border = Color32::from_rgba_unmultiplied(
+        accent_a.r(),
+        accent_a.g(),
+        accent_a.b(),
+        (155.0 * rev).round() as u8,
+    );
     let cr = CornerRadius::same(16);
     let shadow_rect = bubble_rect.translate(Vec2::new(0.0, 4.0));
     painter.rect_filled(
         shadow_rect,
         cr,
-        Color32::from_rgba_unmultiplied(0x0A, 0x06, 0x14, if props.dark_mode { 95 } else { 32 }),
+        Color32::from_rgba_unmultiplied(
+            0x0A,
+            0x06,
+            0x14,
+            ((if props.dark_mode { 95.0 } else { 32.0 }) * rev).round() as u8,
+        ),
     );
     painter.rect_filled(bubble_rect, cr, bubble_bg);
     painter.rect_stroke(
@@ -1509,6 +1535,40 @@ pub fn paint_metapy_ad_props(
         Stroke::new(1.2_f32, bubble_border),
         egui::StrokeKind::Inside,
     );
+
+    if let Some(rem) = props.remaining_frac {
+        let bar_margin = 14.0_f32;
+        let bar_w = (bubble_rect.width() - bar_margin * 2.0).max(20.0);
+        let bar_y = bubble_rect.bottom() - 4.5;
+        let track = Rect::from_min_size(
+            Pos2::new(bubble_rect.left() + bar_margin, bar_y),
+            Vec2::new(bar_w, 2.4),
+        );
+        painter.rect_filled(
+            track,
+            CornerRadius::same(1),
+            Color32::from_rgba_unmultiplied(
+                accent_a.r(),
+                accent_a.g(),
+                accent_a.b(),
+                (46.0 * rev) as u8,
+            ),
+        );
+        let fill_w = (bar_w * rem.clamp(0.0, 1.0)).max(0.0);
+        if fill_w > 0.5 {
+            let fill = Rect::from_min_size(track.min, Vec2::new(fill_w, 2.4));
+            painter.rect_filled(
+                fill,
+                CornerRadius::same(1),
+                Color32::from_rgba_unmultiplied(
+                    accent_a.r(),
+                    accent_a.g(),
+                    accent_a.b(),
+                    (220.0 * rev) as u8,
+                ),
+            );
+        }
+    }
 
     let tail_x = body_cx.clamp(bubble_rect.left() + 16.0, bubble_rect.right() - 16.0);
     let tail_l = Pos2::new(tail_x - 6.5, bubble_bottom - 1.2);
@@ -1523,11 +1583,16 @@ pub fn paint_metapy_ad_props(
     painter.line_segment([tail_r, tail_tip], Stroke::new(1.2_f32, bubble_border));
 
     let text_area_w = bubble_rect.width() - 22.0;
+    let text_y_offset = if props.remaining_frac.is_some() {
+        -1.5
+    } else {
+        0.0
+    };
     let text_pos = Pos2::new(
         bubble_rect.left() + (text_area_w - speech_galley.size().x) * 0.5 + 3.0,
-        bubble_rect.center().y - speech_galley.size().y * 0.5,
+        bubble_rect.center().y - speech_galley.size().y * 0.5 + text_y_offset,
     );
-    painter.galley(text_pos, speech_galley, text_color);
+    painter.galley(text_pos, speech_galley, text_color_a);
 
     if close_resp.hovered() {
         painter.circle_filled(
@@ -1618,31 +1683,36 @@ pub fn paint_metapy_ad_props(
     ));
 
     // Rotated sub-label & main title on the signboard
-    let sub_galley =
-        painter.layout_no_wrap(props.panel_sub.to_owned(), FontId::monospace(8.5), accent_a);
-    let sub_pos = board_center
-        + right_dir * (-sub_galley.size().x * 0.5)
-        + down_dir * (-7.5 - sub_galley.size().y * 0.5);
-    let mut sub_shape = egui::epaint::TextShape::new(sub_pos, sub_galley, accent_a);
-    sub_shape.angle = wave_angle;
-    painter.add(Shape::Text(sub_shape));
+    if rev > 0.35 {
+        let sub_galley = painter.layout_no_wrap(
+            props.panel_sub.to_owned(),
+            FontId::monospace(8.5 * rev.max(0.6)),
+            accent_a,
+        );
+        let sub_pos = board_center
+            + right_dir * (-sub_galley.size().x * 0.5)
+            + down_dir * (-7.5 * rev - sub_galley.size().y * 0.5);
+        let mut sub_shape = egui::epaint::TextShape::new(sub_pos, sub_galley, accent_a);
+        sub_shape.angle = wave_angle;
+        painter.add(Shape::Text(sub_shape));
 
-    let title_color = if props.dark_mode {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(0x22, 0x1A, 0x33)
-    };
-    let title_galley = painter.layout_no_wrap(
-        props.panel_title.to_owned(),
-        FontId::proportional(13.5),
-        title_color,
-    );
-    let title_pos = board_center
-        + right_dir * (-title_galley.size().x * 0.5)
-        + down_dir * (9.5 - title_galley.size().y * 0.5);
-    let mut title_shape = egui::epaint::TextShape::new(title_pos, title_galley, title_color);
-    title_shape.angle = wave_angle;
-    painter.add(Shape::Text(title_shape));
+        let title_color = if props.dark_mode {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0x22, 0x1A, 0x33)
+        };
+        let title_galley = painter.layout_no_wrap(
+            props.panel_title.to_owned(),
+            FontId::proportional(13.5 * rev.max(0.6)),
+            title_color,
+        );
+        let title_pos = board_center
+            + right_dir * (-title_galley.size().x * 0.5)
+            + down_dir * (9.5 * rev - title_galley.size().y * 0.5);
+        let mut title_shape = egui::epaint::TextShape::new(title_pos, title_galley, title_color);
+        title_shape.angle = wave_angle;
+        painter.add(Shape::Text(title_shape));
+    }
 
     // Pulsing 4-point sparkles near signboard corners
     let sp1 = 0.72 + (phys.time_s * 4.0).sin() * 0.28;
@@ -1688,7 +1758,7 @@ pub fn paint_metapy_ad_props(
     (panel_resp, dismiss_clicked)
 }
 
-fn rotated_rounded_rect_pts(
+pub(crate) fn rotated_rounded_rect_pts(
     center: Pos2,
     right_dir: Vec2,
     down_dir: Vec2,
@@ -1718,7 +1788,12 @@ fn rotated_rounded_rect_pts(
     pts
 }
 
-fn paint_four_point_sparkle(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
+pub(crate) fn paint_four_point_sparkle(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    color: Color32,
+) {
     let inner = radius * 0.28;
     let mut pts = Vec::with_capacity(8);
     for i in 0..8 {
@@ -1729,7 +1804,7 @@ fn paint_four_point_sparkle(painter: &Painter, center: Pos2, radius: f32, color:
     painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+pub(crate) fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [
         a[0] + (b[0] - a[0]) * t,
         a[1] + (b[1] - a[1]) * t,
@@ -1737,7 +1812,7 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-fn rgb_f32_to_color32(rgb: [f32; 3], alpha: u8) -> Color32 {
+pub(crate) fn rgb_f32_to_color32(rgb: [f32; 3], alpha: u8) -> Color32 {
     let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     Color32::from_rgba_unmultiplied(ch(rgb[0]), ch(rgb[1]), ch(rgb[2]), alpha)
 }

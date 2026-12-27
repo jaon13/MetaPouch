@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{
@@ -16,7 +16,7 @@ use fastarc_core::{
 };
 use zeroize::Zeroize;
 
-use crate::assistant::overlay::{OverlayAction, OverlayState};
+use crate::assistant::overlay::{OverlayAction, OverlayAdContent, OverlayState};
 use crate::assistant::{AssistantEvent, AssistantHandle, is_packaged_msix, push_mcp_inbox};
 use crate::components::hex_viewer::{EntryPreview, InspectorTab, show_inspector};
 use crate::components::metapy_jelly::{
@@ -40,7 +40,9 @@ use crate::i18n::{
     fmt_opened_headline, fmt_opened_toast, fmt_password_strength, fmt_pocket_added,
     fmt_update_badge, tr,
 };
-use crate::settings::{JellyMood, MetaPouchSettings};
+use crate::settings::{
+    AD_SHOW_DURATION_SECS, DEFAULT_AD_COOLDOWN_SECS, JellyMood, MetaPouchSettings,
+};
 use crate::theme::{
     CleanroomPalette, ThemeVariant, apply_cleanroom_visuals, lerp_color, mood_accent,
     paint_gradient_pill,
@@ -328,7 +330,7 @@ pub struct FastArcApp {
     exit_requested_at: Option<Instant>,
     main_chrome_applied: bool,
     demo_mode: bool,
-    sponsor_ad_visible: bool,
+    main_ad_started_at: Option<Instant>,
     demo_ad_stage: usize,
     active_lang: UiLanguage,
     remote_feed: Option<RemoteFeed>,
@@ -417,6 +419,17 @@ impl FastArcApp {
             (None, None)
         };
 
+        let main_ad_started_at = if !demo_mode
+            && !tray_mode
+            && settings.is_ad_cooldown_ready(now_unix_secs(), DEFAULT_AD_COOLDOWN_SECS)
+        {
+            settings.last_ad_shown_unix_secs = now_unix_secs();
+            settings.save();
+            Some(Instant::now())
+        } else {
+            None
+        };
+
         Self {
             metapy_phys: MetapyPhysics::new(settings.mood),
             settings,
@@ -473,7 +486,7 @@ impl FastArcApp {
             exit_requested_at: None,
             main_chrome_applied: false,
             demo_mode,
-            sponsor_ad_visible: true,
+            main_ad_started_at,
             demo_ad_stage: 0,
             active_lang,
             remote_feed,
@@ -753,6 +766,53 @@ impl FastArcApp {
             false,
             &self.settings,
         );
+    }
+
+    /// Force the floating Explorer overlay visible WITH the temporary Mini Stage sponsor show
+    /// without mutating the persisted 1-hour user cooldown timestamp.
+    pub fn show_test_overlay_ad(&mut self, sample_path: PathBuf) {
+        self.main_ad_started_at = None;
+        self.show_test_overlay(sample_path);
+        let content = self.build_sponsor_ad_content();
+        self.overlay
+            .trigger_ad_stage(content, AD_SHOW_DURATION_SECS);
+    }
+
+    fn build_sponsor_ad_content(&self) -> OverlayAdContent {
+        let s = tr(self.active_lang);
+        let remote_ad = if self.settings.online_feed_enabled && !self.demo_mode {
+            self.remote_feed.as_ref().and_then(|f| f.ads.first())
+        } else {
+            None
+        };
+        if let Some(ad) = remote_ad {
+            OverlayAdContent {
+                speech: ad
+                    .speech
+                    .pick(self.active_lang)
+                    .unwrap_or(s.ad_stages[0].0)
+                    .to_owned(),
+                panel_title: ad
+                    .panel_title
+                    .pick(self.active_lang)
+                    .unwrap_or(s.ad_stages[0].1)
+                    .to_owned(),
+                panel_sub: ad
+                    .panel_sub
+                    .pick(self.active_lang)
+                    .unwrap_or(s.ad_stages[0].2)
+                    .to_owned(),
+                url: ad.url.clone(),
+            }
+        } else {
+            let st = s.ad_stages[0];
+            OverlayAdContent {
+                speech: st.0.to_owned(),
+                panel_title: st.1.to_owned(),
+                panel_sub: st.2.to_owned(),
+                url: SPONSOR_INQUIRY_URL.to_owned(),
+            }
+        }
     }
 
     fn drain_worker_events(&mut self, ctx: &egui::Context) {
@@ -1952,10 +2012,10 @@ impl FastArcApp {
         accent_b: Color32,
     ) {
         let s = tr(self.active_lang);
-        let show_ad_props = self.sponsor_ad_visible
-            && self.active_job.is_none()
-            && !(self.mode == AppMode::Archive && self.locked);
-        if show_ad_props && self.demo_mode {
+        let busy_or_locked =
+            self.active_job.is_some() || (self.mode == AppMode::Archive && self.locked);
+        let mut timed_ad_state: Option<(f32, f32, f32)> = None;
+        if self.demo_mode && !busy_or_locked {
             const STAGE_LEN: f32 = 3.2;
             let t = self.metapy_phys.time_s();
             let stage = ((t / STAGE_LEN) as usize) % s.ad_stages.len();
@@ -1966,9 +2026,46 @@ impl FastArcApp {
                 self.metapy_phys.spawn_droplets(5, true, self.settings.mood);
             }
             self.metapy_phys.set_speaking(elapsed_in_stage < 2.25);
-        } else {
+        } else if busy_or_locked {
+            self.main_ad_started_at = None;
             self.metapy_phys.set_speaking(false);
+        } else {
+            if self.main_ad_started_at.is_none()
+                && !self.parked_in_tray
+                && self
+                    .settings
+                    .is_ad_cooldown_ready(now_unix_secs(), DEFAULT_AD_COOLDOWN_SECS)
+            {
+                self.settings.last_ad_shown_unix_secs = now_unix_secs();
+                self.save_settings();
+                self.main_ad_started_at = Some(Instant::now());
+                self.metapy_phys.poke();
+                self.metapy_phys.spawn_droplets(5, true, self.settings.mood);
+            }
+            if let Some(started) = self.main_ad_started_at {
+                let elapsed = started.elapsed().as_secs_f32();
+                if elapsed >= AD_SHOW_DURATION_SECS {
+                    self.main_ad_started_at = None;
+                    self.metapy_phys.set_speaking(false);
+                } else {
+                    let reveal = if elapsed < 0.45 {
+                        let p = (elapsed / 0.45).clamp(0.0, 1.0);
+                        1.0 - (1.0 - p).powi(3)
+                    } else if AD_SHOW_DURATION_SECS - elapsed < 0.45 {
+                        let p = ((AD_SHOW_DURATION_SECS - elapsed) / 0.45).clamp(0.0, 1.0);
+                        p * p * (3.0 - 2.0 * p)
+                    } else {
+                        1.0
+                    };
+                    let rem_frac = (1.0 - elapsed / AD_SHOW_DURATION_SECS).clamp(0.0, 1.0);
+                    self.metapy_phys.set_speaking(elapsed < 4.0);
+                    timed_ad_state = Some((elapsed, reveal, rem_frac));
+                }
+            } else {
+                self.metapy_phys.set_speaking(false);
+            }
         }
+        let show_ad_props = (self.demo_mode && !busy_or_locked) || timed_ad_state.is_some();
 
         let bubble_overhang = if show_ad_props { 26.0 } else { 0.0 };
         let mut core_below_top = METAPY_SIZE + 76.0;
@@ -2027,8 +2124,18 @@ impl FastArcApp {
                 let visible_chars = ((total_chars as f32 * frac).ceil() as usize).max(1);
                 speech_buf = full_speech.chars().take(visible_chars).collect::<String>();
                 speech_buf.as_str()
+            } else if let Some((elapsed, _, _)) = timed_ad_state {
+                let total_chars = full_speech.chars().count();
+                let frac = (elapsed / 1.35).clamp(0.0, 1.0);
+                let visible_chars = ((total_chars as f32 * frac).ceil() as usize).max(1);
+                speech_buf = full_speech.chars().take(visible_chars).collect::<String>();
+                speech_buf.as_str()
             } else {
                 full_speech
+            };
+            let (reveal, remaining_frac) = match timed_ad_state {
+                Some((_, rev, rem)) => (rev, Some(rem)),
+                None => (1.0, None),
             };
             let props = MetapyAdProps {
                 speech_text,
@@ -2037,17 +2144,21 @@ impl FastArcApp {
                 close_tooltip: s.ad_close_tooltip,
                 panel_tooltip: s.ad_panel_tooltip,
                 dark_mode,
+                reveal,
+                remaining_frac,
             };
             let (panel_resp, dismiss_clicked) =
                 paint_metapy_ad_props(ui, rect, self.settings.mood, &self.metapy_phys, &props);
             if dismiss_clicked {
-                self.sponsor_ad_visible = false;
+                self.main_ad_started_at = None;
                 self.metapy_phys.set_speaking(false);
             }
             if panel_resp.clicked() {
                 let url_owned = target_url.to_owned();
                 let opened = open_external_url(&url_owned);
                 ctx.copy_text(url_owned);
+                self.main_ad_started_at = None;
+                self.metapy_phys.set_speaking(false);
                 self.metapy_phys.poke();
                 self.metapy_phys.spawn_droplets(5, true, self.settings.mood);
                 self.toasts.push(
@@ -3055,6 +3166,18 @@ impl FastArcApp {
                         &self.settings,
                     );
                     if self.overlay.visible
+                        && !self.overlay.is_ad_stage_active()
+                        && self
+                            .settings
+                            .is_ad_cooldown_ready(now_unix_secs(), DEFAULT_AD_COOLDOWN_SECS)
+                    {
+                        self.settings.last_ad_shown_unix_secs = now_unix_secs();
+                        self.save_settings();
+                        let content = self.build_sponsor_ad_content();
+                        self.overlay
+                            .trigger_ad_stage(content, AD_SHOW_DURATION_SECS);
+                    }
+                    if self.overlay.visible
                         && self.settings.dup_check
                         && paths.len() == 2
                         && paths[0].is_file()
@@ -3107,6 +3230,23 @@ impl FastArcApp {
                 OverlayAction::Dismiss => {
                     self.overlay.hide();
                     self.assistant.suppress_current_selection();
+                }
+                OverlayAction::DismissAd => {
+                    self.overlay.clear_ad_stage();
+                }
+                OverlayAction::OpenSponsorUrl(url) => {
+                    self.overlay.clear_ad_stage();
+                    let opened = open_external_url(&url);
+                    ctx.copy_text(url);
+                    let s = tr(self.active_lang);
+                    self.toasts.push(
+                        ToastKind::Info,
+                        if opened {
+                            s.toast_ad_link_opened
+                        } else {
+                            s.toast_ad_link_copied
+                        },
+                    );
                 }
                 OverlayAction::OpenInMain(path) => {
                     self.overlay.hide();
@@ -3417,6 +3557,7 @@ impl eframe::App for FastArcApp {
         if self.active_job.is_some()
             || self.is_hovering_drop
             || self.demo_mode
+            || self.main_ad_started_at.is_some()
             || self.metapy_phys.is_animating(state)
         {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -3851,6 +3992,12 @@ fn password_strength(
             palette.danger,
         )
     }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn file_name_display(path: &Path) -> String {

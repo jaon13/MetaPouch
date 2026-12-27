@@ -104,12 +104,14 @@ fn main() -> ExitCode {
     let demo_mode = args.iter().any(|a| a == "--demo");
     let tray_mode = args.iter().any(|a| a == "--tray" || a == "--assistant");
     let test_overlay = args.iter().any(|a| a == "--test-overlay");
+    let test_overlay_ad = args.iter().any(|a| a == "--test-overlay-ad");
+    let any_overlay_test = test_overlay || test_overlay_ad;
     let cli_lang = args
         .iter()
         .position(|a| a == "--lang")
         .and_then(|pos| args.get(pos + 1))
         .and_then(|code| i18n::UiLanguage::try_from_cli(code));
-    let initial_archive = if demo_mode || test_overlay {
+    let initial_archive = if demo_mode || any_overlay_test {
         build_demo_archive()
     } else {
         args.iter()
@@ -125,14 +127,14 @@ fn main() -> ExitCode {
             .map(|(_, a)| PathBuf::from(a))
             .filter(|p| p.exists())
     };
-    let overlay_sample = test_overlay.then(|| {
+    let overlay_sample = any_overlay_test.then(|| {
         initial_archive
             .clone()
             .unwrap_or_else(|| PathBuf::from("sample_archive.zip"))
     });
 
     // Prevent duplicate processes: forward open path or wake the existing window instead.
-    let _instance_guard = if test_overlay {
+    let _instance_guard = if any_overlay_test {
         None
     } else {
         match assistant::acquire_single_instance(initial_archive.as_deref(), tray_mode) {
@@ -157,9 +159,19 @@ fn main() -> ExitCode {
         "Meta-Pouch",
         native_options,
         Box::new(move |cc| {
-            let mut app = FastArcApp::new(cc, initial_archive, demo_mode, tray_mode, cli_lang);
+            let mut app = FastArcApp::new(
+                cc,
+                initial_archive,
+                demo_mode,
+                tray_mode || any_overlay_test,
+                cli_lang,
+            );
             if let Some(sample) = overlay_sample {
-                app.show_test_overlay(sample);
+                if test_overlay_ad {
+                    app.show_test_overlay_ad(sample);
+                } else {
+                    app.show_test_overlay(sample);
+                }
             }
             Ok(Box::new(app))
         }),

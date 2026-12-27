@@ -54,7 +54,7 @@ powershell -ExecutionPolicy Bypass -File packaging/msix/build_msix.ps1
 ## 3. Auto-Updates & Remote Direct-Sponsor Feed
 
 - **App Binary Auto-Updates (MSIX)**: When distributed through Microsoft Store, Windows automatically downloads and installs new MSIX releases uploaded to Partner Center. When `feed/metapouch_feed.json` reports a newer `latest_version`, **Meta-Pouch** also shows a subtle `↑ v<ver>` badge that opens the Store product page (`ms-windows-store://pdp/?productid=9N3NNPJR0C6P`) for packaged builds or GitHub Releases for standalone builds.
-- **Dynamic Direct-Sponsor Copy (`feed/metapouch_feed.json`)**: When **"Auto-check updates & sponsor slot"** is ON (default), the app fetches a static HTTPS JSON manifest (`64 KiB` max, 6-hour local cache) over WinHTTP with zero ad SDKs, zero cookies, and zero tracking. Users can turn it off anytime in **Modules**, and the app falls back gracefully to built-in localized copy when offline.
+- **Dynamic Direct-Sponsor Copy (`feed/metapouch_feed.json`)**: When **"Auto-check updates & sponsor slot"** is ON (default), the app fetches a static HTTPS JSON manifest (`64 KiB` max, 6-hour local cache) over WinHTTP with zero ad SDKs, zero cookies, and zero tracking. Sponsor appearances obey a persistent **1-hour cooldown** and auto-dismiss within **15 seconds** (13.5s) in both the main window and the Explorer overlay Mini Stage (`미니 무대`). Users can dismiss instantly via `×`, right-click, `Esc`, or any action button, and toggle the online feed anytime in **Modules**.
 - **Public Hosting Note**: Because `https://github.com/jaon13/MetaPouch` is currently a **private** repository, publish `feed/metapouch_feed.json` to a public URL (e.g., a dedicated public GitHub repo, GitHub Pages, or CDN) so installed clients can reach it anonymously without auth. You can override the URL at runtime with `METAPOUCH_FEED_URL` (HTTPS only) or update `DEFAULT_FEED_URL` in `crates/fastarc-gui/src/feed.rs` before releasing.
 
 ---
@@ -86,8 +86,9 @@ msstore publish dist\Meta-Pouch_0.1.0.0_x64.msix --appId 9N3NNPJR0C6P
   • 5개 언어 자동 감지 지원: 한국어, English, 中文, 日本語, Español
   • 매타피(Metapy) 3D 젤리 GUI & Windows 탐색기 미니 오버레이 (압축 파일·다중 선택 시에만 자동 표시, 우클릭 즉시 숨김, 확인 후 휴지통 안전 이동)
   • 로컬 우선 동작 (외부 광고 SDK·텔레메트리·개인정보 수집 없음; 선택적 읽기 전용 업데이트/스폰서 JSON은 설정에서 ON/OFF 가능)
-  • 라이선스: 개인·학생·비영리·소규모(10인 미만 & 연매출 10억 원 미만) 무료 / 기업·공공기관 업무용은 별도 상용 라이선스 필요
-  • 기업 라이선스 및 직접 스폰서/광고 문의: https://github.com/jaon13/MetaPouch/issues
+  • 전면 무료 라이선스: 개인·학생·비영리 단체는 물론 **모든 기업(중소·중견·대기업 포함) 및 정부·공공기관**까지 무료
+  • 운영 모델: 추적 없는 매타피 직접 스폰서·광고(1시간 쿨다운, 회당 15초 이내 자동 퇴장) / 추후 필요 시 광고 제거 + 오프라인 배포·기술 지원(Pro) 유료 옵션 별도 제공
+  • 스폰서·광고 및 선택적 Pro 옵션 문의: https://github.com/jaon13/MetaPouch/issues
 
 ### English (`en-US`)
 
@@ -104,8 +105,9 @@ msstore publish dist\Meta-Pouch_0.1.0.0_x64.msix --appId 9N3NNPJR0C6P
   • Auto-detected 5 languages: English, 한국어, 中文, 日本語, Español
   • Interactive Metapy 3D glass-jelly GUI & Windows Explorer overlay assistant (shows only on archives or multi-select, instant right-click dismiss, safe confirmation + Recycle Bin move)
   • Local-first & private (zero third-party ad SDKs, zero telemetry, zero file uploads; optional read-only update/sponsor JSON toggleable in Modules)
-  • Licensing: Free for personal, student, non-profit, and small business (<10 employees & <$1M annual revenue) use; commercial license required for larger businesses and public institutions
-  • Business licensing & direct sponsorship inquiries: https://github.com/jaon13/MetaPouch/issues
+  • Completely free for everyone: personal, student, non-profit, **all businesses (SMBs to large enterprises)**, and **government/public institutions**
+  • Funded by brief, tracking-free direct Metapy sponsorships (1-hour cooldown, ≤15s auto-exit); optional paid **Pro** plan for ad-free builds, offline deployment, and SLA support
+  • Sponsorship & optional Pro inquiries: https://github.com/jaon13/MetaPouch/issues
 
 ---
 
