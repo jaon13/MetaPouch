@@ -38,7 +38,7 @@ _Last updated: 2026-12-27_
 ### 6. 스폰서 · 광고 · Pro 옵션 문의
 - **발행자**: 김제언 (`Meta-Pouch`)
 - **Microsoft Store ID**: `9N3NNPJR0C6P`
-- **문의**: [GitHub Issues](https://github.com/jaon13/MetaPouch/issues) (추적 없는 직접 스폰서·제휴 광고 및 선택적 광고 제거/기술 지원 Pro 옵션 문의)
+- **문의**: [GitHub Issues](https://github.com/jaon13/MetaPouch-Public/issues) (추적 없는 직접 스폰서·제휴 광고 및 선택적 광고 제거/기술 지원 Pro 옵션 문의)
 
 ---
 
@@ -75,4 +75,4 @@ The Software is provided **"AS IS"**, without warranty of any kind, express or i
 ### 6. Sponsorship, Ads & Optional Pro Inquiries
 - **Publisher**: 김제언 (`Meta-Pouch`)
 - **Microsoft Store ID**: `9N3NNPJR0C6P`
-- **Contact**: [GitHub Issues](https://github.com/jaon13/MetaPouch/issues) (tracking-free direct sponsorships and optional ad-free / enterprise support Pro plans)
+- **Contact**: [GitHub Issues](https://github.com/jaon13/MetaPouch-Public/issues) (tracking-free direct sponsorships and optional ad-free / enterprise support Pro plans)

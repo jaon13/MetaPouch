@@ -12,10 +12,10 @@ use crate::i18n::UiLanguage;
 /// Default HTTPS endpoint for update & direct-sponsor metadata.
 /// Override at runtime with `METAPOUCH_FEED_URL` (HTTPS only).
 pub const DEFAULT_FEED_URL: &str =
-    "https://raw.githubusercontent.com/jaon13/MetaPouch/main/feed/metapouch_feed.json";
+    "https://raw.githubusercontent.com/jaon13/MetaPouch-Public/main/feed/metapouch_feed.json";
 pub const STORE_DEEP_LINK: &str = "ms-windows-store://pdp/?productid=9N3NNPJR0C6P";
-pub const RELEASES_URL: &str = "https://github.com/jaon13/MetaPouch/releases/latest";
-pub const SPONSOR_INQUIRY_URL: &str = "https://github.com/jaon13/MetaPouch/issues";
+pub const RELEASES_URL: &str = "https://github.com/jaon13/MetaPouch-Public/releases/latest";
+pub const SPONSOR_INQUIRY_URL: &str = "https://github.com/jaon13/MetaPouch-Public/issues";
 
 const CACHE_TTL_SECS: u64 = 6 * 3600;
 const MAX_FEED_BYTES: usize = 64 * 1024;
@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn safe_external_url_allows_only_https_and_store() {
         assert!(is_safe_external_url(
-            "https://github.com/jaon13/MetaPouch/issues"
+            "https://github.com/jaon13/MetaPouch-Public/issues"
         ));
         assert!(is_safe_external_url(STORE_DEEP_LINK));
         assert!(!is_safe_external_url("http://example.com"));

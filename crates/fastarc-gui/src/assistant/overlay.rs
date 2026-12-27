@@ -1308,7 +1308,7 @@ mod tests {
                 speech: "hello".to_owned(),
                 panel_title: "Sponsor".to_owned(),
                 panel_sub: "AD".to_owned(),
-                url: "https://github.com/jaon13/MetaPouch/issues".to_owned(),
+                url: "https://github.com/jaon13/MetaPouch-Public/issues".to_owned(),
             },
             30.0,
         );

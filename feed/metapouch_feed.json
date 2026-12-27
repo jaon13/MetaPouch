@@ -2,11 +2,11 @@
   "schema_version": 1,
   "latest_version": "0.1.0",
   "store_url": "ms-windows-store://pdp/?productid=9N3NNPJR0C6P",
-  "release_url": "https://github.com/jaon13/MetaPouch/releases/latest",
+  "release_url": "https://github.com/jaon13/MetaPouch-Public/releases/latest",
   "ads": [
     {
       "id": "sponsor_slot_open",
-      "url": "https://github.com/jaon13/MetaPouch/issues",
+      "url": "https://github.com/jaon13/MetaPouch-Public/issues",
       "speech": {
         "ko": "저기요~! 여기 광고 달아보실래요?",
         "en": "Hey! Want to feature your brand here?",
@@ -31,7 +31,7 @@
     },
     {
       "id": "clean_offline_slot",
-      "url": "https://github.com/jaon13/MetaPouch/issues",
+      "url": "https://github.com/jaon13/MetaPouch-Public/issues",
       "speech": {
         "ko": "추적 없는 100% 클린 자리예요!",
         "en": "100% tracking-free clean placement!",
@@ -56,7 +56,7 @@
     },
     {
       "id": "free_for_all_and_pro",
-      "url": "https://github.com/jaon13/MetaPouch/issues",
+      "url": "https://github.com/jaon13/MetaPouch-Public/issues",
       "speech": {
         "ko": "전 기업 무료! 스폰서·Pro 문의 환영!",
         "en": "Free for all! Sponsors & Pro welcome!",
