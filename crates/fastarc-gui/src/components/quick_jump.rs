@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, CornerRadius, RichText, ScrollArea, Stroke};
 use fastarc_core::EntryMeta;
 
+use crate::i18n::{UiLanguage, tr};
 use crate::theme::CleanroomPalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,10 +98,12 @@ pub fn show_quick_jump(
     open: &mut bool,
     query: &mut String,
     entries: &[EntryMeta],
+    lang: UiLanguage,
 ) -> Option<PaletteAction> {
     if !*open {
         return None;
     }
+    let s = tr(lang);
     let mut chosen = None;
     let q = query.trim().to_ascii_lowercase();
 
@@ -119,7 +122,7 @@ pub fn show_quick_jump(
         .show(ctx, |ui| {
             let input_resp = ui.add(
                 egui::TextEdit::singleline(query)
-                    .hint_text("명령 또는 파일 경로 검색... (Esc 닫기)")
+                    .hint_text(s.qj_hint)
                     .desired_width(f32::INFINITY),
             );
             input_resp.request_focus();
@@ -127,30 +130,18 @@ pub fn show_quick_jump(
             ui.separator();
 
             let commands = [
-                ("Open Archive (압축 파일 열기)", PaletteAction::OpenArchive),
-                (
-                    "Create Archive (새 압축 만들기)",
-                    PaletteAction::CreateArchive,
-                ),
-                ("Extract All (전체 압축 해제)", PaletteAction::ExtractAll),
-                (
-                    "Extract Selected (선택 항목 해제)",
-                    PaletteAction::ExtractSelected,
-                ),
-                ("Test Integrity (무결성 검증)", PaletteAction::TestArchive),
-                (
-                    "Train Zstd Dictionary (사전 학습)",
-                    PaletteAction::TrainDict,
-                ),
-                (
-                    "Toggle Theme (다크/라이트 전환)",
-                    PaletteAction::ToggleTheme,
-                ),
+                (s.qj_cmd_open, PaletteAction::OpenArchive),
+                (s.qj_cmd_create, PaletteAction::CreateArchive),
+                (s.qj_cmd_extract_all, PaletteAction::ExtractAll),
+                (s.qj_cmd_extract_sel, PaletteAction::ExtractSelected),
+                (s.qj_cmd_verify, PaletteAction::TestArchive),
+                (s.qj_cmd_train_dict, PaletteAction::TrainDict),
+                (s.qj_cmd_toggle_theme, PaletteAction::ToggleTheme),
             ];
 
             ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                 ui.label(
-                    RichText::new("COMMANDS")
+                    RichText::new(s.qj_commands)
                         .size(10.0)
                         .color(palette.text_muted),
                 );
@@ -175,7 +166,7 @@ pub fn show_quick_jump(
                 if !entries.is_empty() {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("ENTRIES")
+                        RichText::new(s.qj_entries)
                             .size(10.0)
                             .color(palette.text_muted),
                     );

@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "latest_version": "0.1.0",
+  "store_url": "ms-windows-store://pdp/?productid=9N3NNPJR0C6P",
+  "release_url": "https://github.com/jaon13/MetaPouch/releases/latest",
+  "ads": [
+    {
+      "id": "sponsor_slot_open",
+      "url": "https://github.com/jaon13/MetaPouch/issues",
+      "speech": {
+        "ko": "저기요~! 여기 광고 달아보실래요?",
+        "en": "Hey! Want to feature your brand here?",
+        "zh": "嗨~ 想在这里展示您的品牌吗？",
+        "ja": "ねえねえ！ここに広告出しませんか？",
+        "es": "¡Hola! ¿Tu marca aquí?"
+      },
+      "panel_title": {
+        "ko": "광고 문의",
+        "en": "Sponsor",
+        "zh": "广告招商",
+        "ja": "広告募集中",
+        "es": "Anúnciate"
+      },
+      "panel_sub": {
+        "ko": "AD · SPONSOR",
+        "en": "AD · SLOT",
+        "zh": "AD · SPONSOR",
+        "ja": "AD · SPONSOR",
+        "es": "AD · SLOT"
+      }
+    },
+    {
+      "id": "clean_offline_slot",
+      "url": "https://github.com/jaon13/MetaPouch/issues",
+      "speech": {
+        "ko": "추적 없는 100% 클린 자리예요!",
+        "en": "100% tracking-free clean placement!",
+        "zh": "无追踪 100% 纯净展示位！",
+        "ja": "追跡なしのクリーンな枠ですよ！",
+        "es": "¡Espacio limpio 100% sin rastreo!"
+      },
+      "panel_title": {
+        "ko": "제휴 환영",
+        "en": "Partner",
+        "zh": "欢迎合作",
+        "ja": "提携歓迎",
+        "es": "Socio"
+      },
+      "panel_sub": {
+        "ko": "CLEAN SLOT",
+        "en": "CLEAN SLOT",
+        "zh": "CLEAN SLOT",
+        "ja": "CLEAN SLOT",
+        "es": "CLEAN SLOT"
+      }
+    },
+    {
+      "id": "enterprise_license",
+      "url": "https://github.com/jaon13/MetaPouch/issues",
+      "speech": {
+        "ko": "기업 라이선스 · 제휴 환영해요!",
+        "en": "Enterprise licensing & sponsors welcome!",
+        "zh": "企业授权 · 赞助合作欢迎联系！",
+        "ja": "法人ライセンス・協賛も受付中！",
+        "es": "¡Licencias empresa y patrocinios!"
+      },
+      "panel_title": {
+        "ko": "B2B 문의",
+        "en": "B2B Info",
+        "zh": "商务咨询",
+        "ja": "法人相談",
+        "es": "B2B Info"
+      },
+      "panel_sub": {
+        "ko": "ENTERPRISE",
+        "en": "ENTERPRISE",
+        "zh": "ENTERPRISE",
+        "ja": "ENTERPRISE",
+        "es": "ENTERPRISE"
+      }
+    }
+  ]
+}

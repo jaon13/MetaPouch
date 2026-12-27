@@ -8,6 +8,7 @@ use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 use fastarc_core::EntryMeta;
 
+use crate::i18n::{UiLanguage, tr};
 use crate::theme::{CleanroomPalette, codec_energy_color};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,12 +32,13 @@ pub enum CategoryFilter {
 
 impl CategoryFilter {
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn label_in(self, lang: UiLanguage) -> &'static str {
+        let s = tr(lang);
         match self {
-            Self::All => "All",
-            Self::Files => "Files",
-            Self::Dirs => "Dirs",
-            Self::Large => "> 1 MiB",
+            Self::All => s.cat_all,
+            Self::Files => s.cat_files,
+            Self::Dirs => s.cat_dirs,
+            Self::Large => s.cat_large,
         }
     }
 
@@ -129,7 +131,9 @@ pub fn show_virtual_grid(
     selected_row: &mut Option<usize>,
     checked_paths: &mut HashSet<String>,
     sort: &mut SortState,
+    lang: UiLanguage,
 ) -> GridActions {
+    let s = tr(lang);
     let mut actions = GridActions::default();
     let row_height = 25.0;
     let avail_h = ui.available_height().max(110.0);
@@ -169,7 +173,7 @@ pub fn show_virtual_grid(
             });
             header_cell(
                 &mut header,
-                "PATH",
+                s.grid_col_path,
                 SortColumn::Path,
                 sort,
                 palette,
@@ -177,7 +181,7 @@ pub fn show_virtual_grid(
             );
             header_cell(
                 &mut header,
-                "RAW SIZE",
+                s.grid_col_raw,
                 SortColumn::RawSize,
                 sort,
                 palette,
@@ -185,7 +189,7 @@ pub fn show_virtual_grid(
             );
             header_cell(
                 &mut header,
-                "COMP SIZE",
+                s.grid_col_comp,
                 SortColumn::CompSize,
                 sort,
                 palette,
@@ -193,7 +197,7 @@ pub fn show_virtual_grid(
             );
             header_cell(
                 &mut header,
-                "RATIO",
+                s.grid_col_ratio,
                 SortColumn::Ratio,
                 sort,
                 palette,
@@ -201,7 +205,7 @@ pub fn show_virtual_grid(
             );
             header_cell(
                 &mut header,
-                "CODEC",
+                s.grid_col_codec,
                 SortColumn::Codec,
                 sort,
                 palette,
@@ -209,7 +213,7 @@ pub fn show_virtual_grid(
             );
             header.col(|ui| {
                 ui.label(
-                    RichText::new("HASH")
+                    RichText::new(s.grid_col_hash)
                         .strong()
                         .size(10.5)
                         .color(palette.header_text),
@@ -276,16 +280,16 @@ pub fn show_virtual_grid(
                         actions.preview_entry = Some(entry_idx);
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("미리보기 (Hex / Text)").clicked() {
+                        if ui.button(s.ctx_preview).clicked() {
                             *selected_row = Some(entry_idx);
                             actions.preview_entry = Some(entry_idx);
                             ui.close_menu();
                         }
-                        if !entry.is_dir && ui.button("이 항목만 압축 해제").clicked() {
+                        if !entry.is_dir && ui.button(s.ctx_extract_single).clicked() {
                             actions.extract_single = Some(entry.path.clone());
                             ui.close_menu();
                         }
-                        if ui.button("경로 복사").clicked() {
+                        if ui.button(s.ctx_copy_path).clicked() {
                             actions.copy_path = Some(entry.path.clone());
                             ui.close_menu();
                         }

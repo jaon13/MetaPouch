@@ -1389,6 +1389,8 @@ pub struct MetapyAdProps<'a> {
     pub speech_text: &'a str,
     pub panel_title: &'a str,
     pub panel_sub: &'a str,
+    pub close_tooltip: &'a str,
+    pub panel_tooltip: &'a str,
     pub dark_mode: bool,
 }
 
@@ -1446,7 +1448,7 @@ pub fn paint_metapy_ad_props(
     let close_resp = ui
         .interact(close_rect, ui.id().with("metapy_ad_close"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("말풍선 · 판넬 숨기기");
+        .on_hover_text(props.close_tooltip);
     let mut dismiss_clicked = close_resp.clicked();
 
     // --- B. Handheld Waving Signboard ("판넬") + Squishy Jelly Paw ---
@@ -1478,7 +1480,7 @@ pub fn paint_metapy_ad_props(
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("클릭하면 광고 · 제휴 문의 링크가 복사돼요");
+        .on_hover_text(props.panel_tooltip);
     if panel_resp.secondary_clicked() {
         dismiss_clicked = true;
     }

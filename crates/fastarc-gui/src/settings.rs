@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::LanguagePref;
+
 /// Selectable liquid-jelly color moods for the Metapy mascot and UI accents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum JellyMood {
@@ -79,6 +81,8 @@ pub struct MetaPouchSettings {
     pub clean_compress: bool,
     pub img_tools: bool,
     pub mcp_ai_enabled: bool,
+    pub language: LanguagePref,
+    pub online_feed_enabled: bool,
 }
 
 impl Default for MetaPouchSettings {
@@ -95,6 +99,8 @@ impl Default for MetaPouchSettings {
             clean_compress: true,
             img_tools: true,
             mcp_ai_enabled: false,
+            language: LanguagePref::Auto,
+            online_feed_enabled: true,
         }
     }
 }
@@ -243,6 +249,8 @@ mod tests {
             clean_compress: true,
             img_tools: false,
             mcp_ai_enabled: true,
+            language: LanguagePref::Ja,
+            online_feed_enabled: false,
         };
         let save_res = custom.save_to(&path);
         assert!(save_res.is_ok());
@@ -265,6 +273,8 @@ mod tests {
         assert!(!partial.normal_file_popup);
         assert!(partial.metapy_pocket);
         assert!(!partial.mcp_ai_enabled);
+        assert_eq!(partial.language, LanguagePref::Auto);
+        assert!(partial.online_feed_enabled);
 
         // Corrupt JSON falls back cleanly to Default
         assert!(std::fs::write(&path, "{not valid json").is_ok());

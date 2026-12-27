@@ -12,10 +12,11 @@ use fastarc_core::FormatId;
 use crate::components::metapy_jelly::{
     MetapyGlRenderer, MetapyPhysics, MetapyVisualState, show_metapy_overlay_widget,
 };
+use crate::i18n::{UiLanguage, tr};
 use crate::settings::{JellyMood, MetaPouchSettings};
 use crate::theme::{CleanroomPalette, ThemeVariant, mood_accent};
 
-use super::{configure_overlay_noactivate, paginate_actions, summarize_selection};
+use super::{configure_overlay_noactivate, paginate_actions, summarize_selection_in};
 
 const OVERLAY_SIZE: [f32; 2] = [320.0, 260.0];
 const METAPY_OVERLAY_PX: f32 = 96.0;
@@ -56,20 +57,21 @@ enum RadialKind {
 }
 
 impl RadialKind {
-    const fn label(self) -> &'static str {
+    const fn label(self, lang: UiLanguage) -> &'static str {
+        let s = tr(lang);
         match self {
-            Self::ExtractFolder => "폴더에 풀기",
-            Self::ExtractHere => "여기에 풀기",
-            Self::Preview => "미리보기",
-            Self::Verify => "파일 무결성 검사",
-            Self::CompressMpch => "Zstd 압축(.mpch)",
-            Self::CompressZip => "ZIP 압축",
-            Self::Encrypt => "암호화 압축",
-            Self::Pocket => "매타피 포켓",
-            Self::SendAi => "AI 보내기",
-            Self::Delete => "휴지통으로 삭제",
-            Self::PrevPage => "이전",
-            Self::NextPage => "더보기",
+            Self::ExtractFolder => s.ov_extract_folder,
+            Self::ExtractHere => s.ov_extract_here,
+            Self::Preview => s.ov_preview,
+            Self::Verify => s.ov_verify,
+            Self::CompressMpch => s.ov_compress_mpch,
+            Self::CompressZip => s.ov_compress_zip,
+            Self::Encrypt => s.ov_encrypt,
+            Self::Pocket => s.ov_pocket,
+            Self::SendAi => s.ov_send_ai,
+            Self::Delete => s.ov_delete,
+            Self::PrevPage => s.ov_prev,
+            Self::NextPage => s.ov_more,
         }
     }
 }
@@ -85,6 +87,7 @@ pub struct OverlayShared {
     pub hover_tip: Option<String>,
     pub mood: JellyMood,
     pub dark_mode: bool,
+    pub language: UiLanguage,
     pub metapy_pocket_enabled: bool,
     pub mcp_ai_enabled: bool,
     pub last_frame: Instant,
@@ -127,6 +130,7 @@ impl OverlayState {
     pub fn new(
         mood: JellyMood,
         dark_mode: bool,
+        language: UiLanguage,
         gl_renderer: Option<Arc<Mutex<MetapyGlRenderer>>>,
     ) -> Self {
         let shared = OverlayShared {
@@ -139,6 +143,7 @@ impl OverlayState {
             hover_tip: None,
             mood,
             dark_mode,
+            language,
             metapy_pocket_enabled: true,
             mcp_ai_enabled: false,
             last_frame: Instant::now(),
@@ -196,6 +201,11 @@ impl OverlayState {
         s.style_applied = false;
     }
 
+    pub fn set_language(&self, language: UiLanguage) {
+        let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        s.language = language;
+    }
+
     pub fn sync_shared(&self, settings: &MetaPouchSettings) {
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         s.paths.clone_from(&self.paths);
@@ -234,7 +244,7 @@ impl OverlayState {
 
         let vp_id = egui::ViewportId::from_hash_of("metapy_overlay");
         let builder = egui::ViewportBuilder::default()
-            .with_title("MetaPouch Overlay")
+            .with_title("Meta-Pouch Overlay")
             .with_decorations(false)
             .with_transparent(true)
             .with_active(false)
@@ -316,6 +326,8 @@ fn render_overlay_viewport(
     state.last_frame = now;
     let mood = state.mood;
     let dark_mode = state.dark_mode;
+    let lang = state.language;
+    let s = tr(lang);
     let palette = CleanroomPalette::for_variant(if dark_mode {
         ThemeVariant::Dark
     } else {
@@ -413,7 +425,7 @@ fn render_overlay_viewport(
                 let p_rect = Rect::from_center_size(p_pos, Vec2::new(26.0, 18.0));
                 let clicked = ui
                     .allocate_rect(p_rect, Sense::click())
-                    .on_hover_text("매타피 포켓 압축")
+                    .on_hover_text(s.ov_pocket_compress)
                     .clicked();
                 ui.painter()
                     .rect_filled(p_rect, CornerRadius::same(9), palette.success);
@@ -466,12 +478,12 @@ fn render_overlay_viewport(
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     next_hover = Some(match kind {
                         RadialKind::NextPage => {
-                            format!("더보기 ({}/{page_count})", cur_page + 1)
+                            format!("{} ({}/{page_count})", s.ov_more, cur_page + 1)
                         }
                         RadialKind::PrevPage => {
-                            format!("이전 ({}/{page_count})", cur_page + 1)
+                            format!("{} ({}/{page_count})", s.ov_prev, cur_page + 1)
                         }
-                        _ => kind.label().to_owned(),
+                        _ => kind.label(lang).to_owned(),
                     });
                 }
 
@@ -587,7 +599,7 @@ fn render_overlay_viewport(
             }
 
             // 1-line summary pill directly beneath Metapy
-            let summary = summarize_selection(&state.paths, state.dup_identical);
+            let summary = summarize_selection_in(&state.paths, state.dup_identical, lang);
             let pill_bg = if dark_mode {
                 Color32::from_rgb(0x16, 0x19, 0x33)
             } else {
@@ -753,7 +765,7 @@ mod tests {
     #[test]
     fn sync_shared_preserves_radial_page_until_selection_changes() {
         let settings = MetaPouchSettings::default();
-        let mut ov = OverlayState::new(settings.mood, settings.dark_mode, None);
+        let mut ov = OverlayState::new(settings.mood, settings.dark_mode, UiLanguage::En, None);
         let arc_a = vec![PathBuf::from("a.zip")];
         let arc_b = vec![PathBuf::from("b.zip")];
 

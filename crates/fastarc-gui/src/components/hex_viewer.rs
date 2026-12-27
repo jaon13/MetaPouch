@@ -3,6 +3,7 @@
 use egui::{RichText, ScrollArea, Ui};
 
 use crate::components::virtual_grid::format_bytes;
+use crate::i18n::{UiLanguage, tr};
 use crate::theme::CleanroomPalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,7 +72,9 @@ pub fn show_inspector(
     palette: &CleanroomPalette,
     preview: Option<&EntryPreview>,
     active_tab: &mut InspectorTab,
+    lang: UiLanguage,
 ) {
+    let s = tr(lang);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("INSPECTOR")
@@ -99,7 +102,7 @@ pub fn show_inspector(
 
     let Some(p) = preview else {
         ui.label(
-            RichText::new("엔트리를 클릭하면 압축 해제 없이\nHex / 텍스트 내용을 미리 봅니다.")
+            RichText::new(s.inspector_hint)
                 .size(12.0)
                 .color(palette.text_muted),
         );
@@ -116,7 +119,7 @@ pub fn show_inspector(
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(RichText::new("미리보기 로딩 중...").color(palette.text_muted));
+            ui.label(RichText::new(s.inspector_loading).color(palette.text_muted));
         });
         return;
     }
@@ -134,15 +137,17 @@ pub fn show_inspector(
     ui.add_space(6.0);
 
     match *active_tab {
-        InspectorTab::Hex => show_hex_view(ui, palette, &p.bytes),
-        InspectorTab::Text => show_text_view(ui, palette, p.utf8_text.as_deref()),
+        InspectorTab::Hex => show_hex_view(ui, palette, &p.bytes, s.inspector_empty),
+        InspectorTab::Text => {
+            show_text_view(ui, palette, p.utf8_text.as_deref(), s.inspector_binary)
+        }
     }
 }
 
 /// Virtualized 16-byte-per-row hex dump with offset & ASCII gutter.
-fn show_hex_view(ui: &mut Ui, palette: &CleanroomPalette, bytes: &[u8]) {
+fn show_hex_view(ui: &mut Ui, palette: &CleanroomPalette, bytes: &[u8], empty_msg: &str) {
     if bytes.is_empty() {
-        ui.label(RichText::new("(빈 파일)").color(palette.text_muted));
+        ui.label(RichText::new(empty_msg).color(palette.text_muted));
         return;
     }
     let row_count = bytes.len().div_ceil(16);
@@ -180,10 +185,10 @@ fn show_hex_view(ui: &mut Ui, palette: &CleanroomPalette, bytes: &[u8]) {
         });
 }
 
-fn show_text_view(ui: &mut Ui, palette: &CleanroomPalette, text: Option<&str>) {
+fn show_text_view(ui: &mut Ui, palette: &CleanroomPalette, text: Option<&str>, binary_msg: &str) {
     let Some(t) = text else {
         ui.label(
-            RichText::new("바이너리 데이터입니다. Hex 탭을 확인하세요.")
+            RichText::new(binary_msg)
                 .color(palette.text_muted)
                 .size(12.0),
         );

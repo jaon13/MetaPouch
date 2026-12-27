@@ -7,13 +7,14 @@ mod win_hook;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, unbounded};
 use serde::{Deserialize, Serialize};
 
 use crate::components::virtual_grid::format_bytes;
+use crate::i18n::{UiLanguage, fmt_selection_summary};
 
 /// Events emitted from the background Explorer / system-tray assistant thread to the GUI.
 #[derive(Debug, Clone)]
@@ -47,6 +48,7 @@ pub struct AssistantHandle {
     rx: Receiver<AssistantEvent>,
     stop: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
+    lang: Arc<AtomicU8>,
     #[cfg(target_os = "windows")]
     thread_id: Arc<std::sync::atomic::AtomicU32>,
     #[cfg(target_os = "windows")]
@@ -56,10 +58,11 @@ pub struct AssistantHandle {
 impl AssistantHandle {
     /// Start the assistant background hook/tray thread (or a no-op on non-Windows).
     #[must_use]
-    pub fn start(ctx: egui::Context, enabled: bool) -> Self {
+    pub fn start(ctx: egui::Context, enabled: bool, initial_lang: UiLanguage) -> Self {
         let (tx, rx) = unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let enabled_flag = Arc::new(AtomicBool::new(enabled));
+        let lang_flag = Arc::new(AtomicU8::new(initial_lang.to_u8()));
 
         #[cfg(target_os = "windows")]
         {
@@ -69,12 +72,14 @@ impl AssistantHandle {
                 ctx,
                 Arc::clone(&stop),
                 Arc::clone(&enabled_flag),
+                Arc::clone(&lang_flag),
                 Arc::clone(&thread_id),
             );
             Self {
                 rx,
                 stop,
                 enabled: enabled_flag,
+                lang: lang_flag,
                 thread_id,
                 join: std::sync::Mutex::new(join),
             }
@@ -86,8 +91,16 @@ impl AssistantHandle {
                 rx,
                 stop,
                 enabled: enabled_flag,
+                lang: lang_flag,
             }
         }
+    }
+
+    /// Update the active tray menu / tooltip language without restarting the thread.
+    pub fn set_language(&self, lang: UiLanguage) {
+        self.lang.store(lang.to_u8(), Ordering::Relaxed);
+        #[cfg(target_os = "windows")]
+        win_hook::notify_state_change(&self.thread_id);
     }
 
     /// Non-blocking poll for the next assistant event.
@@ -153,6 +166,19 @@ impl Drop for AssistantHandle {
     }
 }
 
+/// Returns `true` when running inside a packaged MSIX / Microsoft Store container.
+#[must_use]
+pub fn is_packaged_msix() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_hook::is_packaged_msix()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Apply `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED` (with `LWA_COLORKEY`)
 /// and topmost non-activating placement to the overlay viewport window on Windows
 /// so it never steals Explorer focus and pure black pixels are click-through transparent.
@@ -160,7 +186,7 @@ impl Drop for AssistantHandle {
 pub fn configure_overlay_noactivate() -> bool {
     #[cfg(target_os = "windows")]
     {
-        win_hook::apply_overlay_noactivate("MetaPouch Overlay")
+        win_hook::apply_overlay_noactivate("Meta-Pouch Overlay")
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -173,7 +199,7 @@ pub fn configure_overlay_noactivate() -> bool {
 pub fn configure_main_window_chrome() -> bool {
     #[cfg(target_os = "windows")]
     {
-        win_hook::apply_main_window_chrome("MetaPouch")
+        win_hook::apply_main_window_chrome("Meta-Pouch")
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -211,7 +237,7 @@ pub fn acquire_single_instance(
 pub fn park_main_window_to_tray() -> Option<(i32, i32, i32, i32)> {
     #[cfg(target_os = "windows")]
     {
-        win_hook::park_main_window_to_tray("MetaPouch")
+        win_hook::park_main_window_to_tray("Meta-Pouch")
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -224,7 +250,7 @@ pub fn park_main_window_to_tray() -> Option<(i32, i32, i32, i32)> {
 pub fn unpark_main_window_from_tray(saved: Option<(i32, i32, i32, i32)>) -> bool {
     #[cfg(target_os = "windows")]
     {
-        win_hook::unpark_main_window_from_tray("MetaPouch", saved)
+        win_hook::unpark_main_window_from_tray("Meta-Pouch", saved)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -404,9 +430,20 @@ pub fn paginate_actions<T: Clone>(actions: &[T]) -> Vec<Vec<T>> {
     pages
 }
 
-/// Build a concise 1-line Korean summary of the current Explorer selection.
+/// Build a concise 1-line summary of the current Explorer selection in Korean.
+#[cfg(test)]
 #[must_use]
 pub fn summarize_selection(paths: &[PathBuf], dup_identical: Option<bool>) -> String {
+    summarize_selection_in(paths, dup_identical, UiLanguage::Ko)
+}
+
+/// Build a concise 1-line localized summary of the current Explorer selection.
+#[must_use]
+pub fn summarize_selection_in(
+    paths: &[PathBuf],
+    dup_identical: Option<bool>,
+    lang: UiLanguage,
+) -> String {
     let mut file_count = 0usize;
     let mut dir_count = 0usize;
     let mut total_bytes = 0u64;
@@ -422,24 +459,14 @@ pub fn summarize_selection(paths: &[PathBuf], dup_identical: Option<bool>) -> St
         }
     }
 
-    let mut parts: Vec<String> = Vec::new();
-    if file_count > 0 {
-        parts.push(format!("파일 {file_count}개"));
-    }
-    if dir_count > 0 {
-        parts.push(format!("폴더 {dir_count}개"));
-    }
-    if file_count > 0 {
-        parts.push(format_bytes(total_bytes));
-    }
-    if dup_identical == Some(true) {
-        parts.push("✓ 내용 동일".to_owned());
-    }
-    if parts.is_empty() {
-        "선택 없음".to_owned()
-    } else {
-        parts.join(" · ")
-    }
+    let bytes_owned = (file_count > 0).then(|| format_bytes(total_bytes));
+    fmt_selection_summary(
+        lang,
+        file_count,
+        dir_count,
+        bytes_owned.as_deref(),
+        dup_identical == Some(true),
+    )
 }
 
 #[cfg(test)]

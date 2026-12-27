@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -152,6 +152,7 @@ struct HookRuntime {
     tx: Sender<AssistantEvent>,
     ctx: egui::Context,
     enabled: Arc<AtomicBool>,
+    lang: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
     hwnd: HWND,
     own_pid: u32,
@@ -284,6 +285,7 @@ pub fn spawn_assistant_thread(
     ctx: egui::Context,
     stop: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
+    lang: Arc<AtomicU8>,
     thread_id_slot: Arc<AtomicU32>,
 ) -> Option<JoinHandle<()>> {
     thread::Builder::new()
@@ -292,7 +294,7 @@ pub fn spawn_assistant_thread(
             // SAFETY: `GetCurrentThreadId` has no preconditions and always succeeds.
             let tid = unsafe { GetCurrentThreadId() };
             thread_id_slot.store(tid, Ordering::Release);
-            run_assistant_loop(tx, ctx, stop, enabled);
+            run_assistant_loop(tx, ctx, stop, enabled, lang);
             thread_id_slot.store(0, Ordering::Release);
         })
         .ok()
@@ -505,10 +507,11 @@ pub fn register_mpch_association() -> Result<(), String> {
         Some("Content Type"),
         "application/x-metapouch",
     )?;
+    let os_strings = crate::i18n::tr(crate::i18n::UiLanguage::detect_os());
     reg_set_sz(
         r"Software\Classes\MetaPouch.Archive",
         None,
-        "MetaPouch 압축 파일",
+        os_strings.mpch_file_type_name,
     )?;
     reg_set_sz(
         r"Software\Classes\MetaPouch.Archive\DefaultIcon",
@@ -518,7 +521,7 @@ pub fn register_mpch_association() -> Result<(), String> {
     reg_set_sz(
         r"Software\Classes\MetaPouch.Archive\shell\open",
         None,
-        "MetaPouch로 열기",
+        os_strings.mpch_open_verb,
     )?;
     reg_set_sz(
         r"Software\Classes\MetaPouch.Archive\shell\open",
@@ -634,6 +637,7 @@ fn run_assistant_loop(
     ctx: egui::Context,
     stop: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
+    lang: Arc<AtomicU8>,
 ) {
     let _co_guard = CoGuard::init_sta();
 
@@ -642,7 +646,8 @@ fn run_assistant_loop(
     };
     let _win_guard = WindowGuard { hwnd };
 
-    let (tray_added, tray_hicon, tray_owns_icon) = add_tray_icon(hwnd);
+    let initial_lang = crate::i18n::UiLanguage::from_u8(lang.load(Ordering::Relaxed));
+    let (tray_added, tray_hicon, tray_owns_icon) = add_tray_icon(hwnd, initial_lang);
     let _tray_guard = TrayGuard {
         hwnd,
         added: tray_added,
@@ -655,6 +660,7 @@ fn run_assistant_loop(
             tx,
             ctx,
             enabled,
+            lang,
             stop: Arc::clone(&stop),
             hwnd,
             own_pid: std::process::id(),
@@ -710,12 +716,14 @@ fn run_assistant_loop(
         }
         if msg.message == WM_REFRESH_STATE {
             HOOK_STATE.with(|cell| {
-                if let Some(rt) = cell.borrow_mut().as_mut()
-                    && !rt.enabled.load(Ordering::Relaxed)
-                    && !rt.last_paths.is_empty()
-                {
-                    rt.last_paths.clear();
-                    emit_event(rt, AssistantEvent::SelectionCleared);
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    let cur_lang =
+                        crate::i18n::UiLanguage::from_u8(rt.lang.load(Ordering::Relaxed));
+                    update_tray_tip(rt.hwnd, cur_lang);
+                    if !rt.enabled.load(Ordering::Relaxed) && !rt.last_paths.is_empty() {
+                        rt.last_paths.clear();
+                        emit_event(rt, AssistantEvent::SelectionCleared);
+                    }
                 }
             });
             continue;
@@ -771,7 +779,7 @@ fn create_message_window() -> Option<HWND> {
     if hwnd.is_invalid() { None } else { Some(hwnd) }
 }
 
-fn add_tray_icon(hwnd: HWND) -> (bool, HICON, bool) {
+fn add_tray_icon(hwnd: HWND, lang: crate::i18n::UiLanguage) -> (bool, HICON, bool) {
     let mut owns_icon = false;
     let hicon = load_metapy_tray_icon()
         .inspect(|_| {
@@ -785,7 +793,7 @@ fn add_tray_icon(hwnd: HWND) -> (bool, HICON, bool) {
     }
 
     let mut tip = [0u16; 128];
-    let text = "MetaPouch — 매타피 어시스턴트 (우클릭: 메뉴/종료)";
+    let text = crate::i18n::tr(lang).tray_tooltip;
     for (dst, ch) in tip.iter_mut().zip(text.encode_utf16()) {
         *dst = ch;
     }
@@ -806,6 +814,30 @@ fn add_tray_icon(hwnd: HWND) -> (bool, HICON, bool) {
     // SAFETY: `nid` is initialized with valid `cbSize`, `hwnd`, icon, callback message, and UTF-16 tip.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
     (added, hicon, owns_icon)
+}
+
+fn update_tray_tip(hwnd: HWND, lang: crate::i18n::UiLanguage) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let mut tip = [0u16; 128];
+    let text = crate::i18n::tr(lang).tray_tooltip;
+    for (dst, ch) in tip.iter_mut().zip(text.encode_utf16()) {
+        *dst = ch;
+    }
+    if let Some(last) = tip.last_mut() {
+        *last = 0;
+    }
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_TIP,
+        szTip: tip,
+        ..Default::default()
+    };
+    // SAFETY: Updates only the tooltip text on our registered tray icon.
+    let _updated = unsafe { Shell_NotifyIconW(windows::Win32::UI::Shell::NIM_MODIFY, &nid) };
 }
 
 fn load_metapy_tray_icon() -> Option<HICON> {
@@ -1049,12 +1081,35 @@ fn handle_tray_command(cmd: usize) {
 }
 
 fn show_tray_menu(hwnd: HWND) {
-    let assistant_on = HOOK_STATE.with(|cell| {
+    let (assistant_on, active_lang) = HOOK_STATE.with(|cell| {
         cell.try_borrow()
             .ok()
-            .and_then(|b| b.as_ref().map(|rt| rt.enabled.load(Ordering::Relaxed)))
-            .unwrap_or(false)
+            .and_then(|b| {
+                b.as_ref().map(|rt| {
+                    (
+                        rt.enabled.load(Ordering::Relaxed),
+                        crate::i18n::UiLanguage::from_u8(rt.lang.load(Ordering::Relaxed)),
+                    )
+                })
+            })
+            .unwrap_or((false, crate::i18n::UiLanguage::detect_os()))
     });
+    let s = crate::i18n::tr(active_lang);
+    let open_w: Vec<u16> = s
+        .tray_open
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let toggle_w: Vec<u16> = s
+        .tray_toggle
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let quit_w: Vec<u16> = s
+        .tray_quit
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     // SAFETY: Creates a temporary popup menu destroyed before returning.
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
@@ -1066,14 +1121,21 @@ fn show_tray_menu(hwnd: HWND) {
         } else {
             MF_UNCHECKED
         };
-    // SAFETY: Static UTF-16 literals are valid NUL-terminated menu item strings.
-    drop(unsafe { AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, w!("메인 창 열기")) });
+    // SAFETY: Local UTF-16 buffers are NUL-terminated and live through `AppendMenuW`.
+    drop(unsafe { AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN, PCWSTR(open_w.as_ptr())) });
     // SAFETY: Appends toggle item with check state reflecting current assistant flag.
-    drop(unsafe { AppendMenuW(menu, toggle_flags, ID_TRAY_TOGGLE, w!("어시스턴트 ON/OFF")) });
+    drop(unsafe {
+        AppendMenuW(
+            menu,
+            toggle_flags,
+            ID_TRAY_TOGGLE,
+            PCWSTR(toggle_w.as_ptr()),
+        )
+    });
     // SAFETY: Appends menu separator line.
     drop(unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) });
     // SAFETY: Appends quit menu item.
-    drop(unsafe { AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, w!("MetaPouch 완전 종료")) });
+    drop(unsafe { AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, PCWSTR(quit_w.as_ptr())) });
 
     let mut pt = POINT::default();
     // SAFETY: Reads the current cursor screen coordinates into `pt`.

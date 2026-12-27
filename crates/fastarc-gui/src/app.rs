@@ -17,7 +17,7 @@ use fastarc_core::{
 use zeroize::Zeroize;
 
 use crate::assistant::overlay::{OverlayAction, OverlayState};
-use crate::assistant::{AssistantEvent, AssistantHandle, push_mcp_inbox};
+use crate::assistant::{AssistantEvent, AssistantHandle, is_packaged_msix, push_mcp_inbox};
 use crate::components::hex_viewer::{EntryPreview, InspectorTab, show_inspector};
 use crate::components::metapy_jelly::{
     MetapyAdProps, MetapyGlRenderer, MetapyPhysics, MetapyVisualState, paint_metapy_ad_props,
@@ -28,7 +28,18 @@ use crate::components::throughput_chart::ThroughputChart;
 use crate::components::virtual_grid::{
     CategoryFilter, SortState, format_bytes, rebuild_view_indices, show_virtual_grid,
 };
+use crate::feed::{
+    FeedSyncResult, RELEASES_URL, RemoteFeed, SPONSOR_INQUIRY_URL, STORE_DEEP_LINK,
+    is_newer_version, is_safe_external_url, load_cached_feed, open_external_url, spawn_feed_sync,
+};
 use crate::fonts;
+use crate::i18n::{
+    LanguagePref, UiLanguage, fmt_ai_inbox_err, fmt_ai_inbox_sent, fmt_archive_stats,
+    fmt_cipher_plain, fmt_compress_stats, fmt_count_short, fmt_delete_confirm, fmt_encrypt_ready,
+    fmt_finished_headline, fmt_finished_toast, fmt_items_ready, fmt_moved_to_trash,
+    fmt_opened_headline, fmt_opened_toast, fmt_password_strength, fmt_pocket_added,
+    fmt_update_badge, tr,
+};
 use crate::settings::{JellyMood, MetaPouchSettings};
 use crate::theme::{
     CleanroomPalette, ThemeVariant, apply_cleanroom_visuals, lerp_color, mood_accent,
@@ -38,20 +49,6 @@ use crate::worker::{WorkerBridge, WorkerEvent};
 
 const PREVIEW_MAX_BYTES: usize = 64 * 1024;
 const METAPY_SIZE: f32 = 200.0;
-const SPONSOR_INQUIRY_URL: &str = "https://github.com/jaon13/MetaPouch/issues";
-const SPONSOR_DEMO_STAGES: &[(&str, &str, &str)] = &[
-    (
-        "저기요~! 여기 광고 달아보실래요?",
-        "광고 문의",
-        "AD · SPONSOR",
-    ),
-    (
-        "추적 없는 100% 오프라인 자리예요!",
-        "제휴 환영",
-        "100% OFFLINE",
-    ),
-    ("기업 라이선스 · 제휴 환영해요!", "B2B 문의", "ENTERPRISE"),
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum AppMode {
@@ -333,27 +330,36 @@ pub struct FastArcApp {
     demo_mode: bool,
     sponsor_ad_visible: bool,
     demo_ad_stage: usize,
+    active_lang: UiLanguage,
+    remote_feed: Option<RemoteFeed>,
+    available_update_ver: Option<String>,
+    feed_tx: Sender<FeedSyncResult>,
+    feed_rx: Receiver<FeedSyncResult>,
+    feed_checking: bool,
 }
 
 impl FastArcApp {
-    /// Construct the MetaPouch GUI shell, loading persisted settings and initializing Metapy GL.
+    /// Construct the Meta-Pouch GUI shell, loading persisted settings and initializing Metapy GL.
     #[must_use]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial_archive: Option<PathBuf>,
         demo_mode: bool,
         tray_mode: bool,
+        cli_lang: Option<UiLanguage>,
     ) -> Self {
         let mut settings = MetaPouchSettings::load();
         if tray_mode {
             settings.assistant_enabled = true;
         }
+        let active_lang = cli_lang.unwrap_or_else(|| settings.language.resolve());
+        let s = tr(active_lang);
         let theme = if settings.dark_mode {
             ThemeVariant::Dark
         } else {
             ThemeVariant::Light
         };
-        let font_loaded = fonts::install_cjk_fallback_fonts(&cc.egui_ctx);
+        let font_loaded = fonts::install_fonts_for_language(&cc.egui_ctx, active_lang);
         apply_cleanroom_visuals(&cc.egui_ctx, theme);
 
         let gl_renderer = cc
@@ -363,23 +369,14 @@ impl FastArcApp {
             .map(|r| Arc::new(Mutex::new(r)));
 
         let mut toasts = ToastHost::default();
-        if font_loaded.is_none() {
-            toasts.push(
-                ToastKind::Warning,
-                "시스템 한글 폰트를 찾지 못해 기본 폰트로 표시합니다.",
-            );
+        if font_loaded == 0 {
+            toasts.push(ToastKind::Warning, s.toast_font_missing);
         }
         if demo_mode {
-            toasts.push(
-                ToastKind::Info,
-                "매타피를 클릭하거나 파일을 끌어다 놓아 MetaPouch를 체험해 보세요.",
-            );
+            toasts.push(ToastKind::Info, s.toast_demo_hint);
         }
         if tray_mode {
-            toasts.push(
-                ToastKind::Info,
-                "트레이 모드로 시작됐어요. 탐색기에서 파일을 선택해 보세요.",
-            );
+            toasts.push(ToastKind::Info, s.toast_tray_started);
         }
 
         let initial_mode = if initial_archive.is_some() {
@@ -388,18 +385,37 @@ impl FastArcApp {
             AppMode::Compress
         };
         let status_headline = if initial_archive.is_some() {
-            "아카이브를 불러오는 중...".to_owned()
+            s.headline_loading_archive.to_owned()
         } else {
-            "압축할 파일을 담아주세요".to_owned()
+            s.headline_drop_files.to_owned()
         };
 
         if settings.mpch_file_assoc {
             let _reg = crate::assistant::register_mpch_association();
         }
 
-        let assistant = AssistantHandle::start(cc.egui_ctx.clone(), settings.assistant_enabled);
-        let overlay = OverlayState::new(settings.mood, settings.dark_mode, gl_renderer.clone());
+        let assistant =
+            AssistantHandle::start(cc.egui_ctx.clone(), settings.assistant_enabled, active_lang);
+        let overlay = OverlayState::new(
+            settings.mood,
+            settings.dark_mode,
+            active_lang,
+            gl_renderer.clone(),
+        );
         let (overlay_tx, overlay_rx) = unbounded();
+        let (feed_tx, feed_rx) = unbounded();
+
+        let (remote_feed, available_update_ver) = if settings.online_feed_enabled && !demo_mode {
+            let cached = load_cached_feed().map(|(f, _)| f);
+            let update_ver = cached
+                .as_ref()
+                .filter(|f| is_newer_version(&f.latest_version, env!("CARGO_PKG_VERSION")))
+                .map(|f| f.latest_version.clone());
+            spawn_feed_sync(cc.egui_ctx.clone(), feed_tx.clone(), false);
+            (cached, update_ver)
+        } else {
+            (None, None)
+        };
 
         Self {
             metapy_phys: MetapyPhysics::new(settings.mood),
@@ -459,7 +475,88 @@ impl FastArcApp {
             demo_mode,
             sponsor_ad_visible: true,
             demo_ad_stage: 0,
+            active_lang,
+            remote_feed,
+            available_update_ver,
+            feed_tx,
+            feed_rx,
+            feed_checking: false,
         }
+    }
+
+    fn apply_language(&mut self, ctx: &egui::Context, new_lang: UiLanguage) {
+        if self.active_lang == new_lang {
+            return;
+        }
+        self.active_lang = new_lang;
+        let _loaded = fonts::install_fonts_for_language(ctx, new_lang);
+        self.assistant.set_language(new_lang);
+        self.overlay.set_language(new_lang);
+        if self.active_job.is_none() {
+            let s = tr(new_lang);
+            self.status_headline = match self.mode {
+                AppMode::Archive => {
+                    if self.locked {
+                        s.headline_locked.to_owned()
+                    } else if self.archive_info.is_some() {
+                        fmt_opened_headline(new_lang, self.entries.len())
+                    } else {
+                        s.headline_no_archive.to_owned()
+                    }
+                }
+                AppMode::Compress => {
+                    if self.compress.inputs.is_empty() {
+                        s.headline_drop_files.to_owned()
+                    } else {
+                        fmt_items_ready(new_lang, self.compress.inputs.len())
+                    }
+                }
+            };
+        }
+    }
+
+    fn drain_feed_results(&mut self) {
+        let s = tr(self.active_lang);
+        while let Ok(res) = self.feed_rx.try_recv() {
+            self.feed_checking = false;
+            if let Some(feed) = res.feed {
+                let newer = is_newer_version(&feed.latest_version, env!("CARGO_PKG_VERSION"))
+                    .then(|| feed.latest_version.clone());
+                self.available_update_ver = newer;
+                self.remote_feed = Some(feed);
+            }
+            if res.manual {
+                if let Some(ver) = &self.available_update_ver {
+                    self.toasts
+                        .push(ToastKind::Info, format!("Meta-Pouch v{ver}"));
+                } else if res.fetch_ok {
+                    self.toasts.push(ToastKind::Success, s.update_up_to_date);
+                } else {
+                    self.toasts.push(ToastKind::Warning, s.update_check_failed);
+                }
+            }
+        }
+    }
+
+    fn open_update_destination(&mut self, ctx: &egui::Context) {
+        let url = if is_packaged_msix() {
+            self.remote_feed
+                .as_ref()
+                .and_then(|f| f.store_url.as_deref())
+                .filter(|u| is_safe_external_url(u))
+                .unwrap_or(STORE_DEEP_LINK)
+        } else {
+            self.remote_feed
+                .as_ref()
+                .and_then(|f| f.release_url.as_deref())
+                .filter(|u| is_safe_external_url(u))
+                .unwrap_or(RELEASES_URL)
+        };
+        let url_owned = url.to_owned();
+        let _opened = open_external_url(&url_owned);
+        ctx.copy_text(url_owned);
+        self.toasts
+            .push(ToastKind::Info, tr(self.active_lang).toast_ad_link_opened);
     }
 
     fn current_metapy_state(&self) -> MetapyVisualState {
@@ -555,7 +652,7 @@ impl FastArcApp {
             self.locked = false;
         }
         let req_id = self.next_open_req_id();
-        self.status_headline = "아카이브를 살펴보는 중...".to_owned();
+        self.status_headline = tr(self.active_lang).headline_inspecting.to_owned();
         self.worker.open_archive(req_id, path, creds, ctx.clone());
     }
 
@@ -564,9 +661,9 @@ impl FastArcApp {
         self.modules_popover_open = false;
         if self.active_job.is_none() {
             self.status_headline = if self.compress.inputs.is_empty() {
-                "압축할 파일을 담아주세요".to_owned()
+                tr(self.active_lang).headline_drop_files.to_owned()
             } else {
-                format!("{}개 항목이 준비됐어요", self.compress.inputs.len())
+                fmt_items_ready(self.active_lang, self.compress.inputs.len())
             };
         }
     }
@@ -595,7 +692,7 @@ impl FastArcApp {
         self.compress.encrypt_on = false;
         self.compress.show_pw = false;
         self.mode = AppMode::Compress;
-        self.status_headline = "압축할 파일을 담아주세요".to_owned();
+        self.status_headline = tr(self.active_lang).headline_drop_files.to_owned();
         if cfg!(target_os = "windows") {
             if let Some(rect) = crate::assistant::park_main_window_to_tray() {
                 self.saved_window_rect = Some(rect);
@@ -709,10 +806,10 @@ impl FastArcApp {
                         self.category,
                         self.sort,
                     );
-                    self.status_headline = format!("열기 완료 · {count}개 항목");
+                    self.status_headline = fmt_opened_headline(self.active_lang, count);
                     self.toasts.push(
                         ToastKind::Success,
-                        format!("{name} 불러오기 완료 ({count}개 항목)"),
+                        fmt_opened_toast(self.active_lang, &name, count),
                     );
                     if let Some(pending) = self.pending_archive_action.take() {
                         match pending {
@@ -746,7 +843,7 @@ impl FastArcApp {
                     self.archive_info = Some(info);
                     self.locked = true;
                     self.unlock_error = None;
-                    self.status_headline = "잠겨 있어요 — 비밀번호가 필요해요".to_owned();
+                    self.status_headline = tr(self.active_lang).headline_locked.to_owned();
                 }
                 WorkerEvent::WrongPassword {
                     req_id,
@@ -774,12 +871,13 @@ impl FastArcApp {
                     self.archive_info = Some(info);
                     self.locked = true;
                     let detail = message.trim();
+                    let s = tr(self.active_lang);
                     self.unlock_error = Some(if detail.is_empty() {
-                        "비밀번호 또는 키파일이 맞지 않아요.".to_owned()
+                        s.toast_wrong_pw.to_owned()
                     } else {
-                        format!("비밀번호 또는 키파일이 맞지 않아요. ({detail})")
+                        format!("{} ({detail})", s.toast_wrong_pw)
                     });
-                    self.status_headline = "비밀번호를 다시 확인해 주세요".to_owned();
+                    self.status_headline = s.headline_check_password.to_owned();
                     self.metapy_phys.trigger_wrong_password();
                 }
                 WorkerEvent::SameFilesResult {
@@ -833,10 +931,10 @@ impl FastArcApp {
                         continue;
                     }
                     if error.to_ascii_lowercase().contains("password") {
+                        let s = tr(self.active_lang);
                         self.locked = true;
-                        self.unlock_error =
-                            Some("이 파일 미리보기에 비밀번호가 필요해요.".to_owned());
-                        self.status_headline = "잠겨 있어요 — 비밀번호가 필요해요".to_owned();
+                        self.unlock_error = Some(s.toast_need_pw_preview.to_owned());
+                        self.status_headline = s.headline_locked.to_owned();
                     }
                     self.preview = Some(EntryPreview::from_error(entry_path, error));
                 }
@@ -858,12 +956,15 @@ impl FastArcApp {
                         self.last_verify_ok = Some(true);
                     }
                     self.status_headline =
-                        format!("{label} 완료 · {:.0} MiB/s", stats.throughput_mb_s);
+                        fmt_finished_headline(self.active_lang, &label, stats.throughput_mb_s);
                     self.toasts.push(
                         ToastKind::Success,
-                        format!(
-                            "{label} 완료 — {:.1} MiB/s ({:.0} ms, {:.1}%)",
-                            stats.throughput_mb_s, stats.elapsed_ms, stats.ratio_pct
+                        fmt_finished_toast(
+                            self.active_lang,
+                            &label,
+                            stats.throughput_mb_s,
+                            stats.elapsed_ms,
+                            stats.ratio_pct,
                         ),
                     );
                     if let Some(path) = open_after {
@@ -885,7 +986,7 @@ impl FastArcApp {
                     if was_verify {
                         self.last_verify_ok = Some(false);
                     }
-                    self.status_headline = "작업 중 오류가 발생했어요".to_owned();
+                    self.status_headline = tr(self.active_lang).headline_error.to_owned();
                     self.toasts.push(ToastKind::Danger, msg);
                 }
             }
@@ -917,14 +1018,11 @@ impl FastArcApp {
         for path in dropped {
             self.compress.push_input(path);
         }
-        self.status_headline = format!("{}개 항목이 준비됐어요", self.compress.inputs.len());
+        self.status_headline = fmt_items_ready(self.active_lang, self.compress.inputs.len());
         self.maybe_trigger_dup_check(ctx);
         self.toasts.push(
             ToastKind::Info,
-            format!(
-                "{}개 항목이 압축 대기열에 추가됐어요.",
-                self.compress.inputs.len()
-            ),
+            fmt_items_ready(self.active_lang, self.compress.inputs.len()),
         );
     }
 
@@ -959,8 +1057,10 @@ impl FastArcApp {
             PaletteAction::ExtractAll => self.start_extract(ctx, None),
             PaletteAction::ExtractSelected => {
                 if self.checked_paths.is_empty() {
-                    self.toasts
-                        .push(ToastKind::Warning, "선택된 항목이 없습니다.");
+                    self.toasts.push(
+                        ToastKind::Warning,
+                        tr(self.active_lang).toast_no_selected_items,
+                    );
                 } else {
                     let list: Vec<String> = self.checked_paths.iter().cloned().collect();
                     self.start_extract(ctx, Some(list));
@@ -1015,7 +1115,7 @@ impl FastArcApp {
             for f in files {
                 self.compress.push_input(f);
             }
-            self.status_headline = format!("{}개 항목이 준비됐어요", self.compress.inputs.len());
+            self.status_headline = fmt_items_ready(self.active_lang, self.compress.inputs.len());
             self.maybe_trigger_dup_check(ctx);
         }
     }
@@ -1023,14 +1123,14 @@ impl FastArcApp {
     fn prompt_add_folder(&mut self, ctx: &egui::Context) {
         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
             self.compress.push_input(dir);
-            self.status_headline = format!("{}개 항목이 준비됐어요", self.compress.inputs.len());
+            self.status_headline = fmt_items_ready(self.active_lang, self.compress.inputs.len());
             self.maybe_trigger_dup_check(ctx);
         }
     }
 
     fn prompt_train_dict(&mut self, ctx: &egui::Context) {
         let Some(samples_dir) = rfd::FileDialog::new()
-            .set_title("샘플 폴더 선택")
+            .set_title(tr(self.active_lang).dialog_pick_sample_dir)
             .pick_folder()
         else {
             return;
@@ -1051,7 +1151,7 @@ impl FastArcApp {
         let pw = (!self.unlock_password.is_empty()).then(|| self.unlock_password.clone());
         let kf = self.unlock_keyfile.clone();
         if pw.is_none() && kf.is_none() {
-            self.unlock_error = Some("비밀번호 또는 키파일을 입력해 주세요.".to_owned());
+            self.unlock_error = Some(tr(self.active_lang).toast_input_pw_or_key.to_owned());
             self.metapy_phys.trigger_wrong_password();
             return;
         }
@@ -1062,7 +1162,7 @@ impl FastArcApp {
         self.clear_pending_unlock();
         self.pending_unlock_creds = Some(creds.clone());
         self.unlock_error = None;
-        self.status_headline = "잠금을 확인하는 중...".to_owned();
+        self.status_headline = tr(self.active_lang).headline_verifying_unlock.to_owned();
         let req_id = self.next_open_req_id();
         self.worker
             .open_archive(req_id, path, Some(creds), ctx.clone());
@@ -1084,9 +1184,10 @@ impl FastArcApp {
     }
 
     fn start_extract(&mut self, ctx: &egui::Context, filter: Option<Vec<String>>) {
+        let s = tr(self.active_lang);
         let Some(archive) = self.archive_path.clone() else {
             self.toasts
-                .push(ToastKind::Warning, "먼저 압축 파일을 열어주세요.");
+                .push(ToastKind::Warning, s.toast_select_archive_first);
             return;
         };
         if self.active_job.is_some() {
@@ -1094,7 +1195,7 @@ impl FastArcApp {
         }
         if self.locked {
             self.pending_archive_action = Some(PendingArchiveAction::Extract { filter });
-            self.status_headline = "먼저 잠금을 해제해 주세요".to_owned();
+            self.status_headline = s.headline_unlock_first.to_owned();
             self.metapy_phys.trigger_wrong_password();
             return;
         }
@@ -1107,10 +1208,10 @@ impl FastArcApp {
         let cancel = CancelToken::new();
         self.chart.clear();
         self.live_mb_s = 0.0;
-        self.status_headline = "압축을 풀고 있어요...".to_owned();
+        self.status_headline = s.headline_extracting.to_owned();
         self.active_job = Some(ActiveJob {
             kind: JobKind::Extract,
-            label: "해제".to_owned(),
+            label: s.job_extract.to_owned(),
             cancel: cancel.clone(),
             files_done: 0,
             files_total: Some(self.entries.len() as u64),
@@ -1126,9 +1227,10 @@ impl FastArcApp {
     }
 
     fn start_test(&mut self, ctx: &egui::Context) {
+        let s = tr(self.active_lang);
         let Some(archive) = self.archive_path.clone() else {
             self.toasts
-                .push(ToastKind::Warning, "먼저 압축 파일을 열어주세요.");
+                .push(ToastKind::Warning, s.toast_select_archive_first);
             return;
         };
         if self.active_job.is_some() {
@@ -1136,7 +1238,7 @@ impl FastArcApp {
         }
         if self.locked {
             self.pending_archive_action = Some(PendingArchiveAction::Verify);
-            self.status_headline = "먼저 잠금을 해제해 주세요".to_owned();
+            self.status_headline = s.headline_unlock_first.to_owned();
             self.metapy_phys.trigger_wrong_password();
             return;
         }
@@ -1144,10 +1246,10 @@ impl FastArcApp {
         self.chart.clear();
         self.live_mb_s = 0.0;
         self.last_verify_ok = None;
-        self.status_headline = "무결성을 검사하는 중...".to_owned();
+        self.status_headline = s.headline_verifying.to_owned();
         self.active_job = Some(ActiveJob {
             kind: JobKind::Verify,
-            label: "무결성 검사".to_owned(),
+            label: s.job_verify.to_owned(),
             cancel: cancel.clone(),
             files_done: 0,
             files_total: Some(self.entries.len() as u64),
@@ -1158,12 +1260,13 @@ impl FastArcApp {
     }
 
     fn start_compress(&mut self, ctx: &egui::Context) {
+        let s = tr(self.active_lang);
         if self.active_job.is_some() {
             return;
         }
         if self.compress.inputs.is_empty() {
             self.toasts
-                .push(ToastKind::Warning, "압축할 파일이나 폴더를 추가해 주세요.");
+                .push(ToastKind::Warning, s.toast_add_compress_items);
             return;
         }
         let encryption = if self.compress.encrypt_on {
@@ -1178,26 +1281,17 @@ impl FastArcApp {
                 self.compress.keyfile.clone()
             };
             if is_zip && pw.is_none() {
-                self.toasts.push(
-                    ToastKind::Warning,
-                    "WinZip AES-256 압축에는 비밀번호가 필요합니다.",
-                );
+                self.toasts.push(ToastKind::Warning, s.toast_need_zip_pw);
                 self.metapy_phys.trigger_wrong_password();
                 return;
             }
             if is_7z && pw.is_none() {
-                self.toasts.push(
-                    ToastKind::Warning,
-                    "7z AES-256 압축에는 비밀번호가 필요합니다.",
-                );
+                self.toasts.push(ToastKind::Warning, s.toast_need_7z_pw);
                 self.metapy_phys.trigger_wrong_password();
                 return;
             }
             if pw.is_none() && kf.is_none() {
-                self.toasts.push(
-                    ToastKind::Warning,
-                    "암호화를 켜려면 비밀번호 또는 키파일을 입력해 주세요.",
-                );
+                self.toasts.push(ToastKind::Warning, s.toast_need_pw_or_key);
                 self.metapy_phys.trigger_wrong_password();
                 return;
             }
@@ -1231,16 +1325,16 @@ impl FastArcApp {
         self.chart.clear();
         self.live_mb_s = 0.0;
         self.status_headline = if self.compress.encrypt_on {
-            "안전하게 암호화 압축 중...".to_owned()
+            s.headline_compressing_enc.to_owned()
         } else {
-            "압축을 진행하고 있어요...".to_owned()
+            s.headline_compressing.to_owned()
         };
         self.active_job = Some(ActiveJob {
             kind: JobKind::Compress,
             label: if self.compress.encrypt_on {
-                "암호화 압축".to_owned()
+                s.job_encrypt_compress.to_owned()
             } else {
-                "압축".to_owned()
+                s.job_compress.to_owned()
             },
             cancel: cancel.clone(),
             files_done: 0,
@@ -1269,7 +1363,7 @@ impl FastArcApp {
     fn cancel_active_job(&mut self) {
         if let Some(job) = &self.active_job {
             job.cancel.cancel();
-            self.status_headline = "중지하는 중...".to_owned();
+            self.status_headline = tr(self.active_lang).headline_stopping.to_owned();
         }
     }
 
@@ -1359,19 +1453,20 @@ impl FastArcApp {
                     );
 
                     ui.label(
-                        RichText::new("MetaPouch")
+                        RichText::new("Meta-Pouch")
                             .strong()
                             .size(13.5)
                             .color(palette.text_primary),
                     );
                     ui.label(RichText::new("·").color(palette.text_muted).size(13.0));
 
+                    let s = tr(self.active_lang);
                     let title = match self.mode {
                         AppMode::Archive => self
                             .archive_path
                             .as_deref()
-                            .map_or_else(|| "아카이브".to_owned(), file_name_display),
-                        AppMode::Compress => "새 압축파일 만들기".to_owned(),
+                            .map_or_else(|| s.archive_default_title.to_owned(), file_name_display),
+                        AppMode::Compress => s.new_archive_title.to_owned(),
                     };
                     ui.add(
                         egui::Label::new(
@@ -1384,7 +1479,7 @@ impl FastArcApp {
                         && (self.locked || self.archive_info.as_ref().is_some_and(|i| i.encrypted))
                     {
                         ui.add_space(4.0);
-                        draw_lock_pill(ui, self.locked, palette);
+                        draw_lock_pill(ui, self.locked, palette, self.active_lang);
                     }
 
                     // Right cluster
@@ -1396,7 +1491,7 @@ impl FastArcApp {
                             ui,
                             WindowCtrlIcon::Close,
                             palette,
-                            "창 닫기 (열린 내용 비우고 트레이 유지 · 완전 종료는 트레이 우클릭)",
+                            s.btn_close_tooltip,
                         ) {
                             close_clicked = true;
                         }
@@ -1409,14 +1504,19 @@ impl FastArcApp {
                             },
                             palette,
                             if is_maximized {
-                                "이전 크기로"
+                                s.btn_restore_tooltip
                             } else {
-                                "최대화"
+                                s.btn_max_tooltip
                             },
                         ) {
                             toggle_max_clicked = true;
                         }
-                        if window_ctrl_button(ui, WindowCtrlIcon::Minimize, palette, "최소화") {
+                        if window_ctrl_button(
+                            ui,
+                            WindowCtrlIcon::Minimize,
+                            palette,
+                            s.btn_min_tooltip,
+                        ) {
                             minimize_clicked = true;
                         }
 
@@ -1438,7 +1538,7 @@ impl FastArcApp {
                         // Modules popover trigger
                         if quiet_chip_button(
                             ui,
-                            "모듈",
+                            s.btn_modules,
                             self.modules_popover_open,
                             accent_a,
                             palette,
@@ -1446,17 +1546,25 @@ impl FastArcApp {
                             self.modules_popover_open = !self.modules_popover_open;
                         }
 
+                        // Optional update notification pill when remote feed reports newer version
+                        if let Some(ver) = self.available_update_ver.clone() {
+                            let badge_txt = fmt_update_badge(self.active_lang, &ver);
+                            if quiet_chip_button(ui, &badge_txt, true, palette.success, palette) {
+                                self.open_update_destination(ctx);
+                            }
+                        }
+
                         // New compress / Open buttons
                         if quiet_chip_button(
                             ui,
-                            "새 압축",
+                            s.btn_new_compress,
                             self.mode == AppMode::Compress,
                             accent_a,
                             palette,
                         ) {
                             self.enter_compress_mode();
                         }
-                        if quiet_chip_button(ui, "열기", false, accent_a, palette) {
+                        if quiet_chip_button(ui, s.btn_open, false, accent_a, palette) {
                             self.prompt_open_archive(ctx);
                         }
 
@@ -1470,8 +1578,8 @@ impl FastArcApp {
                                     palette,
                                     accent_a,
                                     &[
-                                        (self.archive_op == ArchiveOp::Verify, "검사"),
-                                        (self.archive_op == ArchiveOp::Extract, "해제"),
+                                        (self.archive_op == ArchiveOp::Verify, s.tab_verify),
+                                        (self.archive_op == ArchiveOp::Extract, s.tab_extract),
                                     ],
                                     |idx| {
                                         self.archive_op = if idx == 0 {
@@ -1483,7 +1591,8 @@ impl FastArcApp {
                                 );
                             }
                             AppMode::Compress => {
-                                let _ = quiet_chip_button(ui, "압축", true, accent_a, palette);
+                                let _ =
+                                    quiet_chip_button(ui, s.tab_compress, true, accent_a, palette);
                             }
                         }
 
@@ -1527,6 +1636,11 @@ impl FastArcApp {
         }
         let mut changed = false;
         let mut close = false;
+        let mut pending_lang_pref: Option<LanguagePref> = None;
+        let mut trigger_update_check = false;
+        let mut open_update_now = false;
+        let s = tr(self.active_lang);
+        let (accent_a, _accent_b, _ring) = mood_accent(self.settings.mood);
         let card_bg = if self.theme == ThemeVariant::Dark {
             Color32::from_rgba_unmultiplied(0x13, 0x15, 0x29, 245)
         } else {
@@ -1543,10 +1657,10 @@ impl FastArcApp {
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
-                        ui.set_width(250.0);
+                        ui.set_width(276.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("모듈 설정")
+                                RichText::new(s.modules_title)
                                     .strong()
                                     .size(13.0)
                                     .color(palette.text_primary),
@@ -1575,8 +1689,58 @@ impl FastArcApp {
                         ui.separator();
                         ui.add_space(4.0);
 
+                        // Language selector (Auto OS detection + 5 languages)
+                        ui.label(
+                            RichText::new(s.lang_section_label)
+                                .size(11.0)
+                                .color(palette.text_muted),
+                        );
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for pref in [LanguagePref::Auto, LanguagePref::Ko, LanguagePref::En] {
+                                let label = match pref {
+                                    LanguagePref::Auto => s.lang_auto_label,
+                                    LanguagePref::Ko => UiLanguage::Ko.chip_label(),
+                                    _ => UiLanguage::En.chip_label(),
+                                };
+                                if quiet_chip_button(
+                                    ui,
+                                    label,
+                                    self.settings.language == pref,
+                                    accent_a,
+                                    palette,
+                                ) {
+                                    pending_lang_pref = Some(pref);
+                                }
+                            }
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for pref in [LanguagePref::Zh, LanguagePref::Ja, LanguagePref::Es] {
+                                let label = match pref {
+                                    LanguagePref::Zh => UiLanguage::Zh.chip_label(),
+                                    LanguagePref::Ja => UiLanguage::Ja.chip_label(),
+                                    _ => UiLanguage::Es.chip_label(),
+                                };
+                                if quiet_chip_button(
+                                    ui,
+                                    label,
+                                    self.settings.language == pref,
+                                    accent_a,
+                                    palette,
+                                ) {
+                                    pending_lang_pref = Some(pref);
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
                         let assistant_changed = ui
-                            .checkbox(&mut self.settings.assistant_enabled, "매타피 도우미 반응")
+                            .checkbox(&mut self.settings.assistant_enabled, s.opt_assistant)
                             .changed();
                         changed |= assistant_changed;
                         if assistant_changed {
@@ -1586,13 +1750,10 @@ impl FastArcApp {
                             }
                         }
                         changed |= ui
-                            .checkbox(
-                                &mut self.settings.normal_file_popup,
-                                "단일 일반 파일/폴더도 팝업 (기본 OFF)",
-                            )
+                            .checkbox(&mut self.settings.normal_file_popup, s.opt_normal_popup)
                             .changed();
                         let assoc_changed = ui
-                            .checkbox(&mut self.settings.mpch_file_assoc, ".mpch 아이콘·파일 연결")
+                            .checkbox(&mut self.settings.mpch_file_assoc, s.opt_mpch_assoc)
                             .changed();
                         changed |= assoc_changed;
                         if assoc_changed {
@@ -1605,40 +1766,37 @@ impl FastArcApp {
                                 Ok(()) => self.toasts.push(
                                     ToastKind::Success,
                                     if self.settings.mpch_file_assoc {
-                                        ".mpch 아이콘과 연결을 등록했어요."
+                                        s.assoc_registered
                                     } else {
-                                        ".mpch 파일 연결을 해제했어요."
+                                        s.assoc_removed
                                     },
                                 ),
                                 Err(err) => self
                                     .toasts
-                                    .push(ToastKind::Danger, format!("연결 변경 실패: {err}")),
+                                    .push(ToastKind::Danger, format!("{}: {err}", s.assoc_failed)),
                             }
                         }
                         let dup_changed = ui
-                            .checkbox(&mut self.settings.dup_check, "BLAKE3 중복 파일 검사")
+                            .checkbox(&mut self.settings.dup_check, s.opt_dup_check)
                             .changed();
                         changed |= dup_changed;
                         changed |= ui
-                            .checkbox(&mut self.settings.metapy_pocket, "매타피 포켓 빠른 보관")
+                            .checkbox(&mut self.settings.metapy_pocket, s.opt_pocket)
                             .changed();
                         changed |= ui
-                            .checkbox(
-                                &mut self.settings.clean_compress,
-                                "깔끔 압축 (OS 찌꺼기 제외)",
-                            )
+                            .checkbox(&mut self.settings.clean_compress, s.opt_clean_compress)
                             .changed();
                         changed |= ui
-                            .checkbox(&mut self.settings.img_tools, "이미지 최적화 도구")
+                            .checkbox(&mut self.settings.img_tools, s.opt_img_tools)
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut self.settings.online_feed_enabled, s.opt_online_feed)
                             .changed();
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(2.0);
                         changed |= ui
-                            .checkbox(
-                                &mut self.settings.mcp_ai_enabled,
-                                "MCP / 외부 AI 연동 (기본 OFF)",
-                            )
+                            .checkbox(&mut self.settings.mcp_ai_enabled, s.opt_mcp_ai)
                             .changed();
 
                         if dup_changed && self.settings.dup_check {
@@ -1648,9 +1806,43 @@ impl FastArcApp {
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
-                        let (accent_a, _accent_b, _ring) = mood_accent(self.settings.mood);
+
+                        let update_label = if let Some(ver) = &self.available_update_ver {
+                            format!("{} (v{ver})", s.btn_check_update)
+                        } else if self.feed_checking {
+                            s.btn_checking_update.to_owned()
+                        } else {
+                            format!("{} (v{})", s.btn_check_update, env!("CARGO_PKG_VERSION"))
+                        };
+                        let update_btn =
+                            egui::Button::new(RichText::new(update_label).size(11.5).color(
+                                if self.available_update_ver.is_some() {
+                                    palette.success
+                                } else {
+                                    palette.text_primary
+                                },
+                            ))
+                            .fill(palette.neutral_badge_bg)
+                            .stroke(Stroke::new(
+                                0.8_f32,
+                                if self.available_update_ver.is_some() {
+                                    palette.success
+                                } else {
+                                    palette.border
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(Vec2::new(ui.available_width(), 28.0));
+                        if ui.add(update_btn).clicked() {
+                            if self.available_update_ver.is_some() {
+                                open_update_now = true;
+                            } else if !self.feed_checking {
+                                trigger_update_check = true;
+                            }
+                        }
+                        ui.add_space(4.0);
                         let sponsor_btn = egui::Button::new(
-                            RichText::new("기업 라이선스 · 광고/제휴 문의")
+                            RichText::new(s.btn_sponsor_inquiry)
                                 .size(11.5)
                                 .color(accent_a),
                         )
@@ -1659,15 +1851,13 @@ impl FastArcApp {
                         .corner_radius(CornerRadius::same(10))
                         .min_size(Vec2::new(ui.available_width(), 28.0));
                         if ui.add(sponsor_btn).clicked() {
+                            let _opened = open_external_url(SPONSOR_INQUIRY_URL);
                             ctx.copy_text(SPONSOR_INQUIRY_URL.to_owned());
-                            self.toasts.push(
-                                ToastKind::Info,
-                                "라이선스 · 광고/제휴 문의 링크를 복사했어요.",
-                            );
+                            self.toasts.push(ToastKind::Info, s.sponsor_link_copied);
                         }
                         ui.add_space(4.0);
                         let quit_btn = egui::Button::new(
-                            RichText::new("MetaPouch 완전 종료")
+                            RichText::new(s.btn_quit_app)
                                 .size(11.5)
                                 .color(palette.danger),
                         )
@@ -1681,6 +1871,19 @@ impl FastArcApp {
                     });
             });
 
+        if let Some(pref) = pending_lang_pref {
+            self.settings.language = pref;
+            changed = true;
+            let resolved = pref.resolve();
+            self.apply_language(ctx, resolved);
+        }
+        if open_update_now {
+            self.open_update_destination(ctx);
+        }
+        if trigger_update_check {
+            self.feed_checking = true;
+            spawn_feed_sync(ctx.clone(), self.feed_tx.clone(), true);
+        }
         if changed {
             self.save_settings();
         }
@@ -1748,13 +1951,14 @@ impl FastArcApp {
         accent_a: Color32,
         accent_b: Color32,
     ) {
+        let s = tr(self.active_lang);
         let show_ad_props = self.sponsor_ad_visible
             && self.active_job.is_none()
             && !(self.mode == AppMode::Archive && self.locked);
         if show_ad_props && self.demo_mode {
             const STAGE_LEN: f32 = 3.2;
             let t = self.metapy_phys.time_s();
-            let stage = ((t / STAGE_LEN) as usize) % SPONSOR_DEMO_STAGES.len();
+            let stage = ((t / STAGE_LEN) as usize) % s.ad_stages.len();
             let elapsed_in_stage = t % STAGE_LEN;
             if stage != self.demo_ad_stage {
                 self.demo_ad_stage = stage;
@@ -1796,15 +2000,25 @@ impl FastArcApp {
         );
 
         if show_ad_props {
-            let (full_speech, panel_title, panel_sub) = if self.demo_mode {
-                SPONSOR_DEMO_STAGES[self.demo_ad_stage]
+            let remote_ad = if self.settings.online_feed_enabled && !self.demo_mode {
+                self.remote_feed.as_ref().and_then(|f| f.ads.first())
             } else {
-                (
-                    "기업 라이선스 · 광고/제휴 문의 환영해요!",
-                    "광고 문의",
-                    "AD · SPONSOR",
-                )
+                None
             };
+            let (full_speech, panel_title, panel_sub, target_url): (&str, &str, &str, &str) =
+                if let Some(ad) = remote_ad {
+                    (
+                        ad.speech.pick(self.active_lang).unwrap_or(s.idle_ad.0),
+                        ad.panel_title.pick(self.active_lang).unwrap_or(s.idle_ad.1),
+                        ad.panel_sub.pick(self.active_lang).unwrap_or(s.idle_ad.2),
+                        ad.url.as_str(),
+                    )
+                } else if self.demo_mode {
+                    let st = s.ad_stages[self.demo_ad_stage % s.ad_stages.len()];
+                    (st.0, st.1, st.2, SPONSOR_INQUIRY_URL)
+                } else {
+                    (s.idle_ad.0, s.idle_ad.1, s.idle_ad.2, SPONSOR_INQUIRY_URL)
+                };
             let speech_buf;
             let speech_text = if self.demo_mode {
                 let elapsed_in_stage = self.metapy_phys.time_s() % 3.2;
@@ -1820,6 +2034,8 @@ impl FastArcApp {
                 speech_text,
                 panel_title,
                 panel_sub,
+                close_tooltip: s.ad_close_tooltip,
+                panel_tooltip: s.ad_panel_tooltip,
                 dark_mode,
             };
             let (panel_resp, dismiss_clicked) =
@@ -1829,11 +2045,19 @@ impl FastArcApp {
                 self.metapy_phys.set_speaking(false);
             }
             if panel_resp.clicked() {
-                ctx.copy_text(SPONSOR_INQUIRY_URL.to_owned());
+                let url_owned = target_url.to_owned();
+                let opened = open_external_url(&url_owned);
+                ctx.copy_text(url_owned);
                 self.metapy_phys.poke();
                 self.metapy_phys.spawn_droplets(5, true, self.settings.mood);
-                self.toasts
-                    .push(ToastKind::Info, "광고 · 제휴 문의 링크를 복사했어요.");
+                self.toasts.push(
+                    ToastKind::Info,
+                    if opened {
+                        s.toast_ad_link_opened
+                    } else {
+                        s.toast_ad_link_copied
+                    },
+                );
             }
         }
 
@@ -1932,36 +2156,37 @@ impl FastArcApp {
     }
 
     fn build_telemetry_lines(&self) -> (String, Option<String>) {
+        let s = tr(self.active_lang);
         match self.mode {
             AppMode::Archive => {
                 if let Some(info) = &self.archive_info {
                     let line1 = format!(
                         "{} · {} · {}",
                         format_display_name(info.format),
-                        cipher_display_name(info.cipher),
+                        cipher_display_name(info.cipher, self.active_lang),
                         format_bytes(info.file_size),
                     );
                     let line2 = if self.locked && self.entries.is_empty() {
-                        Some("헤더 정보만 로드됨 (잠김)".to_owned())
+                        Some(s.headline_header_only_locked.to_owned())
                     } else {
-                        Some(format!(
-                            "{}개 항목 · {} -> {} ({:.1}%)",
+                        Some(fmt_archive_stats(
+                            self.active_lang,
                             info.entry_count,
-                            format_bytes(info.total_uncompressed),
-                            format_bytes(info.total_compressed),
-                            info.ratio_pct
+                            &format_bytes(info.total_uncompressed),
+                            &format_bytes(info.total_compressed),
+                            info.ratio_pct,
                         ))
                     };
                     (line1, line2)
                 } else {
-                    ("아카이브 없음".to_owned(), None)
+                    (s.headline_no_archive.to_owned(), None)
                 }
             }
             AppMode::Compress => {
                 let cipher_str = if self.compress.encrypt_on {
-                    cipher_display_name(self.compress.cipher.cipher_id())
+                    cipher_display_name(self.compress.cipher.cipher_id(), self.active_lang)
                 } else {
-                    "암호화 없음"
+                    s.enc_none
                 };
                 let line1 = format!(
                     "{} · {} · {}",
@@ -1971,10 +2196,10 @@ impl FastArcApp {
                 );
                 let total_bytes = self.compress.total_cached_bytes;
                 let line2 = (!self.compress.inputs.is_empty()).then(|| {
-                    format!(
-                        "{}개 항목 · 원본 {}",
+                    fmt_compress_stats(
+                        self.active_lang,
                         self.compress.inputs.len(),
-                        format_bytes(total_bytes)
+                        &format_bytes(total_bytes),
                     )
                 });
                 (line1, line2)
@@ -2001,6 +2226,7 @@ impl FastArcApp {
             Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 232)
         };
 
+        let s = tr(self.active_lang);
         let mut submit = false;
         egui::Frame::new()
             .fill(card_bg)
@@ -2014,16 +2240,16 @@ impl FastArcApp {
                         let input = ui.add(
                             egui::TextEdit::singleline(&mut self.unlock_password)
                                 .password(!self.show_unlock_pw)
-                                .hint_text("비밀번호 입력...")
+                                .hint_text(s.pw_placeholder)
                                 .desired_width((ui.available_width() - 56.0).max(120.0)),
                         );
                         if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             submit = true;
                         }
                         let eye_label = if self.show_unlock_pw {
-                            "숨김"
+                            s.btn_hide
                         } else {
-                            "보기"
+                            s.btn_show
                         };
                         if ui.small_button(eye_label).clicked() {
                             self.show_unlock_pw = !self.show_unlock_pw;
@@ -2032,7 +2258,7 @@ impl FastArcApp {
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.small_button("+ 키파일").clicked()
+                        if ui.small_button(s.btn_add_keyfile).clicked()
                             && let Some(kf) = rfd::FileDialog::new().pick_file()
                         {
                             self.unlock_keyfile = Some(kf);
@@ -2053,7 +2279,14 @@ impl FastArcApp {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if gradient_cta_button(ui, "열기", accent_a, accent_b, 64.0, 28.0) {
+                            if gradient_cta_button(
+                                ui,
+                                s.btn_unlock_open,
+                                accent_a,
+                                accent_b,
+                                68.0,
+                                28.0,
+                            ) {
                                 submit = true;
                             }
                         });
@@ -2105,17 +2338,24 @@ impl FastArcApp {
         palette: &CleanroomPalette,
         accent_a: Color32,
     ) {
+        let s = tr(self.active_lang);
         // Search & category filter toolbar
         ui.horizontal(|ui| {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.filter_text)
-                    .hint_text("파일 검색... (Ctrl+K)")
-                    .desired_width((ui.available_width() - 250.0).clamp(130.0, 320.0)),
+                    .hint_text(s.search_hint)
+                    .desired_width((ui.available_width() - 296.0).clamp(120.0, 260.0)),
             );
             let mut rebuild = search.changed();
             for &cat in CategoryFilter::ALL {
                 let selected = self.category == cat;
-                if quiet_chip_button(ui, cat.label(), selected, accent_a, palette) {
+                if quiet_chip_button(
+                    ui,
+                    cat.label_in(self.active_lang),
+                    selected,
+                    accent_a,
+                    palette,
+                ) {
                     self.category = cat;
                     rebuild = true;
                 }
@@ -2130,7 +2370,7 @@ impl FastArcApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("{}개", self.view_indices.len()))
+                    RichText::new(fmt_count_short(self.active_lang, self.view_indices.len()))
                         .monospace()
                         .size(11.0)
                         .color(palette.text_muted),
@@ -2146,14 +2386,14 @@ impl FastArcApp {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("암호화된 아카이브입니다")
+                        RichText::new(s.locked_panel_title)
                             .strong()
                             .size(14.0)
                             .color(palette.text_primary),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("왼쪽에서 비밀번호 또는 키파일을 입력해 잠금을 해제하세요.")
+                        RichText::new(s.locked_panel_desc)
                             .size(12.0)
                             .color(palette.text_muted),
                     );
@@ -2180,6 +2420,7 @@ impl FastArcApp {
                     &mut self.selected_row,
                     &mut self.checked_paths,
                     &mut self.sort,
+                    self.active_lang,
                 )
             })
             .inner;
@@ -2196,7 +2437,7 @@ impl FastArcApp {
         }
         if let Some(path_str) = actions.copy_path {
             ctx.copy_text(path_str);
-            self.toasts.push(ToastKind::Info, "경로를 복사했어요.");
+            self.toasts.push(ToastKind::Info, s.toast_path_copied);
         }
 
         if has_preview {
@@ -2206,7 +2447,7 @@ impl FastArcApp {
             let mut close_preview = false;
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("미리보기")
+                    RichText::new(s.preview_title)
                         .strong()
                         .size(11.0)
                         .color(palette.text_muted),
@@ -2226,7 +2467,13 @@ impl FastArcApp {
                     }
                 });
             });
-            show_inspector(ui, palette, self.preview.as_ref(), &mut self.inspector_tab);
+            show_inspector(
+                ui,
+                palette,
+                self.preview.as_ref(),
+                &mut self.inspector_tab,
+                self.active_lang,
+            );
             if close_preview {
                 self.preview = None;
             }
@@ -2240,18 +2487,19 @@ impl FastArcApp {
         palette: &CleanroomPalette,
         accent_a: Color32,
     ) {
+        let s = tr(self.active_lang);
         ui.horizontal(|ui| {
-            if quiet_chip_button(ui, "+ 파일", false, accent_a, palette) {
+            if quiet_chip_button(ui, s.btn_add_files, false, accent_a, palette) {
                 self.prompt_add_files(ctx);
             }
-            if quiet_chip_button(ui, "+ 폴더", false, accent_a, palette) {
+            if quiet_chip_button(ui, s.btn_add_folder, false, accent_a, palette) {
                 self.prompt_add_folder(ctx);
             }
             if !self.compress.inputs.is_empty()
-                && quiet_chip_button(ui, "비우기", false, accent_a, palette)
+                && quiet_chip_button(ui, s.btn_clear, false, accent_a, palette)
             {
                 self.compress.clear_inputs();
-                self.status_headline = "압축할 파일을 담아주세요".to_owned();
+                self.status_headline = s.headline_drop_files.to_owned();
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2304,18 +2552,16 @@ impl FastArcApp {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("파일이나 폴더를 여기에 끌어다 놓으세요")
+                        RichText::new(s.compress_drop_title)
                             .strong()
                             .size(14.0)
                             .color(palette.text_primary),
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(
-                            "두 개의 일반 파일을 넣으면 BLAKE3로 동일 여부를 바로 알려드려요.",
-                        )
-                        .size(12.0)
-                        .color(palette.text_muted),
+                        RichText::new(s.compress_drop_desc)
+                            .size(12.0)
+                            .color(palette.text_muted),
                     );
                 });
             });
@@ -2331,7 +2577,7 @@ impl FastArcApp {
                     let (is_dir, cached_size) = self.compress.meta_of(path);
                     let size_txt = cached_size.map(format_bytes).unwrap_or_else(|| {
                         if is_dir {
-                            "폴더".to_owned()
+                            s.folder_word.to_owned()
                         } else {
                             "-".to_owned()
                         }
@@ -2419,9 +2665,9 @@ impl FastArcApp {
         if let Some(idx) = remove_idx {
             self.compress.remove_at(idx);
             self.status_headline = if self.compress.inputs.is_empty() {
-                "압축할 파일을 담아주세요".to_owned()
+                s.headline_drop_files.to_owned()
             } else {
-                format!("{}개 항목이 준비됐어요", self.compress.inputs.len())
+                fmt_items_ready(self.active_lang, self.compress.inputs.len())
             };
             self.maybe_trigger_dup_check(ctx);
         }
@@ -2435,6 +2681,7 @@ impl FastArcApp {
             Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFF, 240)
         };
         let is_running = self.active_job.is_some();
+        let s = tr(self.active_lang);
 
         egui::TopBottomPanel::bottom("action_capsule")
             .frame(
@@ -2461,9 +2708,9 @@ impl FastArcApp {
                                     &[
                                         (
                                             self.extract_target == ExtractTarget::Folder,
-                                            "폴더에 풀기",
+                                            s.target_folder,
                                         ),
-                                        (self.extract_target == ExtractTarget::Here, "여기에 풀기"),
+                                        (self.extract_target == ExtractTarget::Here, s.target_here),
                                     ],
                                     |idx| {
                                         self.extract_target = if idx == 0 {
@@ -2494,11 +2741,11 @@ impl FastArcApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let cta_label = if is_running {
-                                            "중지"
+                                            s.btn_stop
                                         } else if self.extract_target == ExtractTarget::Folder {
-                                            "폴더에 풀기"
+                                            s.target_folder
                                         } else {
-                                            "여기에 풀기"
+                                            s.target_here
                                         };
                                         if gradient_cta_button(
                                             ui,
@@ -2523,15 +2770,15 @@ impl FastArcApp {
                             }
                             ArchiveOp::Verify => {
                                 ui.label(
-                                    RichText::new("BLAKE3 / CRC32 전체 블록 검사")
+                                    RichText::new(s.verify_desc)
                                         .size(12.5)
                                         .color(palette.text_primary),
                                 );
                                 if let Some(ok) = self.last_verify_ok {
                                     let (txt, fg, bg) = if ok {
-                                        ("무결성 정상", palette.success, palette.success_bg)
+                                        (s.verify_ok, palette.success, palette.success_bg)
                                     } else {
-                                        ("오류 발견", palette.danger, palette.danger_bg)
+                                        (s.verify_fail, palette.danger, palette.danger_bg)
                                     };
                                     egui::Frame::new()
                                         .fill(bg)
@@ -2547,9 +2794,9 @@ impl FastArcApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let cta_label = if is_running {
-                                            "중지"
+                                            s.btn_stop
                                         } else {
-                                            "무결성 검사"
+                                            s.btn_run_verify
                                         };
                                         if gradient_cta_button(
                                             ui,
@@ -2606,9 +2853,9 @@ impl FastArcApp {
                             }
                             ui.separator();
                             let enc_label = if self.compress.encrypt_on {
-                                "암호화 ON"
+                                s.enc_on
                             } else {
-                                "암호화 OFF"
+                                s.enc_off
                             };
                             if quiet_chip_button(
                                 ui,
@@ -2638,11 +2885,11 @@ impl FastArcApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let cta_label = if is_running {
-                                        "중지"
+                                        s.btn_stop
                                     } else if self.compress.encrypt_on {
-                                        "암호화 압축"
+                                        s.btn_start_encrypt
                                     } else {
-                                        "압축 시작"
+                                        s.btn_start_compress
                                     };
                                     if gradient_cta_button(
                                         ui,
@@ -2707,23 +2954,24 @@ impl FastArcApp {
                     }
                 });
                 ui.add_space(6.0);
+                let s = tr(self.active_lang);
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.compress.password)
                             .password(!self.compress.show_pw)
-                            .hint_text("암호화 비밀번호 입력...")
+                            .hint_text(s.enc_pw_placeholder)
                             .desired_width(240.0),
                     );
                     let eye = if self.compress.show_pw {
-                        "숨김"
+                        s.btn_hide
                     } else {
-                        "보기"
+                        s.btn_show
                     };
                     if ui.small_button(eye).clicked() {
                         self.compress.show_pw = !self.compress.show_pw;
                     }
                     if self.compress.cipher.supports_keyfile() {
-                        if ui.small_button("+ 키파일").clicked()
+                        if ui.small_button(s.btn_add_keyfile).clicked()
                             && let Some(kf) = rfd::FileDialog::new().pick_file()
                         {
                             self.compress.keyfile = Some(kf);
@@ -2742,7 +2990,7 @@ impl FastArcApp {
                     }
                     ui.add_space(8.0);
                     let (score, s_label, s_col) =
-                        password_strength(&self.compress.password, palette);
+                        password_strength(&self.compress.password, palette, self.active_lang);
                     let (bar_rect, _) =
                         ui.allocate_exact_size(Vec2::new(84.0, 6.0), Sense::hover());
                     ui.painter().rect_filled(
@@ -2784,7 +3032,7 @@ impl FastArcApp {
                 painter.text(
                     screen.center(),
                     Align2::CENTER_CENTER,
-                    "여기에 놓아 열기 또는 새 압축하기",
+                    tr(self.active_lang).drop_overlay_label,
                     FontId::proportional(20.0),
                     Color32::WHITE,
                 );
@@ -2835,9 +3083,9 @@ impl FastArcApp {
                     self.toasts.push(
                         ToastKind::Info,
                         if self.settings.assistant_enabled {
-                            "매타피 어시스턴트가 켜졌어요."
+                            tr(self.active_lang).toast_assistant_on
                         } else {
-                            "매타피 어시스턴트가 꺼졌어요."
+                            tr(self.active_lang).toast_assistant_off
                         },
                     );
                 }
@@ -2911,7 +3159,7 @@ impl FastArcApp {
                         self.compress.keyfile = None;
                     }
                     self.status_headline =
-                        format!("{}개 항목 암호화 압축 준비", self.compress.inputs.len());
+                        fmt_encrypt_ready(self.active_lang, self.compress.inputs.len());
                     self.maybe_trigger_dup_check(ctx);
                 }
                 OverlayAction::PocketAdd(paths) => {
@@ -2925,10 +3173,7 @@ impl FastArcApp {
                     self.overlay.sync_shared(&self.settings);
                     self.toasts.push(
                         ToastKind::Info,
-                        format!(
-                            "매타피 포켓에 {added}개 추가 (총 {}개)",
-                            self.overlay.pocket.len()
-                        ),
+                        fmt_pocket_added(self.active_lang, added, self.overlay.pocket.len()),
                     );
                 }
                 OverlayAction::PocketCompress => {
@@ -2950,12 +3195,14 @@ impl FastArcApp {
                             ctx.copy_text(joined);
                             self.toasts.push(
                                 ToastKind::Success,
-                                format!("AI inbox에 {}개 경로를 전달했어요.", paths.len()),
+                                fmt_ai_inbox_sent(self.active_lang, paths.len()),
                             );
                         }
                         Err(err) => {
-                            self.toasts
-                                .push(ToastKind::Danger, format!("AI inbox 저장 실패: {err}"));
+                            self.toasts.push(
+                                ToastKind::Danger,
+                                fmt_ai_inbox_err(self.active_lang, &err.to_string()),
+                            );
                         }
                     }
                 }
@@ -2968,20 +3215,19 @@ impl FastArcApp {
     }
 
     fn run_overlay_extract(&mut self, archive: PathBuf, out_dir: PathBuf, ctx: &egui::Context) {
+        let s = tr(self.active_lang);
         if self.active_job.is_some() {
-            self.toasts.push(
-                ToastKind::Warning,
-                "진행 중인 작업이 끝난 뒤 시도해 주세요.",
-            );
+            self.toasts
+                .push(ToastKind::Warning, s.toast_wait_active_job);
             return;
         }
         let cancel = CancelToken::new();
         self.chart.clear();
         self.live_mb_s = 0.0;
-        self.status_headline = "압축을 풀고 있어요...".to_owned();
+        self.status_headline = s.headline_extracting.to_owned();
         self.active_job = Some(ActiveJob {
             kind: JobKind::Extract,
-            label: "해제".to_owned(),
+            label: s.job_extract.to_owned(),
             cancel: cancel.clone(),
             files_done: 0,
             files_total: None,
@@ -3010,12 +3256,13 @@ impl FastArcApp {
             .unwrap_or_else(|| "archive".to_owned());
         let output = parent.join(format!("{stem}.{}", preset.extension()));
         let cancel = CancelToken::new();
+        let s = tr(self.active_lang);
         self.chart.clear();
         self.live_mb_s = 0.0;
-        self.status_headline = "압축을 진행하고 있어요...".to_owned();
+        self.status_headline = s.headline_compressing.to_owned();
         self.active_job = Some(ActiveJob {
             kind: JobKind::Compress,
-            label: "빠른 압축".to_owned(),
+            label: s.job_quick_compress.to_owned(),
             cancel: cancel.clone(),
             files_done: 0,
             files_total: Some(paths.len() as u64),
@@ -3043,15 +3290,12 @@ impl FastArcApp {
             .map(|p| format!("• {}", file_name_display(p)))
             .collect();
         if paths.len() > 5 {
-            preview_lines.push(format!("• 외 {}개", paths.len() - 5));
+            preview_lines.push(format!("• +{}", paths.len() - 5));
         }
-        let msg = format!(
-            "선택한 {}개 항목을 휴지통으로 이동할까요?\n\n{}\n\n(Windows 휴지통에서 언제든 복원할 수 있어요.)",
-            paths.len(),
-            preview_lines.join("\n")
-        );
+        let (title, msg) =
+            fmt_delete_confirm(self.active_lang, paths.len(), &preview_lines.join("\n"));
         let choice = rfd::MessageDialog::new()
-            .set_title("MetaPouch 휴지통 이동 확인")
+            .set_title(title)
             .set_description(msg)
             .set_buttons(rfd::MessageButtons::OkCancel)
             .show();
@@ -3061,10 +3305,8 @@ impl FastArcApp {
         match crate::assistant::move_paths_to_trash(paths) {
             Ok(moved) => {
                 self.assistant.clear_last_selection();
-                self.toasts.push(
-                    ToastKind::Info,
-                    format!("{moved}개 항목을 휴지통으로 이동했어요."),
-                );
+                self.toasts
+                    .push(ToastKind::Info, fmt_moved_to_trash(self.active_lang, moved));
             }
             Err(err) => {
                 self.toasts.push(ToastKind::Danger, err);
@@ -3118,6 +3360,7 @@ impl eframe::App for FastArcApp {
 
         self.handle_assistant_events(ctx);
         self.handle_overlay_actions(ctx);
+        self.drain_feed_results();
         self.drain_worker_events(ctx);
         self.handle_shortcuts(ctx);
         self.handle_dropped_files(ctx);
@@ -3151,6 +3394,7 @@ impl eframe::App for FastArcApp {
             &mut self.quick_jump_open,
             &mut self.quick_jump_query,
             &self.entries,
+            self.active_lang,
         ) {
             self.execute_action(action, ctx);
         }
@@ -3409,11 +3653,12 @@ fn paint_aura_backdrop(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-fn draw_lock_pill(ui: &mut Ui, locked: bool, palette: &CleanroomPalette) {
+fn draw_lock_pill(ui: &mut Ui, locked: bool, palette: &CleanroomPalette, lang: UiLanguage) {
+    let s = tr(lang);
     let (fg, bg, text) = if locked {
-        (palette.danger, palette.danger_bg, "잠김")
+        (palette.danger, palette.danger_bg, s.locked_pill)
     } else {
-        (palette.success, palette.success_bg, "잠금 해제됨")
+        (palette.success, palette.success_bg, s.unlocked_pill)
     };
     egui::Frame::new()
         .fill(bg)
@@ -3570,9 +3815,13 @@ fn gradient_cta_button(
     resp.clicked()
 }
 
-fn password_strength(pw: &str, palette: &CleanroomPalette) -> (f32, &'static str, Color32) {
+fn password_strength(
+    pw: &str,
+    palette: &CleanroomPalette,
+    lang: UiLanguage,
+) -> (f32, &'static str, Color32) {
     if pw.is_empty() {
-        return (0.0, "미입력", palette.text_muted);
+        return (0.0, fmt_password_strength(lang, 0), palette.text_muted);
     }
     let len = pw.chars().count();
     let mut variety = 0u8;
@@ -3590,13 +3839,17 @@ fn password_strength(pw: &str, palette: &CleanroomPalette) -> (f32, &'static str
     }
     let score = (len.min(16) as f32 / 16.0) * 0.65 + (f32::from(variety) / 4.0) * 0.35;
     if score >= 0.80 {
-        (score, "매우 강함", palette.success)
+        (score, fmt_password_strength(lang, 4), palette.success)
     } else if score >= 0.60 {
-        (score, "강함", palette.info)
+        (score, fmt_password_strength(lang, 3), palette.info)
     } else if score >= 0.38 {
-        (score, "보통", palette.warning)
+        (score, fmt_password_strength(lang, 2), palette.warning)
     } else {
-        (score.max(0.14), "약함", palette.danger)
+        (
+            score.max(0.14),
+            fmt_password_strength(lang, 1),
+            palette.danger,
+        )
     }
 }
 
@@ -3651,9 +3904,9 @@ const fn codec_display_name(codec: CodecId) -> &'static str {
     }
 }
 
-const fn cipher_display_name(cipher: CipherId) -> &'static str {
+const fn cipher_display_name(cipher: CipherId, lang: UiLanguage) -> &'static str {
     match cipher {
-        CipherId::None => "평문",
+        CipherId::None => fmt_cipher_plain(lang),
         CipherId::Aes256Gcm => "AES-256-GCM",
         CipherId::XChaCha20Poly1305 => "XChaCha20-Poly1305",
         CipherId::WinZipAes256 => "WinZip AES-256",

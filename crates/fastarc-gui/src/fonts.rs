@@ -1,45 +1,159 @@
-//! Cross-platform Korean/CJK system font loader for `egui`.
+//! Cross-platform bundled unified SIL OFL-1.1 font loader for `egui`
+//! (**Pretendard** + **Pretendard JP** + **Noto Sans SC** + **JetBrains Mono**)
+//! with OS system font fallbacks.
 
 use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use egui::{FontData, FontDefinitions, FontFamily};
 
-/// Install the first available OS CJK font as fallback for proportional & monospace text.
-/// Returns the loaded font path when successful, or `None` if no system CJK font was found.
-pub fn install_cjk_fallback_fonts(ctx: &egui::Context) -> Option<&'static str> {
-    let candidates: &[&str] = &[
-        // Windows
-        r"C:\Windows\Fonts\malgun.ttf",
-        r"C:\Windows\Fonts\gulim.ttc",
-        // macOS
-        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
-        // Linux
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-    ];
+use crate::i18n::UiLanguage;
 
-    let mut fonts = FontDefinitions::default();
-    for &path in candidates {
+struct LoadedFonts {
+    pretendard: Option<Arc<FontData>>,
+    pretendard_jp: Option<Arc<FontData>>,
+    noto_sc: Option<Arc<FontData>>,
+    jetbrains_mono: Option<Arc<FontData>>,
+}
+
+fn bundled_candidates(file_name: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(5);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        // MSIX / portable release layout (`<app>\Fonts\*.ttf`).
+        paths.push(dir.join("Fonts").join(file_name));
+        // Cargo dev/release layout (`target\<profile>\` -> `assets\fonts\`).
+        if let Some(parent) = dir.parent() {
+            paths.push(parent.join("assets").join("fonts").join(file_name));
+            if let Some(root) = parent.parent() {
+                paths.push(root.join("assets").join("fonts").join(file_name));
+            }
+        }
+    }
+    paths.push(PathBuf::from("assets").join("fonts").join(file_name));
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        paths.push(
+            PathBuf::from(local_app_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts")
+                .join(file_name),
+        );
+    }
+    paths
+}
+
+fn load_bundled_or_system(bundled_name: &str, system_fallbacks: &[&str]) -> Option<Arc<FontData>> {
+    for path in bundled_candidates(bundled_name) {
+        if let Ok(bytes) = fs::read(&path) {
+            return Some(Arc::new(FontData::from_owned(bytes)));
+        }
+    }
+    for &path in system_fallbacks {
         if let Ok(bytes) = fs::read(path) {
-            fonts.font_data.insert(
-                "cjk_fallback".to_owned(),
-                FontData::from_owned(bytes).into(),
-            );
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .push("cjk_fallback".to_owned());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push("cjk_fallback".to_owned());
-            ctx.set_fonts(fonts);
-            return Some(path);
+            return Some(Arc::new(FontData::from_owned(bytes)));
         }
     }
     None
+}
+
+fn cached_fonts() -> &'static LoadedFonts {
+    static CACHE: OnceLock<LoadedFonts> = OnceLock::new();
+    CACHE.get_or_init(|| LoadedFonts {
+        pretendard: load_bundled_or_system(
+            "Pretendard-Medium.ttf",
+            &[
+                r"C:\Windows\Fonts\malgun.ttf",
+                r"C:\Windows\Fonts\gulim.ttc",
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+                "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            ],
+        ),
+        pretendard_jp: load_bundled_or_system(
+            "PretendardJP-Medium.ttf",
+            &[
+                r"C:\Windows\Fonts\YuGothR.ttc",
+                r"C:\Windows\Fonts\meiryo.ttc",
+                r"C:\Windows\Fonts\msgothic.ttc",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            ],
+        ),
+        noto_sc: load_bundled_or_system(
+            "NotoSansSC-Medium.ttf",
+            &[
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\simsun.ttc",
+                "/System/Library/Fonts/PingFang.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            ],
+        ),
+        jetbrains_mono: load_bundled_or_system("JetBrainsMono-Regular.ttf", &[]),
+    })
+}
+
+/// Install the unified OFL-1.1 fonts prioritized for `lang`, keeping egui's built-in
+/// symbol/emoji fonts as trailing fallback.
+///
+/// - **Proportional**: Pretendard (Ko/En/Es), Pretendard JP (Ja), Noto Sans SC (Zh).
+/// - **Monospace**: JetBrains Mono first, followed by the same language-prioritized CJK order.
+///
+/// Returns the number of custom font faces successfully attached.
+pub fn install_fonts_for_language(ctx: &egui::Context, lang: UiLanguage) -> usize {
+    let cache = cached_fonts();
+    let mut fonts = FontDefinitions::default();
+
+    let cjk_order: [&str; 3] = match lang {
+        UiLanguage::Ko | UiLanguage::En | UiLanguage::Es => {
+            ["pretendard", "pretendard_jp", "noto_sc"]
+        }
+        UiLanguage::Ja => ["pretendard_jp", "pretendard", "noto_sc"],
+        UiLanguage::Zh => ["noto_sc", "pretendard", "pretendard_jp"],
+    };
+
+    let mut loaded_count = 0usize;
+    let prop_family = fonts.families.entry(FontFamily::Proportional).or_default();
+    let mut prop_insert_idx = 0usize;
+    for key in cjk_order {
+        let maybe_data = match key {
+            "pretendard" => cache.pretendard.as_ref(),
+            "pretendard_jp" => cache.pretendard_jp.as_ref(),
+            "noto_sc" => cache.noto_sc.as_ref(),
+            _ => None,
+        };
+        if let Some(data) = maybe_data {
+            fonts.font_data.insert(key.to_owned(), Arc::clone(data));
+            prop_family.insert(prop_insert_idx, key.to_owned());
+            prop_insert_idx += 1;
+            loaded_count += 1;
+        }
+    }
+
+    let mono_family = fonts.families.entry(FontFamily::Monospace).or_default();
+    let mut mono_insert_idx = 0usize;
+    if let Some(jb) = cache.jetbrains_mono.as_ref() {
+        fonts
+            .font_data
+            .insert("jetbrains_mono".to_owned(), Arc::clone(jb));
+        mono_family.insert(mono_insert_idx, "jetbrains_mono".to_owned());
+        mono_insert_idx += 1;
+        loaded_count += 1;
+    }
+    for key in cjk_order {
+        if fonts.font_data.contains_key(key) {
+            mono_family.insert(mono_insert_idx, key.to_owned());
+            mono_insert_idx += 1;
+        }
+    }
+
+    if loaded_count > 0 {
+        ctx.set_fonts(fonts);
+    }
+    loaded_count
 }

@@ -479,3 +479,15 @@ zune-jpeg v0.5.19 | License: MIT OR Apache-2.0 OR Zlib | https://github.com/etem
 zvariant v5.15.1 | License: MIT | https://github.com/z-galaxy/zbus/
 zvariant_derive v5.15.1 | License: MIT | https://github.com/z-galaxy/zbus/
 zvariant_utils v4.2.0 | License: MIT | https://github.com/z-galaxy/zbus/
+
+Bundled Open-Source Fonts (SIL Open Font License 1.1)
+--------------------------------------------
+- Pretendard & Pretendard JP (Pretendard-Medium.ttf, PretendardJP-Medium.ttf)
+  Copyright (c) 2021 Kil Hyung-jin | License: SIL Open Font License 1.1
+  https://github.com/orioncactus/pretendard
+- Noto Sans SC (NotoSansSC-Medium.ttf)
+  Copyright (c) Google LLC | License: SIL Open Font License 1.1
+  https://github.com/notofonts/noto-cjk
+- JetBrains Mono (JetBrainsMono-Regular.ttf)
+  Copyright (c) 2020 JetBrains s.r.o. | License: SIL Open Font License 1.1
+  https://github.com/JetBrains/JetBrainsMono

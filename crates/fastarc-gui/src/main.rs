@@ -6,7 +6,9 @@
 mod app;
 mod assistant;
 mod components;
+mod feed;
 mod fonts;
+mod i18n;
 mod icon_gen;
 mod settings;
 mod theme;
@@ -102,12 +104,25 @@ fn main() -> ExitCode {
     let demo_mode = args.iter().any(|a| a == "--demo");
     let tray_mode = args.iter().any(|a| a == "--tray" || a == "--assistant");
     let test_overlay = args.iter().any(|a| a == "--test-overlay");
+    let cli_lang = args
+        .iter()
+        .position(|a| a == "--lang")
+        .and_then(|pos| args.get(pos + 1))
+        .and_then(|code| i18n::UiLanguage::try_from_cli(code));
     let initial_archive = if demo_mode || test_overlay {
         build_demo_archive()
     } else {
         args.iter()
-            .find(|a| !a.starts_with("--"))
-            .map(PathBuf::from)
+            .enumerate()
+            .find(|(idx, a)| {
+                !a.starts_with("--")
+                    && !(*idx > 0
+                        && matches!(
+                            args[*idx - 1].as_str(),
+                            "--lang" | "--export-icon-previews" | "--export-store-assets"
+                        ))
+            })
+            .map(|(_, a)| PathBuf::from(a))
             .filter(|p| p.exists())
     };
     let overlay_sample = test_overlay.then(|| {
@@ -128,7 +143,7 @@ fn main() -> ExitCode {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("MetaPouch")
+            .with_title("Meta-Pouch")
             .with_decorations(false)
             .with_resizable(true)
             .with_inner_size([1120.0, 720.0])
@@ -139,10 +154,10 @@ fn main() -> ExitCode {
     };
 
     let res = eframe::run_native(
-        "MetaPouch",
+        "Meta-Pouch",
         native_options,
         Box::new(move |cc| {
-            let mut app = FastArcApp::new(cc, initial_archive, demo_mode, tray_mode);
+            let mut app = FastArcApp::new(cc, initial_archive, demo_mode, tray_mode, cli_lang);
             if let Some(sample) = overlay_sample {
                 app.show_test_overlay(sample);
             }

@@ -92,6 +92,13 @@ foreach ($legalFile in @("LICENSE-COMMERCIAL.md", "THIRD_PARTY_NOTICES.txt")) {
     }
 }
 
+$FontsSrc = Join-Path $RepoRoot "assets\fonts"
+if (Test-Path $FontsSrc) {
+    $FontsDst = Join-Path $StagingDir "Fonts"
+    New-Item -ItemType Directory -Path $FontsDst -Force | Out-Null
+    Copy-Item -Path (Join-Path $FontsSrc "*.ttf") -Destination $FontsDst -Force
+}
+
 $TemplatePath = Join-Path $PSScriptRoot "AppxManifest.template.xml"
 $Manifest = Get-Content -Path $TemplatePath -Raw -Encoding UTF8
 $Manifest = $Manifest.Replace('${DISPLAY_NAME}', $DisplayName)
