@@ -8,11 +8,18 @@ This guide contains everything needed to submit **MetaPouch** (`dist\MetaPouch_<
 
 - **Free Individual Developer Onboarding**: [https://storedeveloper.microsoft.com](https://storedeveloper.microsoft.com)
 - **Apps and Games Dashboard**: [https://partner.microsoft.com/dashboard/apps-and-games/overview](https://partner.microsoft.com/dashboard/apps-and-games/overview)
-- **Reserved Product Name (`DisplayName`)**: `Meta-Pouch`
-- **Store ID**: `9N3NNPJR0C6P`
-- **`Package/Identity/Name`**: `D4E04E6D.Meta-Pouch`
-- **`Package/Identity/Publisher`**: `CN=3696A6FC-A199-4193-AA3D-8544CCBA5AD6`
-- **`Package/Properties/PublisherDisplayName`**: `김제언`
+
+| Field | Value |
+| --- | --- |
+| **Reserved Product Name (`DisplayName`)** | `Meta-Pouch` |
+| **`Package/Identity/Name`** | `D4E04E6D.Meta-Pouch` |
+| **`Package/Identity/Publisher`** | `CN=3696A6FC-A199-4193-AA3D-8544CCBA5AD6` |
+| **`Package/Properties/PublisherDisplayName`** | `김제언` |
+| **`Package Family Name (PFN)`** | `D4E04E6D.Meta-Pouch_m6pc7dyzapvx6` |
+| **`Package SID`** | `S-1-15-2-3663183518-2262353406-1264732917-512592258-2890205527-1067293775-483188249` |
+| **`Store ID`** | `9N3NNPJR0C6P` |
+| **Store Deep Link** *(라이브 후 활성)* | `ms-windows-store://pdp/?productid=9N3NNPJR0C6P` |
+| **Web Store URL** *(라이브 후 활성)* | `https://apps.microsoft.com/detail/9N3NNPJR0C6P` |
 
 Rebuild the Store-ready MSIX (no self-signing needed — Microsoft Store signs it automatically upon certification):
 
