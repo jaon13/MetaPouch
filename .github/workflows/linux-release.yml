@@ -49,7 +49,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-          arguments: licenses advisories
+          command-arguments: licenses advisories
 
       - name: Validate freedesktop metadata and packaging script
         run: |
