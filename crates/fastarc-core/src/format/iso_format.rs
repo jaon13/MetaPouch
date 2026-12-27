@@ -214,7 +214,7 @@ pub fn extract_iso(
     let filter_set = build_filter_set(opts.filter_entries.as_deref());
     let mut created_dirs = HashSet::new();
     ensure_dir_local(&mut created_dirs, out_dir)?;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
 
     let total = entries.len() as u64;
     let mut files_done = 0u64;
@@ -276,7 +276,7 @@ pub fn test_iso(
     let archive_size = fs::metadata(archive_path)?.len();
     let (image, entries) = list_all(archive_path)?;
     let mut sink = std::io::sink();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
 
     let total = entries.len() as u64;
     let mut files_done = 0u64;

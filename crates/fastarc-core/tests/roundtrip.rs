@@ -1903,3 +1903,347 @@ fn ar_flat_basenames_and_duplicate_rejected() {
         "expected InvalidArchive for duplicate ar basenames, got {err:?}"
     );
 }
+
+fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let bytes = z.to_le_bytes();
+        let take = (len - out.len()).min(bytes.len());
+        out.extend_from_slice(&bytes[..take]);
+    }
+    out
+}
+
+#[test]
+fn roundtrip_7z_solid_and_copy_skip() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("mix");
+    let sub = src.join("small");
+    fs::create_dir_all(&sub).expect("create mix sub dir");
+
+    let log_line =
+        b"[2026-12-27 INFO] MetaPouch solid-block 7z regression payload line 0123456789\n";
+    let log_bytes = log_line.repeat((2 * 1024 * 1024) / log_line.len() + 1);
+    let log_path = src.join("app.log");
+    fs::write(&log_path, &log_bytes).expect("write app.log");
+
+    let empty_path = src.join("empty.dat");
+    fs::write(&empty_path, b"").expect("write empty.dat");
+
+    let ktx2_bytes = pseudo_random_bytes(0x7A20_2611, 2_621_440);
+    let ktx2_path = src.join("texture.ktx2");
+    fs::write(&ktx2_path, &ktx2_bytes).expect("write texture.ktx2");
+
+    let mut png_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_bytes.extend_from_slice(&pseudo_random_bytes(0x9E00_1337, 98_304 - 8));
+    let png_path = src.join("icon.png");
+    fs::write(&png_path, &png_bytes).expect("write icon.png");
+
+    let mut small_paths = Vec::new();
+    for i in 0..6 {
+        let p = sub.join(format!("note_{i:02}.txt"));
+        fs::write(&p, format!("small file #{i} repeated content\n").repeat(80))
+            .expect("write small file");
+        small_paths.push(p);
+    }
+
+    let check_extracted = |out_root: &Path| {
+        assert_file_bytes_and_hashes_match(&log_path, &out_root.join("mix/app.log"));
+        assert_file_bytes_and_hashes_match(&empty_path, &out_root.join("mix/empty.dat"));
+        assert_file_bytes_and_hashes_match(&ktx2_path, &out_root.join("mix/texture.ktx2"));
+        assert_file_bytes_and_hashes_match(&png_path, &out_root.join("mix/icon.png"));
+        for (i, sp) in small_paths.iter().enumerate() {
+            assert_file_bytes_and_hashes_match(
+                sp,
+                &out_root.join(format!("mix/small/note_{i:02}.txt")),
+            );
+        }
+    };
+
+    // 1. Plaintext solid 7z + COPY skip for incompressible media.
+    let plain_arc = tmp.path().join("solid_skip_plain.7z");
+    let plain_opts = CompressOptions {
+        format: Some(FormatId::SevenZ),
+        level: Some(3),
+        skip_incompressible: true,
+        ..CompressOptions::default()
+    };
+    FastArcEngine::compress(
+        std::slice::from_ref(&src),
+        &plain_arc,
+        &plain_opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("7z plain solid+copy compress");
+
+    let plain_info = FastArcEngine::info(&plain_arc).expect("7z plain info");
+    assert_eq!(plain_info.format, FormatId::SevenZ);
+    assert!(!plain_info.encrypted);
+    assert_eq!(plain_info.cipher, CipherId::None);
+    assert_eq!(plain_info.block_count, Some(2));
+
+    let plain_entries = FastArcEngine::list(&plain_arc).expect("7z plain list");
+    for expected_name in [
+        "mix/app.log",
+        "mix/empty.dat",
+        "mix/texture.ktx2",
+        "mix/icon.png",
+    ] {
+        assert!(
+            plain_entries.iter().any(|e| e.path == expected_name),
+            "missing {expected_name} in plain 7z list"
+        );
+    }
+    FastArcEngine::test(&plain_arc, None, &NoopProgress, &CancelToken::new())
+        .expect("7z plain test");
+    assert_eq!(
+        FastArcEngine::read_entry_preview(&plain_arc, "mix/app.log", 128).expect("7z log preview"),
+        &log_bytes[..128]
+    );
+    assert_eq!(
+        FastArcEngine::read_entry_preview(&plain_arc, "mix/texture.ktx2", 128)
+            .expect("7z ktx2 preview"),
+        &ktx2_bytes[..128]
+    );
+    let plain_out = tmp.path().join("out_plain");
+    FastArcEngine::extract(
+        &plain_arc,
+        &plain_out,
+        &ExtractOptions::default(),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("7z plain extract");
+    check_extracted(&plain_out);
+
+    // Filtered extract of a later entry inside a solid block must drain earlier entries cleanly.
+    let sel_out = tmp.path().join("out_plain_sel");
+    FastArcEngine::extract(
+        &plain_arc,
+        &sel_out,
+        &ExtractOptions {
+            filter_entries: Some(vec!["mix/texture.ktx2".to_owned()]),
+            ..ExtractOptions::default()
+        },
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("7z plain selective extract");
+    assert_file_bytes_and_hashes_match(&ktx2_path, &sel_out.join("mix/texture.ktx2"));
+    assert!(!sel_out.join("mix/icon.png").exists());
+
+    // 2. AES-256 encrypted solid 7z + COPY skip.
+    let pw = "SolidCopy7z#2026";
+    let enc_arc = tmp.path().join("solid_skip_enc.7z");
+    let enc_opts = CompressOptions {
+        format: Some(FormatId::SevenZ),
+        level: Some(3),
+        skip_incompressible: true,
+        encryption: Some(EncryptionConfig {
+            cipher: CipherId::SevenZAes256,
+            password: Some(pw.to_owned()),
+            keyfile: None,
+            argon2_mem_kib: 65_536,
+            argon2_time_cost: 3,
+            argon2_lanes: 4,
+        }),
+        ..CompressOptions::default()
+    };
+    FastArcEngine::compress(
+        std::slice::from_ref(&src),
+        &enc_arc,
+        &enc_opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("7z enc solid+copy compress");
+
+    let enc_info = FastArcEngine::info(&enc_arc).expect("7z enc info");
+    assert_eq!(enc_info.format, FormatId::SevenZ);
+    assert!(enc_info.encrypted);
+    assert_eq!(enc_info.cipher, CipherId::SevenZAes256);
+
+    let creds = DecryptCredentials {
+        password: Some(pw.to_owned()),
+        keyfile: None,
+    };
+    let enc_entries =
+        FastArcEngine::list_with_credentials(&enc_arc, Some(&creds)).expect("7z enc list");
+    for expected_name in [
+        "mix/app.log",
+        "mix/empty.dat",
+        "mix/texture.ktx2",
+        "mix/icon.png",
+    ] {
+        assert!(
+            enc_entries.iter().any(|e| e.path == expected_name),
+            "missing {expected_name} in encrypted 7z list"
+        );
+    }
+    FastArcEngine::test_with_credentials(
+        &enc_arc,
+        None,
+        Some(&creds),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("7z enc test");
+    assert_eq!(
+        FastArcEngine::read_entry_preview_with_credentials(
+            &enc_arc,
+            "mix/app.log",
+            128,
+            Some(&creds),
+        )
+        .expect("7z enc log preview"),
+        &log_bytes[..128]
+    );
+    assert_eq!(
+        FastArcEngine::read_entry_preview_with_credentials(
+            &enc_arc,
+            "mix/texture.ktx2",
+            128,
+            Some(&creds),
+        )
+        .expect("7z enc ktx2 preview"),
+        &ktx2_bytes[..128]
+    );
+    let enc_out = tmp.path().join("out_enc");
+    FastArcEngine::extract(
+        &enc_arc,
+        &enc_out,
+        &ExtractOptions {
+            credentials: Some(creds),
+            ..ExtractOptions::default()
+        },
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("7z enc extract");
+    check_extracted(&enc_out);
+
+    let bz = Path::new(r"C:\Program Files\Bandizip\bz.exe");
+    if bz.exists() {
+        let plain_status = Command::new(bz)
+            .args(["t", "-y"])
+            .arg(&plain_arc)
+            .output()
+            .expect("run bz.exe t on solid_skip_plain.7z");
+        assert!(
+            plain_status.status.success(),
+            "bz.exe failed on solid_skip_plain.7z: {}",
+            String::from_utf8_lossy(&plain_status.stderr)
+        );
+
+        let enc_status = Command::new(bz)
+            .args(["t", "-y", &format!("-p:{pw}")])
+            .arg(&enc_arc)
+            .output()
+            .expect("run bz.exe t on solid_skip_enc.7z");
+        assert!(
+            enc_status.status.success(),
+            "bz.exe failed on solid_skip_enc.7z: {}",
+            String::from_utf8_lossy(&enc_status.stderr)
+        );
+    }
+}
+
+#[test]
+fn roundtrip_cab_multifolder_and_skip() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("cabmix");
+    let sub = src.join("small");
+    fs::create_dir_all(&sub).expect("create cabmix sub dir");
+
+    let log_line = b"[2026-12-27 WARN] MetaPouch multi-folder CAB regression payload abcdefghij\n";
+    let log_bytes = log_line.repeat(2_621_440 / log_line.len() + 1);
+    let log_path = src.join("large.log");
+    fs::write(&log_path, &log_bytes).expect("write large.log");
+
+    let ktx2_bytes = pseudo_random_bytes(0xCAB0_2026, 2_621_440);
+    let ktx2_path = src.join("asset.ktx2");
+    fs::write(&ktx2_path, &ktx2_bytes).expect("write asset.ktx2");
+
+    let mut small_paths = Vec::new();
+    for i in 0..6 {
+        let p = sub.join(format!("item_{i:02}.txt"));
+        fs::write(&p, format!("cab small item {i}\n").repeat(64)).expect("write small item");
+        small_paths.push(p);
+    }
+
+    let cab_arc = tmp.path().join("multifolder_skip.cab");
+    let opts = CompressOptions {
+        format: Some(FormatId::Cab),
+        skip_incompressible: true,
+        ..CompressOptions::default()
+    };
+    FastArcEngine::compress(
+        std::slice::from_ref(&src),
+        &cab_arc,
+        &opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("cab multifolder compress");
+
+    let entries = FastArcEngine::list(&cab_arc).expect("cab list");
+    assert_eq!(entries.len(), 8);
+    let log_entry = entries
+        .iter()
+        .find(|e| e.path == "cabmix/large.log")
+        .expect("find large.log in cab list");
+    assert_eq!(log_entry.codec, CodecId::Deflate);
+    let ktx2_entry = entries
+        .iter()
+        .find(|e| e.path == "cabmix/asset.ktx2")
+        .expect("find asset.ktx2 in cab list");
+    assert_eq!(ktx2_entry.codec, CodecId::Store);
+
+    FastArcEngine::test(&cab_arc, None, &NoopProgress, &CancelToken::new()).expect("cab test");
+    assert_eq!(
+        FastArcEngine::read_entry_preview(&cab_arc, "cabmix/large.log", 128)
+            .expect("cab log preview"),
+        &log_bytes[..128]
+    );
+    assert_eq!(
+        FastArcEngine::read_entry_preview(&cab_arc, "cabmix/asset.ktx2", 128)
+            .expect("cab ktx2 preview"),
+        &ktx2_bytes[..128]
+    );
+
+    let out = tmp.path().join("out_cab");
+    FastArcEngine::extract(
+        &cab_arc,
+        &out,
+        &ExtractOptions::default(),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("cab extract");
+    assert_file_bytes_and_hashes_match(&log_path, &out.join("cabmix/large.log"));
+    assert_file_bytes_and_hashes_match(&ktx2_path, &out.join("cabmix/asset.ktx2"));
+    for (i, sp) in small_paths.iter().enumerate() {
+        assert_file_bytes_and_hashes_match(sp, &out.join(format!("cabmix/small/item_{i:02}.txt")));
+    }
+
+    let bz = Path::new(r"C:\Program Files\Bandizip\bz.exe");
+    if bz.exists() {
+        let status = Command::new(bz)
+            .args(["t", "-y"])
+            .arg(&cab_arc)
+            .output()
+            .expect("run bz.exe t on multifolder_skip.cab");
+        assert!(
+            status.status.success(),
+            "bz.exe failed on multifolder_skip.cab: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+}

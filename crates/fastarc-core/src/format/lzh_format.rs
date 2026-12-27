@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -14,6 +14,14 @@ use crate::types::{
     CancelToken, CodecId, EntryMeta, ExtractOptions, FormatId, OperationStats, ProgressEvent,
     ProgressSink,
 };
+
+const LZH_IO_BUF: usize = 256 * 1024;
+
+fn open_lzh_buffered(archive_path: &Path) -> Result<delharc::LhaDecodeReader<BufReader<File>>> {
+    let reader = BufReader::with_capacity(LZH_IO_BUF, File::open(archive_path)?);
+    delharc::LhaDecodeReader::new(reader)
+        .map_err(|e| FastArcError::InvalidArchive(format!("LZH open error: {e}")))
+}
 
 fn ensure_dir_local(created: &mut HashSet<PathBuf>, dir: &Path) -> Result<()> {
     if dir.as_os_str().is_empty() || created.contains(dir) {
@@ -50,8 +58,7 @@ fn copy_with_buf<R: Read, W: Write>(reader: &mut R, writer: &mut W, buf: &mut [u
 
 /// List all entries inside a `.lzh` or `.lha` archive.
 pub fn list_lzh(archive_path: &Path) -> Result<Vec<EntryMeta>> {
-    let mut reader = delharc::parse_file(archive_path)
-        .map_err(|e| FastArcError::InvalidArchive(format!("LZH open error: {e}")))?;
+    let mut reader = open_lzh_buffered(archive_path)?;
     let mut out = Vec::new();
     loop {
         let header = reader.header();
@@ -88,12 +95,11 @@ pub fn extract_lzh(
 ) -> Result<OperationStats> {
     let started = Instant::now();
     let archive_size = fs::metadata(archive_path)?.len();
-    let mut reader = delharc::parse_file(archive_path)
-        .map_err(|e| FastArcError::InvalidArchive(format!("LZH open error: {e}")))?;
+    let mut reader = open_lzh_buffered(archive_path)?;
     let filter_set = build_filter_set(opts.filter_entries.as_deref());
     let mut created_dirs = HashSet::new();
     ensure_dir_local(&mut created_dirs, out_dir)?;
-    let mut copy_buf = vec![0u8; 64 * 1024];
+    let mut copy_buf = vec![0u8; LZH_IO_BUF];
 
     let mut files_done = 0u64;
     let mut bytes_out = 0u64;
@@ -175,8 +181,7 @@ pub fn test_lzh(
 ) -> Result<OperationStats> {
     let started = Instant::now();
     let archive_size = fs::metadata(archive_path)?.len();
-    let mut reader = delharc::parse_file(archive_path)
-        .map_err(|e| FastArcError::InvalidArchive(format!("LZH open error: {e}")))?;
+    let mut reader = open_lzh_buffered(archive_path)?;
     let mut sink = io::sink();
     let mut files_done = 0u64;
     let mut bytes_read = 0u64;
@@ -239,8 +244,7 @@ pub fn read_lzh_entry_preview(
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
     let target = entry_path.replace('\\', "/");
-    let mut reader = delharc::parse_file(archive_path)
-        .map_err(|e| FastArcError::InvalidArchive(format!("LZH open error: {e}")))?;
+    let mut reader = open_lzh_buffered(archive_path)?;
     loop {
         let name = reader
             .header()

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -15,6 +15,29 @@ use crate::types::{
     CancelToken, CodecId, EntryMeta, ExtractOptions, FormatId, OperationStats, ProgressEvent,
     ProgressSink,
 };
+
+const RAR_IO_BUF: usize = 256 * 1024;
+const RAR_BUF_WRITE_THRESHOLD: u64 = 64 * 1024;
+
+fn open_rar_buffered(archive_path: &Path) -> Result<Archive<BufReader<File>>> {
+    let label = archive_path.display().to_string();
+    let first = BufReader::with_capacity(RAR_IO_BUF, File::open(archive_path)?);
+    Archive::with_volumes(
+        first,
+        |index| {
+            let Some(p) = rar_reader::volume_path(archive_path, index) else {
+                return Ok(None);
+            };
+            match File::open(&p) {
+                Ok(f) => Ok(Some(BufReader::with_capacity(RAR_IO_BUF, f))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        },
+        Limits::default(),
+    )
+    .map_err(|e| map_rar_error(&label, e))
+}
 
 fn map_rar_error(archive_label: &str, err: RarError) -> FastArcError {
     match err {
@@ -64,9 +87,7 @@ fn entry_codec(method: Method) -> CodecId {
 
 /// List all entries inside a `.rar` archive (single or multi-volume).
 pub fn list_rar(archive_path: &Path) -> Result<Vec<EntryMeta>> {
-    let label = archive_path.display().to_string();
-    let archive = Archive::open_path(archive_path, Limits::default())
-        .map_err(|e| map_rar_error(&label, e))?;
+    let archive = open_rar_buffered(archive_path)?;
     Ok(archive
         .entries()
         .iter()
@@ -96,10 +117,8 @@ pub fn extract_rar(
     cancel: &CancelToken,
 ) -> Result<OperationStats> {
     let started = Instant::now();
-    let label = archive_path.display().to_string();
     let archive_size = fs::metadata(archive_path)?.len();
-    let mut archive = Archive::open_path(archive_path, Limits::default())
-        .map_err(|e| map_rar_error(&label, e))?;
+    let mut archive = open_rar_buffered(archive_path)?;
     let filter_set = build_filter_set(opts.filter_entries.as_deref());
     let mut created_dirs = HashSet::new();
     ensure_dir_local(&mut created_dirs, out_dir)?;
@@ -112,9 +131,13 @@ pub fn extract_rar(
         if cancel.is_cancelled() {
             return Err(FastArcError::Cancelled);
         }
-        let (raw_name, kind) = {
+        let (raw_name, kind, entry_size) = {
             let entry = &archive.entries()[idx];
-            (entry.name.replace('\\', "/"), entry.kind.clone())
+            (
+                entry.name.replace('\\', "/"),
+                entry.kind.clone(),
+                entry.size,
+            )
         };
         if !matches_filter(&raw_name, filter_set.as_ref()) {
             continue;
@@ -136,9 +159,18 @@ pub fn extract_rar(
                     ensure_dir_local(&mut created_dirs, parent)?;
                 }
                 let mut out_file = File::create(&dest)?;
-                let written = archive
-                    .extract(idx, &mut out_file)
-                    .map_err(|e| map_rar_error(&raw_name, e))?;
+                let written = if entry_size >= RAR_BUF_WRITE_THRESHOLD {
+                    let mut writer = BufWriter::with_capacity(RAR_IO_BUF, out_file);
+                    let n = archive
+                        .extract(idx, &mut writer)
+                        .map_err(|e| map_rar_error(&raw_name, e))?;
+                    writer.flush()?;
+                    n
+                } else {
+                    archive
+                        .extract(idx, &mut out_file)
+                        .map_err(|e| map_rar_error(&raw_name, e))?
+                };
                 bytes_out += written;
                 files_done += 1;
                 if files_done.is_multiple_of(64) || idx + 1 == total {
@@ -173,10 +205,8 @@ pub fn test_rar(
     cancel: &CancelToken,
 ) -> Result<OperationStats> {
     let started = Instant::now();
-    let label = archive_path.display().to_string();
     let archive_size = fs::metadata(archive_path)?.len();
-    let mut archive = Archive::open_path(archive_path, Limits::default())
-        .map_err(|e| map_rar_error(&label, e))?;
+    let mut archive = open_rar_buffered(archive_path)?;
 
     let total = archive.entries().len();
     let mut files_done = 0u64;
@@ -227,9 +257,7 @@ pub fn read_rar_entry_preview(
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
     let target = entry_path.replace('\\', "/");
-    let label = archive_path.display().to_string();
-    let mut archive = Archive::open_path(archive_path, Limits::default())
-        .map_err(|e| map_rar_error(&label, e))?;
+    let mut archive = open_rar_buffered(archive_path)?;
 
     let Some(idx) = archive
         .entries()

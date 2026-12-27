@@ -10,11 +10,95 @@ use std::time::Instant;
 use cab::{Cabinet, CabinetBuilder, CompressionType};
 
 use crate::error::{FastArcError, Result};
-use crate::io_util::{build_filter_set, collect_inputs, matches_filter, sanitize_archive_path};
+use crate::io_util::{
+    SourceItem, build_filter_set, collect_inputs, is_likely_incompressible, matches_filter,
+    sanitize_archive_path,
+};
 use crate::types::{
     CancelToken, CodecId, CompressOptions, EntryMeta, ExtractOptions, FormatId, OperationStats,
     ProgressEvent, ProgressSink,
 };
+
+const CAB_IO_BUF: usize = 256 * 1024;
+const CAB_LARGE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const CAB_FOLDER_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const CAB_MAX_FOLDERS: usize = u16::MAX as usize;
+const CAB_PROBE_BYTES: usize = 4 * 1024;
+
+fn classify_cab_compression(item: &SourceItem, opts: &CompressOptions) -> CompressionType {
+    if matches!(opts.codec, Some(CodecId::Store)) {
+        return CompressionType::None;
+    }
+    if !opts.skip_incompressible {
+        return CompressionType::MsZip;
+    }
+    if is_likely_incompressible(&item.abs_path, &[]) {
+        return CompressionType::None;
+    }
+    if item.size >= CAB_PROBE_BYTES as u64 {
+        let mut probe = [0u8; CAB_PROBE_BYTES];
+        if let Ok(mut f) = File::open(&item.abs_path)
+            && f.read_exact(&mut probe).is_ok()
+            && is_likely_incompressible(&item.abs_path, &probe)
+        {
+            return CompressionType::None;
+        }
+    }
+    CompressionType::MsZip
+}
+
+fn partition_cab_folders<'a>(
+    files: &'a [SourceItem],
+    opts: &CompressOptions,
+) -> Vec<(CompressionType, Vec<&'a SourceItem>)> {
+    let mut folders: Vec<(CompressionType, Vec<&'a SourceItem>)> = Vec::new();
+    let mut open_store: Option<(usize, u64)> = None;
+    let mut open_mszip: Option<(usize, u64)> = None;
+
+    for item in files {
+        let ctype = classify_cab_compression(item, opts);
+        if item.size >= CAB_LARGE_FILE_BYTES {
+            folders.push((ctype, vec![item]));
+            continue;
+        }
+        let slot = match ctype {
+            CompressionType::None => &mut open_store,
+            _ => &mut open_mszip,
+        };
+        if let Some((idx, used)) = *slot
+            && used.saturating_add(item.size) <= CAB_FOLDER_MAX_BYTES
+        {
+            folders[idx].1.push(item);
+            *slot = Some((idx, used.saturating_add(item.size)));
+        } else {
+            let idx = folders.len();
+            folders.push((ctype, vec![item]));
+            *slot = Some((idx, item.size));
+        }
+    }
+
+    if folders.len() <= CAB_MAX_FOLDERS {
+        return folders;
+    }
+
+    // Coalesce by compression type so we never exceed CAB's 65,535-folder limit.
+    let mut merged: Vec<(CompressionType, Vec<&'a SourceItem>)> = Vec::new();
+    let mut store_idx: Option<usize> = None;
+    let mut mszip_idx: Option<usize> = None;
+    for (ctype, items) in folders {
+        let slot = match ctype {
+            CompressionType::None => &mut store_idx,
+            _ => &mut mszip_idx,
+        };
+        if let Some(idx) = *slot {
+            merged[idx].1.extend(items);
+        } else {
+            *slot = Some(merged.len());
+            merged.push((ctype, items));
+        }
+    }
+    merged
+}
 
 fn ensure_dir_local(created: &mut HashSet<PathBuf>, dir: &Path) -> Result<()> {
     if dir.as_os_str().is_empty() || created.contains(dir) {
@@ -56,47 +140,47 @@ pub fn compress_cab(
         fs::create_dir_all(parent)?;
     }
 
-    let ctype = match opts.codec {
-        Some(CodecId::Store) => CompressionType::None,
-        _ => CompressionType::MsZip,
-    };
-
+    let folders = partition_cab_folders(&files, opts);
     let mut builder = CabinetBuilder::new();
-    let folder = builder.add_folder(ctype);
-    for item in &files {
-        // CAB convention stores relative paths with forward slashes (sanitized on extract).
-        let _fb = folder.add_file(item.entry_name.replace('/', "\\"));
+    for (ctype, folder_items) in &folders {
+        let folder = builder.add_folder(*ctype);
+        for item in folder_items {
+            // CAB convention stores relative paths with backslashes (sanitized on extract).
+            let _fb = folder.add_file(item.entry_name.replace('/', "\\"));
+        }
     }
 
-    let out_file = BufWriter::with_capacity(256 * 1024, File::create(output)?);
+    let out_file = BufWriter::with_capacity(CAB_IO_BUF, File::create(output)?);
     let mut cab_writer = builder.build(out_file)?;
-    let mut copy_buf = vec![0u8; 64 * 1024];
+    let mut copy_buf = vec![0u8; CAB_IO_BUF];
     let mut total_in = 0u64;
     let mut files_done = 0u64;
     let total_files = files.len() as u64;
 
-    for item in &files {
-        if cancel.is_cancelled() {
-            return Err(FastArcError::Cancelled);
-        }
-        let Some(mut fw) = cab_writer.next_file()? else {
-            return Err(FastArcError::InvalidArchive(
-                "CAB writer ran out of file slots".to_owned(),
-            ));
-        };
-        let mut src = File::open(&item.abs_path)?;
-        let copied = copy_with_buf(&mut src, &mut fw, &mut copy_buf)?;
-        fw.flush()?;
-        total_in += copied;
-        files_done += 1;
-        if files_done.is_multiple_of(64) || files_done == total_files {
-            progress.on_progress(&ProgressEvent {
-                files_done,
-                files_total: Some(total_files),
-                bytes_done: total_in,
-                bytes_total: None,
-                current_entry: item.entry_name.clone(),
-            });
+    for (_ctype, folder_items) in &folders {
+        for item in folder_items {
+            if cancel.is_cancelled() {
+                return Err(FastArcError::Cancelled);
+            }
+            let Some(mut fw) = cab_writer.next_file()? else {
+                return Err(FastArcError::InvalidArchive(
+                    "CAB writer ran out of file slots".to_owned(),
+                ));
+            };
+            let mut src = File::open(&item.abs_path)?;
+            let copied = copy_with_buf(&mut src, &mut fw, &mut copy_buf)?;
+            fw.flush()?;
+            total_in += copied;
+            files_done += 1;
+            if files_done.is_multiple_of(64) || files_done == total_files {
+                progress.on_progress(&ProgressEvent {
+                    files_done,
+                    files_total: Some(total_files),
+                    bytes_done: total_in,
+                    bytes_total: None,
+                    current_entry: item.entry_name.clone(),
+                });
+            }
         }
     }
 
@@ -165,7 +249,7 @@ pub fn extract_cab(
     let filter_set = build_filter_set(opts.filter_entries.as_deref());
     let mut created_dirs = HashSet::new();
     ensure_dir_local(&mut created_dirs, out_dir)?;
-    let mut copy_buf = vec![0u8; 64 * 1024];
+    let mut copy_buf = vec![0u8; CAB_IO_BUF];
 
     let total = names.len() as u64;
     let mut files_done = 0u64;
