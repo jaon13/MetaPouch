@@ -17,6 +17,7 @@ use crate::components::virtual_grid::format_bytes;
 use crate::i18n::{UiLanguage, fmt_selection_summary};
 
 /// Events emitted from the background Explorer / system-tray assistant thread to the GUI.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub enum AssistantEvent {
     SelectionChanged {
@@ -144,11 +145,11 @@ impl AssistantHandle {
 
     /// Signal the background assistant thread to exit and clean up tray/hook resources.
     pub fn shutdown(&self) {
-        if self.stop.swap(true, Ordering::SeqCst) {
-            return;
-        }
         #[cfg(target_os = "windows")]
         {
+            if self.stop.swap(true, Ordering::SeqCst) {
+                return;
+            }
             win_hook::post_quit(&self.thread_id);
             if let Ok(mut guard) = self.join.lock()
                 && let Some(handle) = guard.take()
@@ -156,6 +157,10 @@ impl AssistantHandle {
             {
                 eprintln!("MetaPouch: assistant thread terminated unexpectedly");
             }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.stop.store(true, Ordering::SeqCst);
         }
     }
 }

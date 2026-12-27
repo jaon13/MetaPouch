@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use flate2::{Compression, write::ZlibEncoder};
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const ICON_VERSION: &str = "v1";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const ICO_SIZES: &[u32] = &[16, 32, 48, 64, 256];
 const LINUX_ICON_SIZES: &[u32] = &[16, 32, 48, 64, 128, 256, 512];
 
@@ -24,6 +26,7 @@ pub fn app_window_icon() -> egui::IconData {
 /// Platform-standard icon storage directory:
 /// - Windows: `%LOCALAPPDATA%\MetaPouch\icons`
 /// - Unix: `$XDG_DATA_HOME/metapouch/icons` or `~/.local/share/metapouch/icons`
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[must_use]
 pub fn icons_dir() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -51,6 +54,7 @@ pub fn icons_dir() -> Option<PathBuf> {
 
 /// Ensure multi-resolution `metapouch_app.ico` and `mpch_file.ico` exist on disk
 /// and return `(app_ico_path, mpch_ico_path)`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[must_use]
 pub fn ensure_icon_files() -> Option<(PathBuf, PathBuf)> {
     let dir = icons_dir()?;
@@ -668,6 +672,7 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
 /// Encode multiple square RGBA icon frames into a Windows multi-resolution `.ico` file.
 /// Uses 32-bit BGRA DIB entries for `<= 64px` (maximum Win32 `LoadImageW` / tray compatibility)
 /// and PNG compression for `256px` (Vista+ standard).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[must_use]
 pub fn encode_ico(frames: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let count = frames.len() as u16;
@@ -712,6 +717,7 @@ pub fn encode_ico(frames: &[(u32, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn encode_dib_bgra(size: u32, rgba: &[u8]) -> Vec<u8> {
     let w = size as usize;
     let mask_stride = w.div_ceil(32) * 4;

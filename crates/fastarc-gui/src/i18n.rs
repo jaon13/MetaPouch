@@ -43,6 +43,7 @@ impl UiLanguage {
     }
 
     /// Decode from a `u8` produced by [`Self::to_u8`].
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     #[must_use]
     pub const fn from_u8(v: u8) -> Self {
         match v {
@@ -330,11 +331,17 @@ pub struct Strings {
     pub ov_delete: &'static str,
     pub ov_prev: &'static str,
     pub ov_more: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_tooltip: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_open: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_toggle: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_quit: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub mpch_file_type_name: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub mpch_open_verb: &'static str,
 }
 
