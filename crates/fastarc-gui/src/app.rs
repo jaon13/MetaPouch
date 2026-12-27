@@ -371,7 +371,7 @@ impl FastArcApp {
         };
 
         let assistant = AssistantHandle::start(cc.egui_ctx.clone(), settings.assistant_enabled);
-        let overlay = OverlayState::new(settings.mood, settings.dark_mode);
+        let overlay = OverlayState::new(settings.mood, settings.dark_mode, gl_renderer.clone());
         let (overlay_tx, overlay_rx) = unbounded();
 
         Self {

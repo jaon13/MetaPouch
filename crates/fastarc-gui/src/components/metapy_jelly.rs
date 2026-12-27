@@ -359,6 +359,7 @@ impl MetapyPhysics {
         size_px: [f32; 2],
         state: MetapyVisualState,
         dark_mode: bool,
+        colorkey: bool,
     ) -> MetapyUniforms {
         MetapyUniforms {
             size_px,
@@ -373,6 +374,7 @@ impl MetapyPhysics {
                 0.0
             },
             dark_mode: if dark_mode { 1.0 } else { 0.0 },
+            colorkey: if colorkey { 1.0 } else { 0.0 },
             c1: self.cur_c1,
             c2: self.cur_c2,
             c3: self.cur_c3,
@@ -401,6 +403,7 @@ pub struct MetapyUniforms {
     pub wrong_tint: f32,
     pub locked: f32,
     pub dark_mode: f32,
+    pub colorkey: f32,
     pub c1: [f32; 3],
     pub c2: [f32; 3],
     pub c3: [f32; 3],
@@ -416,6 +419,7 @@ struct UniformLocations {
     u_wrong_tint: Option<glow::UniformLocation>,
     u_locked: Option<glow::UniformLocation>,
     u_dark_mode: Option<glow::UniformLocation>,
+    u_colorkey: Option<glow::UniformLocation>,
     u_c1: Option<glow::UniformLocation>,
     u_c2: Option<glow::UniformLocation>,
     u_c3: Option<glow::UniformLocation>,
@@ -444,173 +448,121 @@ uniform float u_energy;
 uniform float u_wrong_tint;
 uniform float u_locked;
 uniform float u_dark_mode;
+uniform float u_colorkey;
 uniform vec3 u_c1;
 uniform vec3 u_c2;
 uniform vec3 u_c3;
 uniform vec3 u_c4;
 
 float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
 }
 
 float vnoise(vec2 p) {
     vec2 i = floor(p);
     vec2 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
-    float b = hash21(i + vec2(1.0, 0.0));
-    float c = hash21(i + vec2(0.0, 1.0));
-    float d = hash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    return mix(
+        mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+        mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+        f.y
+    );
 }
 
 float fbm(vec2 p) {
     float v = 0.0;
     float a = 0.5;
-    mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+    mat2 m = mat2(0.8, -0.6, 0.6, 0.8);
     for (int i = 0; i < 4; ++i) {
         v += a * vnoise(p);
-        p = rot * p * 2.03 + vec2(1.7, 9.2);
+        p = m * p * 2.02;
         a *= 0.5;
     }
     return v;
 }
 
-float smin(float a, float b, float k) {
-    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
-    return mix(b, a, h) - k * h * (1.0 - h);
-}
-
-float smax(float a, float b, float k) {
-    return -smin(-a, -b, k);
-}
-
-float sdSegment(vec2 p, vec2 a, vec2 b) {
-    vec2 pa = p - a;
-    vec2 ba = b - a;
-    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-5), 0.0, 1.0);
-    return length(pa - ba * h);
-}
-
-float metapySdf(vec2 rawP) {
-    vec2 p = rawP - u_offset;
-    float pivotY = -0.50;
-    p.y = (p.y - pivotY) / max(u_squash.y, 0.35) + pivotY;
-    p.x /= max(u_squash.x, 0.35);
-
-    // Subtle organic jelly breathing ripple
-    float t = u_time;
-    float amp = 0.008 + u_energy * 0.012;
-    p.x += sin(p.y * 5.2 + t * (2.6 + u_energy * 2.2)) * amp;
-    p.y += cos(p.x * 4.4 - t * (2.2 + u_energy * 1.9)) * amp * 0.65;
-
-    // Bulbous cushion body with smooth-max flat pillowy base
-    vec2 bodyP = p - vec2(0.0, -0.09);
-    float body = length(vec2(bodyP.x * 0.90, bodyP.y * 1.04)) - 0.50;
-    body = smax(body, -bodyP.y - 0.43, 0.20);
-
-    // Swaying cute teardrop crown at the top
-    float sway = sin(t * (2.0 + u_energy * 2.4)) * (0.045 + u_energy * 0.042);
-    vec2 tipA = vec2(0.0, 0.22);
-    vec2 tipB = vec2(sway, 0.58);
-    float tipSeg = sdSegment(p, tipA, tipB);
-    float hTip = clamp((p.y - tipA.y) / (tipB.y - tipA.y), 0.0, 1.0);
-    float tipR = mix(0.24, 0.038, smoothstep(0.0, 1.0, hTip));
-    float tipP = tipSeg - tipR;
-
-    return smin(body, tipP, 0.22);
+float metapySdf(vec2 p, float t) {
+    float ang = atan(p.y, p.x);
+    float wobble = sin(ang * 3.0 + t * 2.0) * (0.009 + u_energy * 0.032)
+                 + sin(ang * 5.0 - t * 2.7) * (0.005 + u_energy * 0.018);
+    vec2 bodyP = vec2(p.x / (1.08 + smoothstep(0.15, -0.55, p.y) * 0.14), (p.y + 0.06) * 1.16);
+    float bodyD = length(bodyP) - (0.60 + wobble);
+    float floorCut = -(p.y + 0.51);
+    float kMax = 0.16;
+    float hMax = clamp(0.5 - 0.5 * (bodyD - floorCut) / kMax, 0.0, 1.0);
+    float baseD = mix(bodyD, floorCut, hMax) + kMax * hMax * (1.0 - hMax);
+    vec2 tipP = vec2((p.x - sin(u_time * 2.2) * 0.032 - u_offset.x * 0.22) * 1.35, (p.y - 0.44) * 1.05);
+    float tipD = length(tipP) - 0.19;
+    float kMin = 0.22;
+    float hMin = clamp(0.5 + 0.5 * (tipD - baseD) / kMin, 0.0, 1.0);
+    return mix(tipD, baseD, hMin) - kMin * hMin * (1.0 - hMin);
 }
 
 void main() {
     float minDim = max(min(u_size.x, u_size.y), 1.0);
-    vec2 p = (v_uv - 0.5) * (u_size / minDim) * 2.0;
+    vec2 ndc = v_uv * 2.0 - 1.0;
+    vec2 p = ndc * (u_size / minDim) * 1.32;
+    p.x -= u_offset.x;
+    p.y -= u_offset.y;
+    p /= max(u_squash, vec2(0.35));
 
-    float d = metapySdf(p);
-    float aa = max(fwidth(d), 0.006);
-    float mask = 1.0 - smoothstep(-aa, aa, d);
-    if (mask <= 0.001) {
+    float t = u_time * (0.55 + u_energy * 0.95);
+    float d = metapySdf(p, t);
+
+    if (u_colorkey > 0.5 && d > 0.008) {
         discard;
     }
 
-    // Analytic-style finite-difference normal mapped onto a soft hemisphere dome
-    float eps = 0.008;
-    vec2 grad = vec2(
-        metapySdf(p + vec2(eps, 0.0)) - metapySdf(p - vec2(eps, 0.0)),
-        metapySdf(p + vec2(0.0, eps)) - metapySdf(p - vec2(0.0, eps))
+    float nz = sqrt(max(0.02, 1.0 - clamp(length(p) * 1.25, 0.0, 0.98)));
+
+    vec2 uv = p * 1.45 + vec2(t * 0.14, -t * 0.10);
+    vec2 q = vec2(fbm(uv), fbm(uv + vec2(4.1, 1.7) + t * 0.16));
+    vec2 w = vec2(
+        fbm(uv + 2.4 * q + vec2(1.5, 7.2) + t * 0.2),
+        fbm(uv + 2.4 * q + vec2(6.4, 2.3) - t * 0.15)
     );
-    vec2 gNorm = normalize(grad + vec2(1e-5, 0.0));
-    float edgeFactor = clamp(-d / 0.48, 0.0, 1.0);
-    float domeZ = sqrt(max(0.02, 1.0 - pow(1.0 - edgeFactor, 2.0)));
-    vec3 n = normalize(vec3(gNorm * (1.0 - edgeFactor * 0.72), domeZ));
-    vec3 v = vec3(0.0, 0.0, 1.0);
+    float f = fbm(uv + 2.1 * w);
 
-    // Liquid-light domain-warped FBM swirls inside the jelly
-    vec2 lp = (p - u_offset) * 1.85;
-    float tFlow = u_time * (0.38 + u_energy * 0.65);
-    float warp = fbm(lp + vec2(tFlow * 0.7, -tFlow * 0.45));
-    float swirl = fbm(lp * 1.15 + vec2(warp * 1.4 - tFlow * 0.35, warp * 1.1 + tFlow * 0.28));
+    vec3 col = mix(u_c1, u_c2, smoothstep(0.18, 0.65, f));
+    col = mix(col, u_c3, smoothstep(0.42, 0.85, q.x));
+    col = mix(col, u_c4, smoothstep(0.30, 0.80, w.y) * 0.72);
+    col = mix(col, vec3(0.95, 0.35, 0.48), u_wrong_tint * 0.55);
 
-    vec3 baseCol = mix(u_c1, u_c2, smoothstep(0.18, 0.82, swirl));
-    float vertMix = smoothstep(-0.55, 0.62, p.y - u_offset.y);
-    baseCol = mix(baseCol, u_c3, vertMix * 0.56);
-    baseCol = mix(baseCol, u_c4, smoothstep(0.32, 0.86, warp) * 0.45);
+    float innerGlow = smoothstep(0.0, -0.58, d);
+    col = mix(col, mix(u_c3, vec3(1.0), 0.72), innerGlow * 0.40);
+    float caustic = smoothstep(-0.08, -0.46, p.y) * smoothstep(0.0, -0.18, d) * 0.22;
+    col += mix(u_c3, vec3(1.0), 0.72) * caustic;
 
-    // Soft internal bottom caustic light pool
-    vec2 causticP = p - u_offset - vec2(0.0, -0.32);
-    float causticDist = length(vec2(causticP.x * 0.85, causticP.y * 1.65));
-    float causticGlow = smoothstep(0.55, 0.0, causticDist);
-    float causticWave = 0.65 + 0.35 * fbm(causticP * 4.5 + vec2(u_time * 0.8, -u_time * 0.4));
-    vec3 causticCol = mix(u_c3, vec3(1.0, 0.98, 0.99), 0.55);
-    baseCol += causticCol * causticGlow * causticWave * (0.42 + u_energy * 0.16);
+    float fresnel = pow(1.0 - clamp(nz, 0.0, 1.0), 2.1);
+    col += mix(u_c4, vec3(1.0), 0.78) * fresnel * (0.58 + u_energy * 0.24);
 
-    // Subtle subsurface depth darkening near the upper rim contour
-    float rimContour = 1.0 - edgeFactor;
-    float fresnel = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 2.3);
-    vec3 rimCol = mix(u_c3, vec3(1.0), 0.52);
-    vec3 col = mix(baseCol, baseCol * 0.90 + u_c1 * 0.18, smoothstep(0.0, 0.65, rimContour) * 0.28);
-    col += rimCol * fresnel * (0.58 + u_energy * 0.18);
-
-    // Soft locked amber rim shimmer
     if (u_locked > 0.01) {
         vec3 amber = vec3(1.0, 0.78, 0.32);
         col = mix(col, amber, fresnel * 0.48 * u_locked);
     }
 
-    // Crisp dual glossy dewdrop specular highlights (top-left)
-    vec3 l1 = normalize(vec3(-0.46, 0.62, 0.64));
-    float spec1 = pow(max(dot(n, l1), 0.0), 42.0);
-    vec2 dropPos = (p - u_offset - vec2(-0.24, 0.16));
-    float angle = 0.55;
-    vec2 rotDrop = vec2(
-        dropPos.x * cos(angle) - dropPos.y * sin(angle),
-        dropPos.x * sin(angle) + dropPos.y * cos(angle)
-    );
-    float dewMain = smoothstep(0.105, 0.035, length(vec2(rotDrop.x * 1.65, rotDrop.y * 0.85)));
-    float dewMini = smoothstep(0.048, 0.016, length(p - u_offset - vec2(-0.14, 0.30)));
-    float specTotal = clamp(spec1 * 0.85 + dewMain * 0.82 + dewMini * 0.75, 0.0, 1.0);
-    col = mix(col, vec3(1.0, 0.99, 1.0), specTotal * 0.88);
+    float isLight = 1.0 - u_dark_mode;
+    vec2 specP = p - vec2(-0.25, 0.18);
+    float specBlob = exp(-dot(specP * vec2(1.35, 2.2), specP * vec2(1.35, 2.2)) * 28.0);
+    vec2 specDot = p - vec2(-0.12, 0.31);
+    float specTiny = exp(-dot(specDot, specDot) * 260.0);
+    col += vec3(1.0) * (specBlob * (isLight > 0.5 ? 0.58 : 0.48) + specTiny * 0.62);
 
-    // Subtle secondary bounce highlight bottom-right
-    vec3 l2 = normalize(vec3(0.52, -0.58, 0.63));
-    float specBounce = pow(max(dot(n, l2), 0.0), 16.0);
-    col += mix(u_c4, vec3(1.0), 0.45) * specBounce * 0.28;
-
-    // Wrong-password rosy distress tint
-    if (u_wrong_tint > 0.005) {
-        vec3 distress = vec3(1.0, 0.24, 0.38);
-        col = mix(col, distress, u_wrong_tint * 0.46);
+    if (u_colorkey > 0.5) {
+        col = clamp(max(col, vec3(0.04)), 0.0, 1.0);
+        fragColor = vec4(col, 1.0);
+    } else {
+        float alpha = smoothstep(0.032, -0.014, d);
+        float halo = exp(-max(0.0, d + 0.06) * 5.8) * (0.30 + u_energy * 0.22);
+        vec3 haloCol = mix(
+            mix(u_c1, u_c2, 0.5 + 0.5 * sin(t * 0.6)),
+            vec3(0.95, 0.35, 0.48),
+            u_wrong_tint * 0.6
+        );
+        vec3 outCol = mix(haloCol * halo, col, alpha);
+        float outAlpha = clamp(alpha * 0.95 + halo * 0.46, 0.0, 1.0);
+        fragColor = vec4(clamp(outCol, 0.0, 1.0) * outAlpha, outAlpha);
     }
-
-    // Translucent liquid-jelly alpha (glassy core, lush rim)
-    float bodyAlpha = mix(0.76, 0.96, fresnel * 0.7 + rimContour * 0.3);
-    float lightLift = mix(1.0, 0.96, u_dark_mode);
-    float alpha = mask * bodyAlpha * lightLift;
-    col = clamp(col, 0.0, 1.0);
-
-    // Premultiplied alpha output for GL_ONE, GL_ONE_MINUS_SRC_ALPHA
-    fragColor = vec4(col * alpha, alpha);
 }
 "#;
 
@@ -684,6 +636,7 @@ impl MetapyGlRenderer {
                 u_wrong_tint: gl.get_uniform_location(program, "u_wrong_tint"),
                 u_locked: gl.get_uniform_location(program, "u_locked"),
                 u_dark_mode: gl.get_uniform_location(program, "u_dark_mode"),
+                u_colorkey: gl.get_uniform_location(program, "u_colorkey"),
                 u_c1: gl.get_uniform_location(program, "u_c1"),
                 u_c2: gl.get_uniform_location(program, "u_c2"),
                 u_c3: gl.get_uniform_location(program, "u_c3"),
@@ -747,6 +700,7 @@ impl MetapyGlRenderer {
             gl.uniform_1_f32(self.locs.u_wrong_tint.as_ref(), uniforms.wrong_tint);
             gl.uniform_1_f32(self.locs.u_locked.as_ref(), uniforms.locked);
             gl.uniform_1_f32(self.locs.u_dark_mode.as_ref(), uniforms.dark_mode);
+            gl.uniform_1_f32(self.locs.u_colorkey.as_ref(), uniforms.colorkey);
             gl.uniform_3_f32(
                 self.locs.u_c1.as_ref(),
                 uniforms.c1[0],
@@ -869,7 +823,7 @@ pub fn show_metapy_widget(
     let ppp = ui.ctx().pixels_per_point().max(1.0);
     let size_px = [rect.width() * ppp, rect.height() * ppp];
     if let Some(gl_arc) = gl_renderer {
-        let uniforms = phys.uniforms(size_px, state, dark_mode);
+        let uniforms = phys.uniforms(size_px, state, dark_mode, false);
         let renderer = Arc::clone(gl_arc);
         let callback = egui_glow::CallbackFn::new(move |_info, glow_painter| {
             if let Ok(guard) = renderer.lock() {
@@ -906,6 +860,7 @@ pub fn show_metapy_overlay_widget(
     mood: JellyMood,
     state: MetapyVisualState,
     phys: &mut MetapyPhysics,
+    gl_renderer: Option<&Arc<Mutex<MetapyGlRenderer>>>,
     dark_mode: bool,
 ) -> egui::Response {
     let response = ui.allocate_rect(rect, Sense::click());
@@ -919,7 +874,23 @@ pub fn show_metapy_overlay_widget(
     }
 
     let painter = ui.painter_at(rect);
-    paint_fallback_jelly(&painter, rect, phys, state, dark_mode, true);
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let size_px = [rect.width() * ppp, rect.height() * ppp];
+    if let Some(gl_arc) = gl_renderer {
+        let uniforms = phys.uniforms(size_px, state, dark_mode, true);
+        let renderer = Arc::clone(gl_arc);
+        let callback = egui_glow::CallbackFn::new(move |_info, glow_painter| {
+            if let Ok(guard) = renderer.lock() {
+                guard.paint(glow_painter.gl().as_ref(), uniforms);
+            }
+        });
+        painter.add(PaintCallback {
+            rect,
+            callback: Arc::new(callback),
+        });
+    } else {
+        paint_fallback_jelly(&painter, rect, phys, state, dark_mode, true);
+    }
     paint_droplets(&painter, rect, phys);
     paint_metapy_face(&painter, rect, phys, state);
     response
@@ -1087,19 +1058,19 @@ fn paint_locked_pill(painter: &Painter, rect: Rect, dark_mode: bool) {
 }
 
 fn paint_contact_shadow(painter: &Painter, rect: Rect, phys: &MetapyPhysics, dark_mode: bool) {
-    let half = rect.width().min(rect.height()) * 0.5;
+    let unit = rect.width().min(rect.height()) / 2.64;
     let lift = phys.oy.max(0.0);
     let shadow_center = Pos2::new(
-        rect.center().x + phys.ox * half,
-        rect.center().y + half * 0.56,
+        rect.center().x + phys.ox * unit * 0.5,
+        rect.center().y + unit * 0.55,
     );
-    let scale = (1.0 - lift * 0.85).clamp(0.45, 1.05) * phys.sx;
-    let rx = half * 0.44 * scale;
-    let ry = half * 0.085 * scale;
+    let scale = (1.0 + phys.oy * 0.4).max(0.5) * phys.sx;
+    let rx = unit * 0.50 * scale;
+    let ry = unit * 0.09;
     let alpha = if dark_mode {
-        (85.0 * (1.0 - lift * 0.9)).clamp(20.0, 95.0) as u8
+        (102.0 * (1.0 - lift * 0.85)).clamp(20.0, 102.0) as u8
     } else {
-        (46.0 * (1.0 - lift * 0.9)).clamp(12.0, 56.0) as u8
+        (56.0 * (1.0 - lift * 0.85)).clamp(12.0, 56.0) as u8
     };
     painter.add(EllipseShape::filled(
         shadow_center,
@@ -1116,7 +1087,7 @@ fn paint_fallback_jelly(
     _dark_mode: bool,
     opaque_colorkey: bool,
 ) {
-    let half = rect.width().min(rect.height()) * 0.5;
+    let unit = rect.width().min(rect.height()) / 2.64;
     let (c1, c2, c3, _c4) = phys.colors();
     let body_alpha = if opaque_colorkey { 255 } else { 232 };
     let mut base = rgb_f32_to_color32(c1, body_alpha);
@@ -1130,10 +1101,17 @@ fn paint_fallback_jelly(
         );
     }
 
-    // Single smooth 48-segment parametric teardrop silhouette (triangle fan mesh).
+    let to_pt = |lx: f32, ly: f32| -> Pos2 {
+        Pos2::new(
+            rect.center().x + (phys.ox + lx * phys.sx) * unit,
+            rect.center().y - (phys.oy + ly * phys.sy) * unit,
+        )
+    };
+
+    // Plump wide-cheeked mochi-jelly silhouette matching the HTML SDF proportions (~1.3:1 wide)
     let segs: usize = 48;
-    let sway = (phys.time_s * (2.0 + phys.energy * 2.4)).sin() * 0.045;
-    let center_pos = metapy_to_screen([0.0, -0.08], rect, phys);
+    let sway = (phys.time_s * 2.2).sin() * 0.032;
+    let center_pos = to_pt(0.0, -0.06);
     let center_col = lerp_color(mid, light, 0.72);
 
     let mut mesh = Mesh::default();
@@ -1149,10 +1127,15 @@ fn paint_fallback_jelly(
         let s = t.sin();
         let c = t.cos();
         let h = (s + 1.0) * 0.5;
-        let taper = (1.0 - h.powf(1.75) * 0.82).max(0.14);
-        let x = c * 0.60 * taper + sway * h.powf(2.0);
-        let y = -0.48 + h * 0.98 + h.powf(3.5) * 0.10;
-        let pos = metapy_to_screen([x, y], rect, phys);
+        let cheek = 1.0 + (1.0 - h).powf(1.3) * 0.14;
+        let x = c * 0.65 * cheek;
+        // Soft flattened bottom cushion + gentle rounded mochi dome
+        let y = if s < 0.0 {
+            -0.06 + s * 0.44
+        } else {
+            -0.06 + s * 0.52
+        };
+        let pos = to_pt(x, y);
         let v_col = lerp_color(base, mid, h * 0.65);
         mesh.vertices.push(Vertex {
             pos,
@@ -1168,39 +1151,34 @@ fn paint_fallback_jelly(
     }
     painter.add(Shape::mesh(mesh));
 
-    // Crisp rim stroke so the teardrop reads cleanly like a sticker with zero dark fringe.
-    let rim_col = lerp_color(base, Color32::from_rgb(0x3B, 0x1E, 0x2E), 0.22);
-    painter.add(Shape::closed_line(
-        rim_pts.clone(),
-        Stroke::new(1.4_f32, rim_col),
+    // Soft rounded top droplet nub
+    painter.add(EllipseShape::filled(
+        to_pt(sway, 0.44),
+        Vec2::new(unit * 0.14 * phys.sx, unit * 0.18 * phys.sy),
+        lerp_color(mid, light, 0.38),
     ));
 
     // Inner bright belly & caustic glow
-    let inner_c = metapy_to_screen([0.0, -0.18], rect, phys);
-    let inner_rx = half * 0.38 * phys.sx;
-    let inner_ry = half * 0.27 * phys.sy;
     let inner_col = if opaque_colorkey {
         lerp_color(center_col, Color32::WHITE, 0.35)
     } else {
         Color32::from_rgba_unmultiplied(light.r(), light.g(), light.b(), 135)
     };
     painter.add(EllipseShape::filled(
-        inner_c,
-        Vec2::new(inner_rx, inner_ry),
+        to_pt(0.0, -0.18),
+        Vec2::new(unit * 0.46 * phys.sx, unit * 0.28 * phys.sy),
         inner_col,
     ));
 
-    // Top-left dewdrop specular highlights inside the body
-    let spec_c = metapy_to_screen([-0.20, 0.12], rect, phys);
+    // Top-left dewdrop specular highlights matching HTML
     painter.add(EllipseShape::filled(
-        spec_c,
-        Vec2::new(half * 0.105 * phys.sx, half * 0.062 * phys.sy),
+        to_pt(-0.25, 0.18),
+        Vec2::new(unit * 0.12 * phys.sx, unit * 0.072 * phys.sy),
         Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 210),
     ));
-    let mini_c = metapy_to_screen([-0.10, 0.26], rect, phys);
     painter.circle_filled(
-        mini_c,
-        half * 0.036,
+        to_pt(-0.12, 0.31),
+        (unit * 0.042).max(1.5),
         Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 200),
     );
 
@@ -1241,99 +1219,104 @@ fn paint_metapy_face(
     phys: &MetapyPhysics,
     state: MetapyVisualState,
 ) {
-    let half = rect.width().min(rect.height()) * 0.5;
-    let plum = Color32::from_rgb(0x3B, 0x1E, 0x2E);
-    let blush_col = Color32::from_rgba_unmultiplied(0xFF, 0x6B, 0x9B, 118);
+    let unit = rect.width().min(rect.height()) / 2.64;
+    let body_cx = rect.center().x + phys.ox * unit;
+    let body_cy = rect.center().y - phys.oy * unit;
+    let face_x = body_cx + phys.eye_x * unit * 0.11;
+    let face_y = body_cy + phys.eye_y * unit * 0.07 + unit * 0.08 * phys.sy;
+    let sep = unit * 0.195 * phys.sx;
 
-    let look_x = phys.eye_x * 0.06;
-    let look_y = -phys.eye_y * 0.04;
-
-    let left_eye = metapy_to_screen([-0.19 + look_x, -0.05 + look_y], rect, phys);
-    let right_eye = metapy_to_screen([0.19 + look_x, -0.05 + look_y], rect, phys);
-    let left_blush = metapy_to_screen([-0.29 + look_x * 0.5, -0.17 + look_y * 0.4], rect, phys);
-    let right_blush = metapy_to_screen([0.29 + look_x * 0.5, -0.17 + look_y * 0.4], rect, phys);
+    let ink = Color32::from_rgba_unmultiplied(44, 22, 54, 232);
+    let mouth_ink = Color32::from_rgba_unmultiplied(52, 26, 62, 215);
+    let blush_col = Color32::from_rgba_unmultiplied(255, 110, 148, 96);
 
     // Rosy cheek blushes
-    let blush_r = Vec2::new(half * 0.095, half * 0.052);
-    painter.add(EllipseShape::filled(left_blush, blush_r, blush_col));
-    painter.add(EllipseShape::filled(right_blush, blush_r, blush_col));
+    let blush_r = Vec2::new(unit * 0.086 * phys.sx, unit * 0.050 * phys.sx);
+    let blush_y = face_y + unit * 0.070 * phys.sy;
+    let blush_dx = sep + unit * 0.105 * phys.sx;
+    painter.add(EllipseShape::filled(
+        Pos2::new(face_x - blush_dx, blush_y),
+        blush_r,
+        blush_col,
+    ));
+    painter.add(EllipseShape::filled(
+        Pos2::new(face_x + blush_dx, blush_y),
+        blush_r,
+        blush_col,
+    ));
 
-    let eye_stroke = Stroke::new((half * 0.036).clamp(1.8, 4.0), plum);
+    let left_eye = Pos2::new(face_x - sep, face_y);
+    let right_eye = Pos2::new(face_x + sep, face_y);
+    let eye_stroke = Stroke::new((unit * 0.030).max(1.8), ink);
+    let is_happy = state == MetapyVisualState::Done || phys.is_happy();
 
-    if phys.wrong_tint > 0.25 {
+    if phys.wrong_tint > 0.15 {
         // Flinching `> <` eyes
-        paint_chevron_eye(painter, left_eye, half * 0.065, true, eye_stroke);
-        paint_chevron_eye(painter, right_eye, half * 0.065, false, eye_stroke);
-    } else if state == MetapyVisualState::Done || phys.is_happy() {
+        paint_chevron_eye(painter, left_eye, unit * 0.058, true, eye_stroke);
+        paint_chevron_eye(painter, right_eye, unit * 0.058, false, eye_stroke);
+    } else if is_happy {
         // Joyful `^ ^` curved happy eyes
-        paint_happy_arc_eye(painter, left_eye, half * 0.072, eye_stroke);
-        paint_happy_arc_eye(painter, right_eye, half * 0.072, eye_stroke);
+        paint_happy_arc_eye(painter, left_eye, unit * 0.058 * phys.sx, eye_stroke);
+        paint_happy_arc_eye(painter, right_eye, unit * 0.058 * phys.sx, eye_stroke);
     } else {
-        // Soft dark-plum oval dot eyes with natural blink & crisp white catchlights
-        let open = (1.0 - phys.blink).clamp(0.10, 1.0);
-        let eye_rx = half * 0.056;
-        let eye_ry = half * 0.072 * open;
+        // Soft dark-plum oval eyes with natural blink & single crisp white catchlight
+        let open = (1.0 - phys.blink).clamp(0.12, 1.0);
+        let eye_rx = unit * 0.056 * phys.sx;
+        let eye_ry = (unit * 0.068 * phys.sy * open).max(1.2);
         painter.add(EllipseShape::filled(
             left_eye,
             Vec2::new(eye_rx, eye_ry),
-            plum,
+            ink,
         ));
         painter.add(EllipseShape::filled(
             right_eye,
             Vec2::new(eye_rx, eye_ry),
-            plum,
+            ink,
         ));
         if open > 0.45 {
-            let catch_r = (half * 0.022).max(1.3);
-            let catch_off = Vec2::new(-eye_rx * 0.34, -eye_ry * 0.32);
-            let catch_col = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 240);
+            let catch_r = (unit * 0.019).max(1.0);
+            let catch_off = Vec2::new(-eye_rx * 0.28, -eye_ry * 0.28);
+            let catch_col = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 242);
             painter.circle_filled(left_eye + catch_off, catch_r, catch_col);
             painter.circle_filled(right_eye + catch_off, catch_r, catch_col);
-            let tiny_r = (half * 0.011).max(0.8);
-            let tiny_off = Vec2::new(eye_rx * 0.32, eye_ry * 0.34);
-            let tiny_col = Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 185);
-            painter.circle_filled(left_eye + tiny_off, tiny_r, tiny_col);
-            painter.circle_filled(right_eye + tiny_off, tiny_r, tiny_col);
         }
     }
 
-    // Expressive mouth
-    let mouth_c = metapy_to_screen([look_x * 0.65, -0.20 + look_y * 0.4], rect, phys);
-    let mouth_stroke = Stroke::new((half * 0.028).clamp(1.5, 3.2), plum);
-    if phys.wrong_tint > 0.25 {
-        // Wobbly `~` mouth
-        let w = half * 0.075;
-        let h = half * 0.024;
+    // Dainty expressive mouth matching HTML proportions
+    let my = face_y + unit * 0.092 * phys.sy;
+    let mouth_c = Pos2::new(face_x, my);
+    let mouth_stroke = Stroke::new((unit * 0.022).max(1.4), mouth_ink);
+    if phys.wrong_tint > 0.15 {
+        let w = unit * 0.056;
+        let h = unit * 0.022;
         let pts = vec![
-            mouth_c + Vec2::new(-w, h * 0.3),
+            mouth_c + Vec2::new(-w, 0.0),
             mouth_c + Vec2::new(-w * 0.35, -h),
             mouth_c + Vec2::new(w * 0.35, h),
-            mouth_c + Vec2::new(w, -h * 0.3),
+            mouth_c + Vec2::new(w, 0.0),
         ];
         painter.add(Shape::line(pts, mouth_stroke));
     } else if state.is_busy() {
-        // Tiny focused `o` mouth
-        let r = (half * 0.036).max(2.0);
+        let r = (unit * 0.030).max(1.8);
         painter.circle_filled(mouth_c, r, Color32::from_rgb(0xFF, 0x6E, 0x99));
         painter.circle_stroke(mouth_c, r, mouth_stroke);
     } else if state == MetapyVisualState::Locked {
-        // Quiet calm little line mouth
-        let w = half * 0.055;
+        let w = unit * 0.038;
         painter.line_segment(
             [mouth_c + Vec2::new(-w, 0.0), mouth_c + Vec2::new(w, 0.0)],
             mouth_stroke,
         );
     } else {
-        // Dainty curved smile
-        let segs = 10usize;
-        let w = half * 0.072;
-        let h = half * 0.038;
+        let segs = 12usize;
+        let r = unit * if is_happy { 0.058 } else { 0.048 };
+        let arc_c = Pos2::new(face_x, my - unit * 0.022);
+        let a0 = std::f32::consts::PI * 0.18;
+        let a1 = std::f32::consts::PI * 0.82;
         let pts: Vec<Pos2> = (0..=segs)
             .map(|i| {
                 let t = i as f32 / segs as f32;
-                let x = (t - 0.5) * 2.0 * w;
-                let y = (t * std::f32::consts::PI).sin() * h;
-                mouth_c + Vec2::new(x, y - h * 0.35)
+                let a = a0 + (a1 - a0) * t;
+                Pos2::new(arc_c.x + a.cos() * r, arc_c.y + a.sin() * r)
             })
             .collect();
         painter.add(Shape::line(pts, mouth_stroke));

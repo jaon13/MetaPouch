@@ -10,7 +10,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, St
 use fastarc_core::FormatId;
 
 use crate::components::metapy_jelly::{
-    MetapyPhysics, MetapyVisualState, show_metapy_overlay_widget,
+    MetapyGlRenderer, MetapyPhysics, MetapyVisualState, show_metapy_overlay_widget,
 };
 use crate::settings::{JellyMood, MetaPouchSettings};
 use crate::theme::{CleanroomPalette, ThemeVariant, mood_accent};
@@ -18,7 +18,7 @@ use crate::theme::{CleanroomPalette, ThemeVariant, mood_accent};
 use super::{configure_overlay_noactivate, paginate_actions, summarize_selection};
 
 const OVERLAY_SIZE: [f32; 2] = [320.0, 260.0];
-const METAPY_OVERLAY_PX: f32 = 76.0;
+const METAPY_OVERLAY_PX: f32 = 96.0;
 const RADIAL_RADIUS: f32 = 74.0;
 const ACTION_CIRCLE_RADIUS: f32 = 21.0;
 
@@ -81,6 +81,7 @@ pub struct OverlayShared {
     pub pocket_count: usize,
     pub dup_identical: Option<bool>,
     pub phys: MetapyPhysics,
+    pub gl_renderer: Option<Arc<Mutex<MetapyGlRenderer>>>,
     pub hover_tip: Option<String>,
     pub mood: JellyMood,
     pub dark_mode: bool,
@@ -105,13 +106,18 @@ pub struct OverlayState {
 
 impl OverlayState {
     #[must_use]
-    pub fn new(mood: JellyMood, dark_mode: bool) -> Self {
+    pub fn new(
+        mood: JellyMood,
+        dark_mode: bool,
+        gl_renderer: Option<Arc<Mutex<MetapyGlRenderer>>>,
+    ) -> Self {
         let shared = OverlayShared {
             paths: Vec::new(),
             radial_page: 0,
             pocket_count: 0,
             dup_identical: None,
             phys: MetapyPhysics::new(mood),
+            gl_renderer,
             hover_tip: None,
             mood,
             dark_mode,
@@ -343,12 +349,14 @@ fn render_overlay_viewport(
             let center = Pos2::new(rect.center().x, rect.top() + 114.0);
             let metapy_rect = Rect::from_center_size(center, Vec2::splat(METAPY_OVERLAY_PX));
 
+            let gl_ref = state.gl_renderer.clone();
             let resp = show_metapy_overlay_widget(
                 ui,
                 metapy_rect,
                 mood,
                 MetapyVisualState::Idle,
                 &mut state.phys,
+                gl_ref.as_ref(),
                 dark_mode,
             );
             if resp.clicked()
