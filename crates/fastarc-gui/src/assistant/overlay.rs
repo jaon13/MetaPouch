@@ -67,7 +67,7 @@ impl RadialKind {
             Self::Encrypt => "암호화 압축",
             Self::Pocket => "매타피 포켓",
             Self::SendAi => "AI 보내기",
-            Self::Delete => "삭제",
+            Self::Delete => "휴지통으로 삭제",
             Self::PrevPage => "이전",
             Self::NextPage => "더보기",
         }
@@ -92,13 +92,15 @@ pub struct OverlayShared {
 }
 
 /// Controller state stored on `FastArcApp` driving the floating Explorer overlay.
+///
+/// Note: `OverlayShared::radial_page` is the single source of truth for pagination so
+/// per-frame `sync_shared` calls never overwrite clicks/scrolls made in the overlay viewport.
 pub struct OverlayState {
     pub visible: bool,
     pub paths: Vec<PathBuf>,
     pub anchor_phys: (f32, f32),
     pub work_area_phys: Option<(f32, f32, f32, f32)>,
     pub anchor_dirty: bool,
-    pub radial_page: usize,
     pub pocket: Vec<PathBuf>,
     pub dup_identical: Option<bool>,
     pub shared: Arc<Mutex<OverlayShared>>,
@@ -148,7 +150,6 @@ impl OverlayState {
             anchor_phys: (600.0, 400.0),
             work_area_phys: None,
             anchor_dirty: false,
-            radial_page: 0,
             pocket: Vec::new(),
             dup_identical: None,
             shared: Arc::new(Mutex::new(shared)),
@@ -172,12 +173,16 @@ impl OverlayState {
             return;
         }
 
+        let selection_changed = !self.visible || self.paths != paths;
         self.paths = paths;
-        self.anchor_phys = anchor_phys;
-        self.work_area_phys = Some(work_area_phys);
-        self.anchor_dirty = true;
-        self.radial_page = 0;
-        self.dup_identical = None;
+        if selection_changed {
+            self.anchor_phys = anchor_phys;
+            self.work_area_phys = Some(work_area_phys);
+            self.anchor_dirty = true;
+            self.dup_identical = None;
+            let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            s.radial_page = 0;
+        }
         self.visible = true;
         self.sync_shared(settings);
     }
@@ -194,7 +199,6 @@ impl OverlayState {
     pub fn sync_shared(&self, settings: &MetaPouchSettings) {
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         s.paths.clone_from(&self.paths);
-        s.radial_page = self.radial_page;
         s.pocket_count = self.pocket.len();
         s.dup_identical = self.dup_identical;
         s.mood = settings.mood;
@@ -275,11 +279,12 @@ fn build_actions(
             RadialKind::Verify,
         ]
     } else {
+        // Keep the 3 primary compress actions on page 0 and place Delete on page 1
+        // to avoid accidental clicks when selecting multiple items.
         vec![
             RadialKind::CompressMpch,
-            RadialKind::Encrypt,
-            RadialKind::Delete,
             RadialKind::CompressZip,
+            RadialKind::Encrypt,
         ]
     };
 
@@ -289,9 +294,7 @@ fn build_actions(
     if mcp_ai_enabled {
         actions.push(RadialKind::SendAi);
     }
-    if all_archives {
-        actions.push(RadialKind::Delete);
-    }
+    actions.push(RadialKind::Delete);
     actions
 }
 
@@ -339,8 +342,13 @@ fn render_overlay_viewport(
         } else {
             state.radial_page = (state.radial_page + page_count - 1) % page_count;
         }
+        state.phys.poke();
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input(|i| {
+        i.key_pressed(egui::Key::Escape)
+            || i.pointer.secondary_pressed()
+            || i.pointer.secondary_clicked()
+    }) {
         emit_action(tx, OverlayAction::Dismiss);
     }
 
@@ -359,6 +367,10 @@ fn render_overlay_viewport(
         .frame(egui::Frame::new().fill(panel_fill))
         .show(ctx, |ui| {
             let rect = ui.max_rect();
+            let bg_resp = ui.interact(rect, ui.id().with("overlay_bg_dismiss"), Sense::click());
+            if bg_resp.secondary_clicked() {
+                emit_action(tx, OverlayAction::Dismiss);
+            }
             let center = Pos2::new(rect.center().x, rect.top() + 114.0);
             let metapy_rect = Rect::from_center_size(center, Vec2::splat(METAPY_OVERLAY_PX));
 
@@ -451,7 +463,16 @@ fn render_overlay_viewport(
                 let r = ui.allocate_rect(hit, Sense::click());
                 let hovered = r.hovered();
                 if hovered {
-                    next_hover = Some(kind.label().to_owned());
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    next_hover = Some(match kind {
+                        RadialKind::NextPage => {
+                            format!("더보기 ({}/{page_count})", cur_page + 1)
+                        }
+                        RadialKind::PrevPage => {
+                            format!("이전 ({}/{page_count})", cur_page + 1)
+                        }
+                        _ => kind.label().to_owned(),
+                    });
                 }
 
                 let is_danger = kind == RadialKind::Delete;
@@ -479,21 +500,26 @@ fn render_overlay_viewport(
                     palette.text_primary
                 };
 
-                ui.painter().circle_filled(pos, ACTION_CIRCLE_RADIUS, bg);
-                ui.painter().circle_stroke(
-                    pos,
-                    ACTION_CIRCLE_RADIUS,
-                    Stroke::new(1.4_f32, stroke_col),
-                );
+                let draw_r = if hovered {
+                    ACTION_CIRCLE_RADIUS + 2.0
+                } else {
+                    ACTION_CIRCLE_RADIUS
+                };
+                let stroke_w = if hovered { 1.9_f32 } else { 1.4_f32 };
+                ui.painter().circle_filled(pos, draw_r, bg);
+                ui.painter()
+                    .circle_stroke(pos, draw_r, Stroke::new(stroke_w, stroke_col));
                 paint_radial_vector_icon(ui.painter(), pos, kind, fg);
 
                 if r.clicked() {
                     match kind {
                         RadialKind::PrevPage => {
                             next_page = cur_page.saturating_sub(1);
+                            state.phys.poke();
                         }
                         RadialKind::NextPage => {
                             next_page = (cur_page + 1).min(page_count.saturating_sub(1));
+                            state.phys.poke();
                         }
                         RadialKind::ExtractFolder => {
                             if let Some(p) = state.paths.first() {
@@ -538,6 +564,27 @@ fn render_overlay_viewport(
             }
             state.radial_page = next_page;
             state.hover_tip = next_hover;
+
+            // Subtle page indicator dots when multiple pages exist
+            if page_count > 1 {
+                let dots_y = metapy_rect.bottom() + 6.0;
+                let spacing = 10.0_f32;
+                let total_w = (page_count.saturating_sub(1)) as f32 * spacing;
+                let start_x = center.x - total_w * 0.5;
+                for p_idx in 0..page_count {
+                    let dot_c = Pos2::new(start_x + p_idx as f32 * spacing, dots_y);
+                    let active = p_idx == state.radial_page;
+                    let col = if active {
+                        accent_a
+                    } else if dark_mode {
+                        Color32::from_rgb(0x47, 0x4D, 0x6E)
+                    } else {
+                        Color32::from_rgb(0xB8, 0xBE, 0xD6)
+                    };
+                    ui.painter()
+                        .circle_filled(dot_c, if active { 3.2 } else { 2.4 }, col);
+                }
+            }
 
             // 1-line summary pill directly beneath Metapy
             let summary = summarize_selection(&state.paths, state.dup_identical);
@@ -701,5 +748,61 @@ mod tests {
             &[PathBuf::from("notes.txt")],
             true
         ));
+    }
+
+    #[test]
+    fn sync_shared_preserves_radial_page_until_selection_changes() {
+        let settings = MetaPouchSettings::default();
+        let mut ov = OverlayState::new(settings.mood, settings.dark_mode, None);
+        let arc_a = vec![PathBuf::from("a.zip")];
+        let arc_b = vec![PathBuf::from("b.zip")];
+
+        ov.update_selection(
+            arc_a.clone(),
+            (100.0, 100.0),
+            (0.0, 0.0, 1920.0, 1080.0),
+            false,
+            &settings,
+        );
+        assert_eq!(ov.shared.lock().map(|s| s.radial_page).unwrap_or(99), 0);
+
+        // User clicks `더보기` inside the overlay viewport.
+        if let Ok(mut s) = ov.shared.lock() {
+            s.radial_page = 1;
+        }
+        // Per-frame sync and identical-selection poll must keep page 1.
+        ov.sync_shared(&settings);
+        assert_eq!(ov.shared.lock().map(|s| s.radial_page).unwrap_or(99), 1);
+        ov.update_selection(
+            arc_a,
+            (100.0, 100.0),
+            (0.0, 0.0, 1920.0, 1080.0),
+            false,
+            &settings,
+        );
+        assert_eq!(ov.shared.lock().map(|s| s.radial_page).unwrap_or(99), 1);
+
+        // Selecting a different file resets pagination to page 0.
+        ov.update_selection(
+            arc_b,
+            (100.0, 100.0),
+            (0.0, 0.0, 1920.0, 1080.0),
+            false,
+            &settings,
+        );
+        assert_eq!(ov.shared.lock().map(|s| s.radial_page).unwrap_or(99), 0);
+    }
+
+    #[test]
+    fn multi_select_puts_delete_off_page_zero() {
+        let actions = build_actions(
+            &[PathBuf::from("a.txt"), PathBuf::from("b.txt")],
+            true,
+            false,
+        );
+        let pages = paginate_actions(&actions);
+        assert!(pages.len() >= 2);
+        assert!(!pages[0].contains(&RadialKind::Delete));
+        assert!(pages[1].contains(&RadialKind::Delete));
     }
 }

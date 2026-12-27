@@ -109,6 +109,13 @@ impl AssistantHandle {
         win_hook::clear_last_selection(&self.thread_id);
     }
 
+    /// Suppress the current selection briefly after right-click/Esc dismissal so the
+    /// background poll never immediately re-opens the overlay over the same item.
+    pub fn suppress_current_selection(&self) {
+        #[cfg(target_os = "windows")]
+        win_hook::suppress_current_selection(&self.thread_id);
+    }
+
     /// Probe currently open Windows Explorer / Desktop selections (read-only diagnostic).
     #[must_use]
     pub fn probe_explorer_selections() -> Vec<(String, Vec<PathBuf>)> {
@@ -247,6 +254,29 @@ pub fn unregister_mpch_association() -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
         Ok(())
+    }
+}
+
+/// Move selected files/folders to the Windows Recycle Bin (`FOF_ALLOWUNDO`) on Windows,
+/// or remove them safely on non-Windows platforms.
+pub fn move_paths_to_trash(paths: &[PathBuf]) -> Result<usize, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_hook::move_paths_to_recycle_bin(paths)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut deleted = 0usize;
+        for path in paths {
+            let res = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            res.map_err(|e| format!("삭제 실패 ({}): {e}", path.display()))?;
+            deleted += 1;
+        }
+        Ok(deleted)
     }
 }
 

@@ -2746,7 +2746,7 @@ impl FastArcApp {
             match action {
                 OverlayAction::Dismiss => {
                     self.overlay.hide();
-                    self.assistant.clear_last_selection();
+                    self.assistant.suppress_current_selection();
                 }
                 OverlayAction::OpenInMain(path) => {
                     self.overlay.hide();
@@ -2925,38 +2925,38 @@ impl FastArcApp {
         if paths.is_empty() {
             return;
         }
+        let mut preview_lines: Vec<String> = paths
+            .iter()
+            .take(5)
+            .map(|p| format!("• {}", file_name_display(p)))
+            .collect();
+        if paths.len() > 5 {
+            preview_lines.push(format!("• 외 {}개", paths.len() - 5));
+        }
         let msg = format!(
-            "선택한 {}개 항목을 삭제할까요?\n(이 작업은 영구 삭제됩니다.)",
-            paths.len()
+            "선택한 {}개 항목을 휴지통으로 이동할까요?\n\n{}\n\n(Windows 휴지통에서 언제든 복원할 수 있어요.)",
+            paths.len(),
+            preview_lines.join("\n")
         );
         let choice = rfd::MessageDialog::new()
-            .set_title("MetaPouch 삭제 확인")
+            .set_title("MetaPouch 휴지통 이동 확인")
             .set_description(msg)
             .set_buttons(rfd::MessageButtons::OkCancel)
             .show();
         if choice != rfd::MessageDialogResult::Ok {
             return;
         }
-        let mut deleted = 0usize;
-        for path in paths {
-            let res = if path.is_dir() {
-                std::fs::remove_dir_all(path)
-            } else {
-                std::fs::remove_file(path)
-            };
-            match res {
-                Ok(()) => deleted += 1,
-                Err(err) => {
-                    self.toasts.push(
-                        ToastKind::Danger,
-                        format!("삭제 실패 ({}): {err}", file_name_display(path)),
-                    );
-                }
+        match crate::assistant::move_paths_to_trash(paths) {
+            Ok(moved) => {
+                self.assistant.clear_last_selection();
+                self.toasts.push(
+                    ToastKind::Info,
+                    format!("{moved}개 항목을 휴지통으로 이동했어요."),
+                );
             }
-        }
-        if deleted > 0 {
-            self.toasts
-                .push(ToastKind::Info, format!("{deleted}개 항목을 삭제했어요."));
+            Err(err) => {
+                self.toasts.push(ToastKind::Danger, err);
+            }
         }
     }
 }

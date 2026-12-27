@@ -4,8 +4,9 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{
@@ -31,27 +32,30 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
-    IFolderView, IShellBrowser, IShellItemArray, IShellWindows, IWebBrowserApp, NIF_ICON,
-    NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, IFolderView, IShellBrowser, IShellItemArray,
+    IShellWindows, IWebBrowserApp, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHFILEOPSTRUCTW, SHFileOperationW,
     SHQueryUserNotificationState, SID_STopLevelBrowser, SIGDN_FILESYSPATH, SVGIO_SELECTION,
     SWC_DESKTOP, SWFO_NEEDDISPATCH, Shell_NotifyIconW, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EVENT_OBJECT_FOCUS,
-    EVENT_OBJECT_SELECTIONWITHIN, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPSTART,
-    FindWindowExW, FindWindowW, GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HICON, HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, KillTimer, LR_LOADFROMFILE, LWA_COLORKEY,
-    LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW,
-    PostThreadMessageW, RegisterClassExW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_COMMAND, WM_CONTEXTMENU,
-    WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_USER,
-    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallNextHookEx, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    EVENT_OBJECT_FOCUS, EVENT_OBJECT_SELECTIONWITHIN, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MENUPOPUPSTART, FindWindowExW, FindWindowW, GWL_EXSTYLE, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HHOOK, HICON, HWND_TOPMOST, IDI_APPLICATION,
+    IMAGE_ICON, KillTimer, LR_LOADFROMFILE, LWA_COLORKEY, LoadIconW, LoadImageW, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostThreadMessageW, RegisterClassExW,
+    SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_COMMAND,
+    WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{Interface, PCWSTR, VARIANT, w};
 
@@ -61,7 +65,11 @@ const WM_TRAYICON: u32 = WM_USER + 41;
 const WM_REFRESH_STATE: u32 = WM_USER + 42;
 const WM_CLEAR_SELECTION: u32 = WM_USER + 43;
 const WM_SHOW_MAIN: u32 = WM_USER + 44;
+const WM_RIGHT_CLICK_DISMISS: u32 = WM_USER + 45;
+const WM_SUPPRESS_CURRENT: u32 = WM_USER + 46;
 const COPYDATA_OPEN_PATH: usize = 0x4D50_4348;
+const RIGHT_CLICK_SUPPRESS_MS: u64 = 750;
+static HOOK_MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 const TRAY_ICON_ID: u32 = 1;
 const TIMER_DEBOUNCE_ID: usize = 7;
 const TIMER_POLL_ID: usize = 8;
@@ -149,7 +157,39 @@ struct HookRuntime {
     last_paths: Vec<PathBuf>,
     last_fg_hwnd: isize,
     last_folder_key: String,
+    suppress_until: Option<Instant>,
     timer_active: bool,
+}
+
+struct MouseHookGuard {
+    hook: HHOOK,
+}
+
+impl Drop for MouseHookGuard {
+    fn drop(&mut self) {
+        HOOK_MSG_HWND.store(0, Ordering::Release);
+        if !self.hook.is_invalid() {
+            // SAFETY: `self.hook` was returned by `SetWindowsHookExW` on this thread and unhooked once.
+            drop(unsafe { UnhookWindowsHookEx(self.hook) });
+        }
+    }
+}
+
+unsafe extern "system" fn low_level_mouse_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 && (wparam.0 as u32) == WM_RBUTTONDOWN {
+        let raw = HOOK_MSG_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut core::ffi::c_void);
+            // SAFETY: Asynchronous post avoids blocking the low-level mouse hook callback.
+            drop(unsafe { PostMessageW(hwnd, WM_RIGHT_CLICK_DISMISS, WPARAM(0), LPARAM(0)) });
+        }
+    }
+    // SAFETY: Always forwards mouse input immediately to the next hook in chain.
+    unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) }
 }
 
 thread_local! {
@@ -278,6 +318,14 @@ pub fn clear_last_selection(thread_id_slot: &AtomicU32) {
     if tid != 0 {
         // SAFETY: Posting a custom `WM_USER`-based message wakes the assistant thread safely.
         drop(unsafe { PostThreadMessageW(tid, WM_CLEAR_SELECTION, WPARAM(0), LPARAM(0)) });
+    }
+}
+
+pub fn suppress_current_selection(thread_id_slot: &AtomicU32) {
+    let tid = thread_id_slot.load(Ordering::Acquire);
+    if tid != 0 {
+        // SAFETY: Posting a custom `WM_USER`-based message wakes the assistant thread safely.
+        drop(unsafe { PostThreadMessageW(tid, WM_SUPPRESS_CURRENT, WPARAM(0), LPARAM(0)) });
     }
 }
 
@@ -484,6 +532,44 @@ pub fn unregister_mpch_association() -> Result<(), String> {
     Ok(())
 }
 
+/// Move the selected files/directories into the Windows Recycle Bin (`FO_DELETE | FOF_ALLOWUNDO`).
+/// Confirmation is shown by the caller beforehand, so `FOF_NOCONFIRMATION` avoids a duplicate prompt.
+pub fn move_paths_to_recycle_bin(paths: &[PathBuf]) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let from_buf = build_double_nul_utf16_list(paths);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from_buf.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION).0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: `from_buf` is a valid double-NUL-terminated UTF-16 list kept alive for the
+    // synchronous duration of `SHFileOperationW`.
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 {
+        return Err(format!("휴지통 이동 실패 (오류 코드 0x{code:X})"));
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        return Err("휴지통 이동이 취소되었습니다.".to_owned());
+    }
+    Ok(paths.len())
+}
+
+fn build_double_nul_utf16_list(paths: &[PathBuf]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for path in paths {
+        let raw = path.to_string_lossy();
+        // `SHFileOperationW` rejects `\\?\` verbatim prefixes on standard drive paths.
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        out.extend(clean.encode_utf16());
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
 fn reg_set_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
     let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
     let val_w: Option<Vec<u16>> =
@@ -555,9 +641,17 @@ fn run_assistant_loop(
             last_paths: Vec::new(),
             last_fg_hwnd: 0,
             last_folder_key: String::new(),
+            suppress_until: None,
             timer_active: false,
         });
     });
+
+    HOOK_MSG_HWND.store(hwnd.0 as isize, Ordering::Release);
+    // SAFETY: Installs a low-level mouse hook on this thread's active message loop to detect
+    // right-clicks even for Windows 11 XAML Explorer context menus.
+    let mouse_hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0) }
+        .unwrap_or_default();
+    let _mouse_guard = MouseHookGuard { hook: mouse_hook };
 
     let hooks = install_win_event_hooks();
     let _hooks_guard = WinEventGuard { hooks };
@@ -575,6 +669,21 @@ fn run_assistant_loop(
             HOOK_STATE.with(|cell| {
                 if let Some(rt) = cell.borrow_mut().as_mut() {
                     rt.last_paths.clear();
+                    rt.suppress_until = None;
+                }
+            });
+            continue;
+        }
+        if msg.message == WM_SUPPRESS_CURRENT {
+            HOOK_STATE.with(|cell| {
+                if let Some(rt) = cell.borrow_mut().as_mut() {
+                    rt.suppress_until =
+                        Some(Instant::now() + Duration::from_millis(RIGHT_CLICK_SUPPRESS_MS));
+                    if rt.timer_active {
+                        // SAFETY: Stops any pending selection debounce timer on our message window.
+                        drop(unsafe { KillTimer(rt.hwnd, TIMER_DEBOUNCE_ID) });
+                        rt.timer_active = false;
+                    }
                 }
             });
             continue;
@@ -784,8 +893,7 @@ unsafe extern "system" fn win_event_proc(
             return;
         }
         if event == EVENT_SYSTEM_MENUPOPUPSTART {
-            rt.last_paths.clear();
-            emit_event(rt, AssistantEvent::ContextMenuOpened);
+            dismiss_for_right_click(rt);
             return;
         }
         if (EVENT_OBJECT_FOCUS..=EVENT_OBJECT_SELECTIONWITHIN).contains(&event)
@@ -848,6 +956,16 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let cmd = wparam.0 & 0xFFFF;
             handle_tray_command(cmd);
+            LRESULT(0)
+        }
+        WM_RIGHT_CLICK_DISMISS => {
+            HOOK_STATE.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut()
+                    && let Some(rt) = borrow.as_mut()
+                {
+                    dismiss_for_right_click(rt);
+                }
+            });
             LRESULT(0)
         }
         WM_SHOW_MAIN => {
@@ -1017,6 +1135,18 @@ fn monitor_work_area_for(pt: POINT) -> (f32, f32, f32, f32) {
     }
 }
 
+fn dismiss_for_right_click(rt: &mut HookRuntime) {
+    // Keep `rt.last_paths` intact so the 200ms fallback poll never immediately re-opens
+    // the overlay on top of the context menu or after right-click dismissal.
+    rt.suppress_until = Some(Instant::now() + Duration::from_millis(RIGHT_CLICK_SUPPRESS_MS));
+    if rt.timer_active {
+        // SAFETY: Cancels any pending selection debounce timer on our hidden message window.
+        drop(unsafe { KillTimer(rt.hwnd, TIMER_DEBOUNCE_ID) });
+        rt.timer_active = false;
+    }
+    emit_event(rt, AssistantEvent::ContextMenuOpened);
+}
+
 fn poll_explorer_selection(rt: &mut HookRuntime) {
     if !rt.enabled.load(Ordering::Relaxed) {
         if !rt.last_paths.is_empty() {
@@ -1060,6 +1190,16 @@ fn poll_explorer_selection(rt: &mut HookRuntime) {
         rt.last_paths = paths;
         emit_event(rt, AssistantEvent::SelectionCleared);
         return;
+    }
+
+    // After a right-click / context menu dismissal, silently absorb any selection change
+    // caused by right-clicking an unselected item so the overlay never covers the menu.
+    if let Some(until) = rt.suppress_until {
+        if Instant::now() < until {
+            rt.last_paths = paths;
+            return;
+        }
+        rt.suppress_until = None;
     }
 
     if paths.is_empty() {
