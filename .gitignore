@@ -17,3 +17,10 @@ Thumbs.db
 *.zip
 *.7z
 *.tar.*
+
+# Packaging & signing artifacts
+/dist
+*.msix
+*.msixbundle
+*.pfx
+*.cer

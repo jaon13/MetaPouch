@@ -84,6 +84,21 @@ fn main() -> ExitCode {
         };
     }
 
+    if let Some(pos) = args.iter().position(|a| a == "--export-store-assets")
+        && let Some(dir) = args.get(pos + 1)
+    {
+        return match icon_gen::export_store_assets(std::path::Path::new(dir)) {
+            Ok(()) => {
+                println!("exported Microsoft Store assets to {dir}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("export-store-assets failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let demo_mode = args.iter().any(|a| a == "--demo");
     let tray_mode = args.iter().any(|a| a == "--tray" || a == "--assistant");
     let test_overlay = args.iter().any(|a| a == "--test-overlay");

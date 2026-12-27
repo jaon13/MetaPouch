@@ -96,6 +96,22 @@ From [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) (median, 12 logical CPUs, vs Ban
 - `mixed_media` **ZIP (Deflate L5)**: **4.25×** faster compress, **1.81×** faster extract
 - `mixed_media` **TAR.GZ (L5)**: **5.07×** faster compress, **1.14×** faster extract
 
+## Microsoft Store (MSIX) Packaging
+
+```powershell
+# Build Store-ready MSIX (outputs dist/MetaPouch_<ver>_x64.msix + .sha256)
+powershell -ExecutionPolicy Bypass -File packaging/msix/build_msix.ps1
+
+# Optional: build with your reserved Microsoft Partner Center identity
+powershell -ExecutionPolicy Bypass -File packaging/msix/build_msix.ps1 `
+  -PackageName "<Package/Identity/Name>" `
+  -Publisher "CN=<Reserved-GUID>" `
+  -PublisherDisplayName "<PublisherDisplayName>"
+```
+
+- Store listing, `runFullTrust` certification notes, and submission steps: [packaging/msix/STORE_LISTING.md](packaging/msix/STORE_LISTING.md)
+- Privacy policy: [PRIVACY.md](PRIVACY.md)
+
 ## License
 
 Dual-licensed under `MIT OR Apache-2.0`.

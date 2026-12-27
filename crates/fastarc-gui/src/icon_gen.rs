@@ -105,6 +105,98 @@ pub fn export_icon_previews(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Export all Microsoft Store / MSIX visual tile and file-association PNG assets into `dir`.
+pub fn export_store_assets(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let square_assets: &[(&str, u32)] = &[
+        ("StoreLogo.png", 50),
+        ("StoreLogo.scale-200.png", 100),
+        ("Square44x44Logo.png", 44),
+        ("Square44x44Logo.scale-200.png", 88),
+        ("Square44x44Logo.targetsize-16_altform-unplated.png", 16),
+        ("Square44x44Logo.targetsize-24_altform-unplated.png", 24),
+        ("Square44x44Logo.targetsize-32_altform-unplated.png", 32),
+        ("Square44x44Logo.targetsize-48_altform-unplated.png", 48),
+        ("Square44x44Logo.targetsize-256_altform-unplated.png", 256),
+        ("Square150x150Logo.png", 150),
+        ("Square150x150Logo.scale-200.png", 300),
+        ("Square310x310Logo.png", 310),
+    ];
+    for &(file_name, size) in square_assets {
+        let rgba = render_app_icon_rgba(size);
+        write_atomic(&dir.join(file_name), &encode_png_rgba(size, size, &rgba))?;
+    }
+
+    let wide_310 = render_wide_tile_rgba(310, 150);
+    write_atomic(
+        &dir.join("Wide310x150Logo.png"),
+        &encode_png_rgba(310, 150, &wide_310),
+    )?;
+    let wide_620 = render_wide_tile_rgba(620, 300);
+    write_atomic(
+        &dir.join("Wide310x150Logo.scale-200.png"),
+        &encode_png_rgba(620, 300, &wide_620),
+    )?;
+
+    let mpch_256 = render_mpch_icon_rgba(256);
+    write_atomic(
+        &dir.join("MpchFileLogo.png"),
+        &encode_png_rgba(256, 256, &mpch_256),
+    )?;
+    Ok(())
+}
+
+/// Render a sleek Neural Dark aurora wide tile (`310×150` / `620×300`) with the glowing
+/// Blush Metapy mascot centered on a rich `#0B0D1D` backdrop.
+#[must_use]
+pub fn render_wide_tile_rgba(width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut out = vec![0u8; w * h * 4];
+    let aspect = width as f32 / height.max(1) as f32;
+
+    for y in 0..h {
+        for x in 0..w {
+            let fx = (x as f32 + 0.5) / width as f32;
+            let fy = (y as f32 + 0.5) / height as f32;
+
+            // Rich dark-glass backdrop with soft pink-violet aurora wash
+            let mut bg = lerp3([0.043, 0.051, 0.114], [0.075, 0.055, 0.145], fy);
+            let dx_c = (fx - 0.5) * aspect;
+            let dy_c = fy - 0.52;
+            let dist_c = (dx_c * dx_c + dy_c * dy_c).sqrt();
+            let halo = smoothstep(0.95, 0.0, dist_c);
+            bg = lerp3(bg, [0.95, 0.36, 0.62], halo * 0.24);
+            let dist_r = (((fx - 0.78) * aspect).powi(2) + (fy - 0.22).powi(2)).sqrt();
+            bg = lerp3(bg, [0.46, 0.34, 0.94], smoothstep(0.85, 0.0, dist_r) * 0.18);
+
+            // Subtle top/bottom luminous border lines
+            let edge = fx.min(1.0 - fx).min(fy).min(1.0 - fy);
+            if edge < 0.012 {
+                let bcol = lerp3([0.97, 0.42, 0.68], [0.55, 0.36, 0.96], fx);
+                bg = lerp3(bg, bcol, 0.35);
+            }
+
+            // Centered Metapy mascot sized generously to fit vertically with breathing room
+            let px = (fx - 0.5) * aspect / 0.43;
+            let py = -((fy - 0.50) / 0.43) + 0.02;
+            let m = sample_metapy_character(px, py, false);
+            let col = if m[3] > 0.001 {
+                lerp3(bg, [m[0], m[1], m[2]], m[3])
+            } else {
+                bg
+            };
+
+            let idx = (y * w + x) * 4;
+            out[idx] = (col[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[idx + 1] = (col[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[idx + 2] = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[idx + 3] = 255;
+        }
+    }
+    out
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path
         .file_name()
@@ -650,5 +742,43 @@ mod tests {
         ]);
         assert_eq!(&ico[0..4], &[0, 0, 1, 0]);
         assert_eq!(u16::from_le_bytes([ico[4], ico[5]]), 5);
+    }
+
+    #[test]
+    fn export_store_assets_writes_all_required_msix_pngs() {
+        let wide = render_wide_tile_rgba(310, 150);
+        assert_eq!(wide.len(), 310 * 150 * 4);
+        assert_eq!(wide[3], 255);
+
+        let unique = format!(
+            "metapouch_store_assets_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let dir = std::env::temp_dir().join(unique);
+        assert!(export_store_assets(&dir).is_ok());
+
+        for name in [
+            "StoreLogo.png",
+            "StoreLogo.scale-200.png",
+            "Square44x44Logo.png",
+            "Square44x44Logo.targetsize-16_altform-unplated.png",
+            "Square44x44Logo.targetsize-256_altform-unplated.png",
+            "Square150x150Logo.png",
+            "Square150x150Logo.scale-200.png",
+            "Wide310x150Logo.png",
+            "Wide310x150Logo.scale-200.png",
+            "Square310x310Logo.png",
+            "MpchFileLogo.png",
+        ] {
+            let bytes = std::fs::read(dir.join(name));
+            assert!(bytes.is_ok(), "missing store asset {name}");
+            let b = bytes.unwrap_or_default();
+            assert_eq!(&b[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        }
+
+        assert!(std::fs::remove_dir_all(&dir).is_ok());
     }
 }

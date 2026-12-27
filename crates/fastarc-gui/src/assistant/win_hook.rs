@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
-    POINT, RECT, WPARAM,
+    APPMODEL_ERROR_NO_PACKAGE, COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
+    HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
+use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, IServiceProvider,
@@ -57,7 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
-use windows::core::{Interface, PCWSTR, VARIANT, w};
+use windows::core::{Interface, PCWSTR, PWSTR, VARIANT, w};
 
 use super::AssistantEvent;
 
@@ -471,9 +472,25 @@ pub fn unpark_main_window_from_tray(title: &str, saved: Option<(i32, i32, i32, i
     apply_main_window_chrome(title)
 }
 
+/// Returns `true` when running inside a packaged MSIX / Microsoft Store container.
+///
+/// Packaged apps declare file associations natively in `AppxManifest.xml` and should
+/// avoid writing unmanaged `HKCU\Software\Classes` registry entries at runtime.
+pub fn is_packaged_msix() -> bool {
+    let mut len = 0u32;
+    // SAFETY: Passing null buffer with `len = 0` queries whether the process has package identity.
+    let err = unsafe { GetCurrentPackageFullName(&mut len, PWSTR::null()) };
+    err != APPMODEL_ERROR_NO_PACKAGE
+}
+
 /// Register `.mpch` file association and custom Metapy pouch icon under `HKCU\Software\Classes`
 /// (no administrator privileges required) and notify Explorer to refresh icons immediately.
+///
+/// No-op when running inside an MSIX / Microsoft Store package (`AppxManifest.xml` owns it).
 pub fn register_mpch_association() -> Result<(), String> {
+    if is_packaged_msix() {
+        return Ok(());
+    }
     let (app_ico, mpch_ico) =
         crate::icon_gen::ensure_icon_files().ok_or_else(|| "아이콘 파일 생성 실패".to_owned())?;
     let exe = std::env::current_exe().map_err(|e| format!("실행 경로 조회 실패: {e}"))?;
@@ -523,6 +540,9 @@ pub fn register_mpch_association() -> Result<(), String> {
 
 /// Remove `.mpch` file association keys created under `HKCU\Software\Classes`.
 pub fn unregister_mpch_association() -> Result<(), String> {
+    if is_packaged_msix() {
+        return Ok(());
+    }
     reg_delete_tree(r"Software\Classes\.mpch");
     reg_delete_tree(r"Software\Classes\MetaPouch.Archive");
     // SAFETY: Notifies Windows Shell to refresh Explorer icon cache.
