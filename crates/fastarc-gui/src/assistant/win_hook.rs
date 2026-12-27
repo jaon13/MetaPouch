@@ -60,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, PCWSTR, PWSTR, VARIANT, w};
 
-use super::AssistantEvent;
+use super::{AssistantEvent, ContextCommand};
 
 const WM_TRAYICON: u32 = WM_USER + 41;
 const WM_REFRESH_STATE: u32 = WM_USER + 42;
@@ -69,6 +69,7 @@ const WM_SHOW_MAIN: u32 = WM_USER + 44;
 const WM_RIGHT_CLICK_DISMISS: u32 = WM_USER + 45;
 const WM_SUPPRESS_CURRENT: u32 = WM_USER + 46;
 const COPYDATA_OPEN_PATH: usize = 0x4D50_4348;
+const COPYDATA_CTX_COMMAND: usize = 0x4D50_4358;
 const RIGHT_CLICK_SUPPRESS_MS: u64 = 750;
 static HOOK_MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 const TRAY_ICON_ID: u32 = 1;
@@ -101,6 +102,7 @@ impl Drop for SingleInstanceGuard {
 /// and returns `None` so this duplicate process can exit immediately.
 pub fn acquire_single_instance(
     open_path: Option<&Path>,
+    ctx_cmd: Option<&ContextCommand>,
     tray_only: bool,
 ) -> Option<SingleInstanceGuard> {
     // SAFETY: Creates/opens a named per-session mutex with static NUL-terminated UTF-16 name.
@@ -112,33 +114,27 @@ pub fn acquire_single_instance(
     // SAFETY: Called immediately after `CreateMutexW` on the same thread.
     let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if already_exists {
-        // SAFETY: Looks up the existing instance's hidden message window by class name.
-        if let Ok(hwnd) = unsafe { FindWindowW(w!("MetaPouchAssistantMsgWin"), PCWSTR::null()) }
-            && !hwnd.is_invalid()
-        {
-            if let Some(path) = open_path {
-                let wide: Vec<u16> = path
-                    .to_string_lossy()
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let cds = COPYDATASTRUCT {
-                    dwData: COPYDATA_OPEN_PATH,
-                    cbData: (wide.len() * std::mem::size_of::<u16>()) as u32,
-                    lpData: wide.as_ptr().cast_mut().cast(),
-                };
-                // SAFETY: `cds` and `wide` stay alive on the stack throughout synchronous `SendMessageW`.
-                let _sent = unsafe {
-                    SendMessageW(
-                        hwnd,
-                        WM_COPYDATA,
-                        WPARAM(0),
-                        LPARAM(&raw const cds as isize),
-                    )
-                };
+        // Retry briefly so simultaneous multi-file Explorer context-menu invocations wait
+        // until the first instance finishes creating its hidden message window.
+        let mut target_hwnd = HWND::default();
+        for _ in 0..20 {
+            // SAFETY: Looks up the existing instance's hidden message window by class name.
+            if let Ok(hwnd) = unsafe { FindWindowW(w!("MetaPouchAssistantMsgWin"), PCWSTR::null()) }
+                && !hwnd.is_invalid()
+            {
+                target_hwnd = hwnd;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if !target_hwnd.is_invalid() {
+            if let Some(cmd) = ctx_cmd {
+                send_copydata_utf16(target_hwnd, COPYDATA_CTX_COMMAND, &cmd.encode());
+            } else if let Some(path) = open_path {
+                send_copydata_utf16(target_hwnd, COPYDATA_OPEN_PATH, &path.to_string_lossy());
             } else if !tray_only {
                 // SAFETY: Posts wake message to the existing instance's message window.
-                drop(unsafe { PostMessageW(hwnd, WM_SHOW_MAIN, WPARAM(0), LPARAM(0)) });
+                drop(unsafe { PostMessageW(target_hwnd, WM_SHOW_MAIN, WPARAM(0), LPARAM(0)) });
             }
         }
         // SAFETY: Closes duplicate mutex handle before returning `None`.
@@ -146,6 +142,24 @@ pub fn acquire_single_instance(
         return None;
     }
     Some(SingleInstanceGuard { handle })
+}
+
+fn send_copydata_utf16(hwnd: HWND, dw_data: usize, text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let cds = COPYDATASTRUCT {
+        dwData: dw_data,
+        cbData: (wide.len() * std::mem::size_of::<u16>()) as u32,
+        lpData: wide.as_ptr().cast_mut().cast(),
+    };
+    // SAFETY: `cds` and `wide` stay alive on the stack throughout synchronous `SendMessageW`.
+    let _sent = unsafe {
+        SendMessageW(
+            hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&raw const cds as isize),
+        )
+    };
 }
 
 struct HookRuntime {
@@ -534,6 +548,103 @@ pub fn register_mpch_association() -> Result<(), String> {
         &cmd_val,
     )?;
 
+    // Register cascading Explorer right-click menus (files, directories, background, desktop).
+    let exe_str = exe.display().to_string();
+    register_shell_cascade(
+        r"Software\Classes\*\shell\MetaPouch",
+        &app_icon_val,
+        &[
+            (
+                "01_open",
+                os_strings.ctx_open,
+                format!("\"{exe_str}\" \"%1\""),
+            ),
+            (
+                "02_extract_folder",
+                os_strings.ctx_extract_folder,
+                format!("\"{exe_str}\" --ctx-extract-folder \"%1\""),
+            ),
+            (
+                "03_extract_here",
+                os_strings.ctx_extract_here,
+                format!("\"{exe_str}\" --ctx-extract-here \"%1\""),
+            ),
+            (
+                "04_compress_mpch",
+                os_strings.ctx_compress_mpch,
+                format!("\"{exe_str}\" --ctx-compress-mpch \"%1\""),
+            ),
+            (
+                "05_compress_zip",
+                os_strings.ctx_compress_zip,
+                format!("\"{exe_str}\" --ctx-compress-zip \"%1\""),
+            ),
+            (
+                "06_pocket_in",
+                os_strings.ctx_pocket_in,
+                format!("\"{exe_str}\" --ctx-pocket-in \"%1\""),
+            ),
+        ],
+    )?;
+    register_shell_cascade(
+        r"Software\Classes\Directory\shell\MetaPouch",
+        &app_icon_val,
+        &[
+            (
+                "01_compress_mpch",
+                os_strings.ctx_compress_mpch,
+                format!("\"{exe_str}\" --ctx-compress-mpch \"%1\""),
+            ),
+            (
+                "02_compress_zip",
+                os_strings.ctx_compress_zip,
+                format!("\"{exe_str}\" --ctx-compress-zip \"%1\""),
+            ),
+            (
+                "03_pocket_in",
+                os_strings.ctx_pocket_in,
+                format!("\"{exe_str}\" --ctx-pocket-in \"%1\""),
+            ),
+        ],
+    )?;
+    let bg_entries = [
+        (
+            "01_pocket_out_copy",
+            os_strings.ctx_pocket_out_copy,
+            format!("\"{exe_str}\" --ctx-pocket-out-copy \"%V\""),
+        ),
+        (
+            "02_pocket_out_move",
+            os_strings.ctx_pocket_out_move,
+            format!("\"{exe_str}\" --ctx-pocket-out-move \"%V\""),
+        ),
+        (
+            "03_pocket_compress",
+            os_strings.ctx_pocket_compress,
+            format!("\"{exe_str}\" --ctx-pocket-compress \"%V\""),
+        ),
+        (
+            "04_pocket_clear",
+            os_strings.ctx_pocket_clear,
+            format!("\"{exe_str}\" --ctx-pocket-clear"),
+        ),
+        (
+            "05_open_app",
+            os_strings.ctx_open_app,
+            format!("\"{exe_str}\""),
+        ),
+    ];
+    register_shell_cascade(
+        r"Software\Classes\Directory\Background\shell\MetaPouch",
+        &app_icon_val,
+        &bg_entries,
+    )?;
+    register_shell_cascade(
+        r"Software\Classes\DesktopBackground\Shell\MetaPouch",
+        &app_icon_val,
+        &bg_entries,
+    )?;
+
     // SAFETY: Notifies Windows Shell that file-type associations and icons changed.
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
@@ -541,13 +652,36 @@ pub fn register_mpch_association() -> Result<(), String> {
     Ok(())
 }
 
-/// Remove `.mpch` file association keys created under `HKCU\Software\Classes`.
+fn register_shell_cascade(
+    base_key: &str,
+    icon_val: &str,
+    items: &[(&str, &str, String)],
+) -> Result<(), String> {
+    reg_delete_tree(base_key);
+    reg_set_sz(base_key, Some("MUIVerb"), "Meta-Pouch")?;
+    reg_set_sz(base_key, Some("Icon"), icon_val)?;
+    reg_set_sz(base_key, Some("SubCommands"), "")?;
+    for (id, label, command) in items {
+        let item_key = format!(r"{base_key}\shell\{id}");
+        reg_set_sz(&item_key, Some("MUIVerb"), label)?;
+        reg_set_sz(&item_key, Some("Icon"), icon_val)?;
+        let cmd_key = format!(r"{item_key}\command");
+        reg_set_sz(&cmd_key, None, command)?;
+    }
+    Ok(())
+}
+
+/// Remove `.mpch` file association keys and context menu trees under `HKCU\Software\Classes`.
 pub fn unregister_mpch_association() -> Result<(), String> {
     if is_packaged_msix() {
         return Ok(());
     }
     reg_delete_tree(r"Software\Classes\.mpch");
     reg_delete_tree(r"Software\Classes\MetaPouch.Archive");
+    reg_delete_tree(r"Software\Classes\*\shell\MetaPouch");
+    reg_delete_tree(r"Software\Classes\Directory\shell\MetaPouch");
+    reg_delete_tree(r"Software\Classes\Directory\Background\shell\MetaPouch");
+    reg_delete_tree(r"Software\Classes\DesktopBackground\Shell\MetaPouch");
     // SAFETY: Notifies Windows Shell to refresh Explorer icon cache.
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
@@ -1034,22 +1168,31 @@ unsafe extern "system" fn wnd_proc(
             if lparam.0 != 0 {
                 // SAFETY: Valid only during synchronous `WM_COPYDATA` dispatch from `acquire_single_instance`.
                 let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
-                if cds.dwData == COPYDATA_OPEN_PATH && !cds.lpData.is_null() && cds.cbData >= 2 {
+                if (cds.dwData == COPYDATA_OPEN_PATH || cds.dwData == COPYDATA_CTX_COMMAND)
+                    && !cds.lpData.is_null()
+                    && cds.cbData >= 2
+                {
                     let units = (cds.cbData as usize) / std::mem::size_of::<u16>();
                     // SAFETY: Caller guarantees `lpData` points to `units` readable `u16` code units.
                     let slice =
                         unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u16>(), units) };
                     let trimmed = slice.split(|&u| u == 0).next().unwrap_or(slice);
-                    let path_str = String::from_utf16_lossy(trimmed);
-                    if !path_str.is_empty() {
+                    let text = String::from_utf16_lossy(trimmed);
+                    if !text.is_empty() {
                         HOOK_STATE.with(|cell| {
                             if let Ok(borrow) = cell.try_borrow()
                                 && let Some(rt) = borrow.as_ref()
                             {
-                                emit_event(
-                                    rt,
-                                    AssistantEvent::OpenExternalPath(PathBuf::from(path_str)),
-                                );
+                                if cds.dwData == COPYDATA_CTX_COMMAND {
+                                    if let Some(cmd) = ContextCommand::decode(&text) {
+                                        emit_event(rt, AssistantEvent::ContextCommand(cmd));
+                                    }
+                                } else {
+                                    emit_event(
+                                        rt,
+                                        AssistantEvent::OpenExternalPath(PathBuf::from(text)),
+                                    );
+                                }
                             }
                         });
                     }

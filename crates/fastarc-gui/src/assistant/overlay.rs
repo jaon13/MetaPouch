@@ -49,7 +49,11 @@ pub enum OverlayAction {
     EncryptInMain(Vec<PathBuf>),
     DeletePaths(Vec<PathBuf>),
     PocketAdd(Vec<PathBuf>),
+    PocketOutCopy(PathBuf),
+    PocketOutMove(PathBuf),
     PocketCompress,
+    PocketClear,
+    OpenPocketInMain,
     SendToMcpInbox(Vec<PathBuf>),
     OpenSponsorUrl(String),
     DismissAd,
@@ -97,6 +101,7 @@ pub struct OverlayShared {
     pub paths: Vec<PathBuf>,
     pub radial_page: usize,
     pub pocket_count: usize,
+    pub pocket_menu_open: bool,
     pub dup_identical: Option<bool>,
     pub phys: MetapyPhysics,
     pub gl_renderer: Option<Arc<Mutex<MetapyGlRenderer>>>,
@@ -110,6 +115,7 @@ pub struct OverlayShared {
     pub ad_started_at: Option<Instant>,
     pub ad_duration_secs: f32,
     pub last_size_is_ad: bool,
+    pub last_size_pocket_open: bool,
     pub last_frame: Instant,
     pub style_applied: bool,
 }
@@ -157,6 +163,7 @@ impl OverlayState {
             paths: Vec::new(),
             radial_page: 0,
             pocket_count: 0,
+            pocket_menu_open: false,
             dup_identical: None,
             phys: MetapyPhysics::new(mood),
             gl_renderer,
@@ -170,6 +177,7 @@ impl OverlayState {
             ad_started_at: None,
             ad_duration_secs: AD_SHOW_DURATION_SECS,
             last_size_is_ad: false,
+            last_size_pocket_open: false,
             last_frame: Instant::now(),
             style_applied: false,
         };
@@ -249,6 +257,7 @@ impl OverlayState {
         self.dup_identical = None;
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         s.hover_tip = None;
+        s.pocket_menu_open = false;
         s.ad_content = None;
         s.ad_started_at = None;
         s.phys.set_speaking(false);
@@ -264,6 +273,9 @@ impl OverlayState {
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         s.paths.clone_from(&self.paths);
         s.pocket_count = self.pocket.len();
+        if s.pocket_count == 0 {
+            s.pocket_menu_open = false;
+        }
         s.dup_identical = self.dup_identical;
         s.mood = settings.mood;
         s.dark_mode = settings.dark_mode;
@@ -283,8 +295,8 @@ impl OverlayState {
         }
         self.sync_shared(settings);
 
-        // Choose viewport size cleanly between compact normal overlay and Mini Stage showcase.
-        let ad_mode = {
+        // Choose viewport size cleanly between compact normal overlay, Mini Stage, and Pocket bar.
+        let (ad_mode, pocket_bar_open) = {
             let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(started) = s.ad_started_at
                 && started.elapsed().as_secs_f32() >= s.ad_duration_secs
@@ -294,17 +306,22 @@ impl OverlayState {
                 s.phys.set_speaking(false);
             }
             let active = s.ad_started_at.is_some();
-            if active != s.last_size_is_ad {
+            let p_open = s.pocket_menu_open && s.pocket_count > 0;
+            if active != s.last_size_is_ad || p_open != s.last_size_pocket_open {
                 s.last_size_is_ad = active;
+                s.last_size_pocket_open = p_open;
                 self.anchor_dirty = true;
             }
-            active
+            (active, p_open)
         };
-        let vp_size = if ad_mode {
+        let mut vp_size = if ad_mode {
             OVERLAY_AD_SIZE
         } else {
             OVERLAY_SIZE
         };
+        if pocket_bar_open {
+            vp_size[1] += 36.0;
+        }
 
         // Convert physical screen coordinates into egui logical points and clamp inside work area.
         let ppp = ctx.pixels_per_point().max(1.0);
@@ -549,16 +566,20 @@ fn render_overlay_viewport(
                 );
             }
 
-            // Pocket indicator badge if holding items
+            // Pocket indicator badge if holding items (click toggles Pocket Out bar; right-click opens main)
             if state.pocket_count > 0 {
                 let p_pos = Pos2::new(metapy_rect.left() + 10.0, metapy_rect.top() + 12.0);
-                let p_rect = Rect::from_center_size(p_pos, Vec2::new(26.0, 18.0));
-                let clicked = ui
+                let p_rect = Rect::from_center_size(p_pos, Vec2::new(30.0, 19.0));
+                let p_resp = ui
                     .allocate_rect(p_rect, Sense::click())
-                    .on_hover_text(s.ov_pocket_compress)
-                    .clicked();
+                    .on_hover_text(s.ov_pocket_badge_tip);
+                let badge_fill = if state.pocket_menu_open {
+                    accent_a
+                } else {
+                    palette.success
+                };
                 ui.painter()
-                    .rect_filled(p_rect, CornerRadius::same(9), palette.success);
+                    .rect_filled(p_rect, CornerRadius::same(9), badge_fill);
                 ui.painter().text(
                     p_pos,
                     Align2::CENTER_CENTER,
@@ -566,8 +587,11 @@ fn render_overlay_viewport(
                     FontId::proportional(9.5),
                     Color32::WHITE,
                 );
-                if clicked {
-                    emit_action(tx, OverlayAction::PocketCompress);
+                if p_resp.clicked() {
+                    state.pocket_menu_open = !state.pocket_menu_open;
+                    state.phys.poke();
+                } else if p_resp.secondary_clicked() {
+                    emit_action(tx, OverlayAction::OpenPocketInMain);
                 }
             }
 
@@ -766,6 +790,92 @@ fn render_overlay_viewport(
                     palette.text_primary
                 },
             );
+
+            // Compact Pocket Out 4-chip action bar beneath the summary pill
+            if state.pocket_menu_open && state.pocket_count > 0 {
+                let target_dir = state
+                    .paths
+                    .first()
+                    .map(|p| {
+                        if p.is_dir() {
+                            p.clone()
+                        } else {
+                            p.parent()
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| PathBuf::from("."))
+                        }
+                    })
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let bar_y = pill_rect.bottom() + 17.0;
+                let chips: [(&str, bool, OverlayAction); 4] = [
+                    (
+                        s.ov_pocket_copy,
+                        false,
+                        OverlayAction::PocketOutCopy(target_dir.clone()),
+                    ),
+                    (
+                        s.ov_pocket_move,
+                        false,
+                        OverlayAction::PocketOutMove(target_dir),
+                    ),
+                    (s.tab_compress, false, OverlayAction::PocketCompress),
+                    (s.ov_pocket_clear, true, OverlayAction::PocketClear),
+                ];
+                let chip_w = 62.0_f32;
+                let gap = 6.0_f32;
+                let total_w = chips.len() as f32 * chip_w + (chips.len() - 1) as f32 * gap;
+                let start_x = center.x - total_w * 0.5 + chip_w * 0.5;
+                for (idx, (label, is_danger, action)) in chips.into_iter().enumerate() {
+                    let cx = start_x + idx as f32 * (chip_w + gap);
+                    let crect =
+                        Rect::from_center_size(Pos2::new(cx, bar_y), Vec2::new(chip_w, 22.0));
+                    let resp = ui
+                        .allocate_rect(crect, Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let hovered = resp.hovered();
+                    let bg = if dark_mode {
+                        if hovered {
+                            Color32::from_rgb(0x22, 0x26, 0x4A)
+                        } else {
+                            Color32::from_rgb(0x16, 0x19, 0x33)
+                        }
+                    } else if hovered {
+                        Color32::from_rgb(0xEE, 0xF1, 0xFF)
+                    } else {
+                        Color32::from_rgb(0xFA, 0xFB, 0xFF)
+                    };
+                    let stroke_col = if hovered {
+                        if is_danger { palette.danger } else { accent_a }
+                    } else {
+                        palette.border
+                    };
+                    let fg = if is_danger {
+                        palette.danger
+                    } else if hovered {
+                        accent_a
+                    } else {
+                        palette.text_primary
+                    };
+                    ui.painter().rect_filled(crect, CornerRadius::same(11), bg);
+                    ui.painter().rect_stroke(
+                        crect,
+                        CornerRadius::same(11),
+                        Stroke::new(1.2_f32, stroke_col),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        crect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(10.0),
+                        fg,
+                    );
+                    if resp.clicked() {
+                        state.pocket_menu_open = false;
+                        emit_action(tx, action);
+                    }
+                }
+            }
 
             // Overlay speech bubble & waving mini signboard when Mini Stage ad is active
             if let Some((content, stage_scale, _rem_frac, elapsed)) = ad_frame {

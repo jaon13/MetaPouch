@@ -326,7 +326,16 @@ pub struct Strings {
     pub ov_compress_zip: &'static str,
     pub ov_encrypt: &'static str,
     pub ov_pocket: &'static str,
-    pub ov_pocket_compress: &'static str,
+    pub ov_pocket_badge_tip: &'static str,
+    pub ov_pocket_copy: &'static str,
+    pub ov_pocket_move: &'static str,
+    pub ov_pocket_clear: &'static str,
+    pub pocket_popover_title: &'static str,
+    pub pocket_copy_to_folder: &'static str,
+    pub pocket_move_to_folder: &'static str,
+    pub pocket_compress_all: &'static str,
+    pub pocket_clear_all: &'static str,
+    pub pocket_empty: &'static str,
     pub ov_send_ai: &'static str,
     pub ov_delete: &'static str,
     pub ov_prev: &'static str,
@@ -343,6 +352,28 @@ pub struct Strings {
     pub mpch_file_type_name: &'static str,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub mpch_open_verb: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub ctx_open: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub ctx_extract_folder: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub ctx_extract_here: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub ctx_compress_mpch: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub ctx_compress_zip: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub ctx_pocket_in: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub ctx_pocket_out_copy: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub ctx_pocket_out_move: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub ctx_pocket_compress: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub ctx_pocket_clear: &'static str,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub ctx_open_app: &'static str,
 }
 
 const KO: Strings = Strings {
@@ -520,7 +551,16 @@ const KO: Strings = Strings {
     ov_compress_zip: "ZIP 압축",
     ov_encrypt: "암호화 압축",
     ov_pocket: "매타피 포켓",
-    ov_pocket_compress: "매타피 포켓 압축",
+    ov_pocket_badge_tip: "포켓 아웃 메뉴 열기 (우클릭: 메인 창에서 보기)",
+    ov_pocket_copy: "꺼내기",
+    ov_pocket_move: "이동",
+    ov_pocket_clear: "비우기",
+    pocket_popover_title: "매타피 포켓",
+    pocket_copy_to_folder: "폴더로 꺼내기 (복사)",
+    pocket_move_to_folder: "폴더로 이동",
+    pocket_compress_all: "한 번에 압축 (.mpch)",
+    pocket_clear_all: "비우기",
+    pocket_empty: "포켓이 비어 있습니다. 먼저 파일을 포켓에 담아주세요.",
     ov_send_ai: "AI 보내기",
     ov_delete: "휴지통으로 삭제",
     ov_prev: "이전",
@@ -531,6 +571,17 @@ const KO: Strings = Strings {
     tray_quit: "Meta-Pouch 완전 종료",
     mpch_file_type_name: "Meta-Pouch 압축 파일",
     mpch_open_verb: "Meta-Pouch로 열기",
+    ctx_open: "Meta-Pouch로 열기",
+    ctx_extract_folder: "폴더에 압축 풀기",
+    ctx_extract_here: "여기에 압축 풀기",
+    ctx_compress_mpch: "Zstd 압축 (.mpch)",
+    ctx_compress_zip: "ZIP 압축 (.zip)",
+    ctx_pocket_in: "매타피 포켓에 담기",
+    ctx_pocket_out_copy: "포켓 꺼내기 (복사)",
+    ctx_pocket_out_move: "포켓 꺼내기 (이동)",
+    ctx_pocket_compress: "포켓 한 번에 압축 (.mpch)",
+    ctx_pocket_clear: "포켓 비우기",
+    ctx_open_app: "Meta-Pouch 열기",
 };
 
 const EN: Strings = Strings {
@@ -712,7 +763,16 @@ const EN: Strings = Strings {
     ov_compress_zip: "Compress (.zip)",
     ov_encrypt: "Encrypt & compress",
     ov_pocket: "Metapy Pocket",
-    ov_pocket_compress: "Compress Pocket",
+    ov_pocket_badge_tip: "Toggle Pocket Out bar (Right-click: view in main)",
+    ov_pocket_copy: "Copy out",
+    ov_pocket_move: "Move out",
+    ov_pocket_clear: "Clear",
+    pocket_popover_title: "Metapy Pocket",
+    pocket_copy_to_folder: "Copy out to folder",
+    pocket_move_to_folder: "Move out to folder",
+    pocket_compress_all: "Compress all (.mpch)",
+    pocket_clear_all: "Clear",
+    pocket_empty: "Pocket is empty. Add files to Pocket first.",
     ov_send_ai: "Send to AI",
     ov_delete: "Move to Recycle Bin",
     ov_prev: "Prev",
@@ -723,6 +783,17 @@ const EN: Strings = Strings {
     tray_quit: "Quit Meta-Pouch",
     mpch_file_type_name: "Meta-Pouch Archive",
     mpch_open_verb: "Open with Meta-Pouch",
+    ctx_open: "Open with Meta-Pouch",
+    ctx_extract_folder: "Extract to folder",
+    ctx_extract_here: "Extract here",
+    ctx_compress_mpch: "Compress (.mpch)",
+    ctx_compress_zip: "Compress (.zip)",
+    ctx_pocket_in: "Add to Metapy Pocket",
+    ctx_pocket_out_copy: "Pocket Out (copy)",
+    ctx_pocket_out_move: "Pocket Out (move)",
+    ctx_pocket_compress: "Compress Pocket (.mpch)",
+    ctx_pocket_clear: "Clear Pocket",
+    ctx_open_app: "Open Meta-Pouch",
 };
 
 const ZH: Strings = Strings {
@@ -896,7 +967,16 @@ const ZH: Strings = Strings {
     ov_compress_zip: "ZIP 压缩",
     ov_encrypt: "加密压缩",
     ov_pocket: "Metapy 口袋",
-    ov_pocket_compress: "打包口袋文件",
+    ov_pocket_badge_tip: "打开取出菜单 (右键: 在主窗口查看)",
+    ov_pocket_copy: "复制取出",
+    ov_pocket_move: "移出",
+    ov_pocket_clear: "清空",
+    pocket_popover_title: "Metapy 口袋",
+    pocket_copy_to_folder: "复制取出到文件夹",
+    pocket_move_to_folder: "移动到文件夹",
+    pocket_compress_all: "全部压缩 (.mpch)",
+    pocket_clear_all: "清空",
+    pocket_empty: "口袋为空，请先将文件加入口袋。",
     ov_send_ai: "发送给 AI",
     ov_delete: "移到回收站",
     ov_prev: "上一页",
@@ -907,6 +987,17 @@ const ZH: Strings = Strings {
     tray_quit: "完全退出 Meta-Pouch",
     mpch_file_type_name: "Meta-Pouch 压缩文件",
     mpch_open_verb: "使用 Meta-Pouch 打开",
+    ctx_open: "使用 Meta-Pouch 打开",
+    ctx_extract_folder: "解压到文件夹",
+    ctx_extract_here: "解压到当前",
+    ctx_compress_mpch: "Zstd 压缩 (.mpch)",
+    ctx_compress_zip: "ZIP 压缩 (.zip)",
+    ctx_pocket_in: "加入 Metapy 口袋",
+    ctx_pocket_out_copy: "从口袋取出 (复制)",
+    ctx_pocket_out_move: "从口袋取出 (移动)",
+    ctx_pocket_compress: "压缩口袋文件 (.mpch)",
+    ctx_pocket_clear: "清空口袋",
+    ctx_open_app: "打开 Meta-Pouch",
 };
 
 const JA: Strings = Strings {
@@ -1084,7 +1175,16 @@ const JA: Strings = Strings {
     ov_compress_zip: "ZIP 圧縮",
     ov_encrypt: "暗号化圧縮",
     ov_pocket: "Metapy ポケット",
-    ov_pocket_compress: "ポケットを圧縮",
+    ov_pocket_badge_tip: "取出バーを表示 (右クリック: メイン画面で表示)",
+    ov_pocket_copy: "コピー取出",
+    ov_pocket_move: "移動取出",
+    ov_pocket_clear: "空にする",
+    pocket_popover_title: "Metapy ポケット",
+    pocket_copy_to_folder: "フォルダへコピー取出",
+    pocket_move_to_folder: "フォルダへ移動",
+    pocket_compress_all: "まとめて圧縮 (.mpch)",
+    pocket_clear_all: "空にする",
+    pocket_empty: "ポケットは空です。先にファイルを追加してください。",
     ov_send_ai: "AIへ送信",
     ov_delete: "ごみ箱へ移動",
     ov_prev: "前へ",
@@ -1095,6 +1195,17 @@ const JA: Strings = Strings {
     tray_quit: "Meta-Pouch を終了",
     mpch_file_type_name: "Meta-Pouch アーカイブ",
     mpch_open_verb: "Meta-Pouch で開く",
+    ctx_open: "Meta-Pouch で開く",
+    ctx_extract_folder: "フォルダに展開",
+    ctx_extract_here: "ここに展開",
+    ctx_compress_mpch: "Zstd 圧縮 (.mpch)",
+    ctx_compress_zip: "ZIP 圧縮 (.zip)",
+    ctx_pocket_in: "Metapy ポケットへ追加",
+    ctx_pocket_out_copy: "ポケットから取出 (コピー)",
+    ctx_pocket_out_move: "ポケットから取出 (移動)",
+    ctx_pocket_compress: "ポケットを圧縮 (.mpch)",
+    ctx_pocket_clear: "ポケットを空にする",
+    ctx_open_app: "Meta-Pouch を開く",
 };
 
 const ES: Strings = Strings {
@@ -1268,7 +1379,16 @@ const ES: Strings = Strings {
     ov_compress_zip: "Comprimir (.zip)",
     ov_encrypt: "Cifrar y comprimir",
     ov_pocket: "Bolsillo Metapy",
-    ov_pocket_compress: "Comprimir bolsillo",
+    ov_pocket_badge_tip: "Abrir barra de extracción (clic der.: ver en app)",
+    ov_pocket_copy: "Copiar",
+    ov_pocket_move: "Mover",
+    ov_pocket_clear: "Vaciar",
+    pocket_popover_title: "Bolsillo Metapy",
+    pocket_copy_to_folder: "Copiar a carpeta",
+    pocket_move_to_folder: "Mover a carpeta",
+    pocket_compress_all: "Comprimir todo (.mpch)",
+    pocket_clear_all: "Vaciar",
+    pocket_empty: "El bolsillo está vacío. Añade archivos primero.",
     ov_send_ai: "Enviar a IA",
     ov_delete: "Mover a Papelera",
     ov_prev: "Ant.",
@@ -1279,6 +1399,17 @@ const ES: Strings = Strings {
     tray_quit: "Salir de Meta-Pouch",
     mpch_file_type_name: "Archivo Meta-Pouch",
     mpch_open_verb: "Abrir con Meta-Pouch",
+    ctx_open: "Abrir con Meta-Pouch",
+    ctx_extract_folder: "Extraer en carpeta",
+    ctx_extract_here: "Extraer aquí",
+    ctx_compress_mpch: "Comprimir (.mpch)",
+    ctx_compress_zip: "Comprimir (.zip)",
+    ctx_pocket_in: "Guardar en Bolsillo Metapy",
+    ctx_pocket_out_copy: "Sacar del Bolsillo (copiar)",
+    ctx_pocket_out_move: "Sacar del Bolsillo (mover)",
+    ctx_pocket_compress: "Comprimir Bolsillo (.mpch)",
+    ctx_pocket_clear: "Vaciar Bolsillo",
+    ctx_open_app: "Abrir Meta-Pouch",
 };
 
 /// Return the static localized string table for `lang`.
@@ -1393,6 +1524,33 @@ pub fn fmt_pocket_added(lang: UiLanguage, added: usize, total: usize) -> String 
         UiLanguage::Zh => format!("已加入口袋 {added} 项 (共 {total} 项)"),
         UiLanguage::Ja => format!("ポケットに {added}件追加 (計 {total}件)"),
         UiLanguage::Es => format!("+{added} al Bolsillo ({total} total)"),
+    }
+}
+
+#[must_use]
+pub fn fmt_pocket_badge(lang: UiLanguage, count: usize) -> String {
+    match lang {
+        UiLanguage::Ko => format!("포켓 {count}"),
+        UiLanguage::En => format!("Pocket {count}"),
+        UiLanguage::Zh => format!("口袋 {count}"),
+        UiLanguage::Ja => format!("ポケット {count}"),
+        UiLanguage::Es => format!("Bolsillo {count}"),
+    }
+}
+
+#[must_use]
+pub fn fmt_pocket_out_done(lang: UiLanguage, count: usize, moved: bool) -> String {
+    match (lang, moved) {
+        (UiLanguage::Ko, false) => format!("포켓에서 {count}개 복사 완료"),
+        (UiLanguage::Ko, true) => format!("포켓에서 {count}개 이동 완료"),
+        (UiLanguage::En, false) => format!("Copied {count} items out of Pocket"),
+        (UiLanguage::En, true) => format!("Moved {count} items out of Pocket"),
+        (UiLanguage::Zh, false) => format!("已从口袋复制 {count} 项"),
+        (UiLanguage::Zh, true) => format!("已从口袋移出 {count} 项"),
+        (UiLanguage::Ja, false) => format!("ポケットから {count}件コピー完了"),
+        (UiLanguage::Ja, true) => format!("ポケットから {count}件移動完了"),
+        (UiLanguage::Es, false) => format!("{count} elem. copiados del Bolsillo"),
+        (UiLanguage::Es, true) => format!("{count} elem. movidos del Bolsillo"),
     }
 }
 

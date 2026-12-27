@@ -17,7 +17,12 @@ use fastarc_core::{
 use zeroize::Zeroize;
 
 use crate::assistant::overlay::{OverlayAction, OverlayAdContent, OverlayState};
-use crate::assistant::{AssistantEvent, AssistantHandle, is_packaged_msix, push_mcp_inbox};
+use crate::assistant::pocket::{
+    load_pocket, pocket_out_copy, pocket_out_move, save_pocket, unique_dest_path,
+};
+use crate::assistant::{
+    AssistantEvent, AssistantHandle, ContextCommand, is_packaged_msix, push_mcp_inbox,
+};
 use crate::components::hex_viewer::{EntryPreview, InspectorTab, show_inspector};
 use crate::components::metapy_jelly::{
     MetapyAdProps, MetapyGlRenderer, MetapyPhysics, MetapyVisualState, paint_metapy_ad_props,
@@ -38,7 +43,7 @@ use crate::i18n::{
     fmt_cipher_plain, fmt_compress_stats, fmt_count_short, fmt_delete_confirm, fmt_encrypt_ready,
     fmt_finished_headline, fmt_finished_toast, fmt_items_ready, fmt_moved_to_trash,
     fmt_opened_headline, fmt_opened_toast, fmt_password_strength, fmt_pocket_added,
-    fmt_update_badge, tr,
+    fmt_pocket_badge, fmt_pocket_out_done, fmt_update_badge, tr,
 };
 use crate::settings::{
     AD_SHOW_DURATION_SECS, DEFAULT_AD_COOLDOWN_SECS, JellyMood, MetaPouchSettings,
@@ -315,10 +320,12 @@ pub struct FastArcApp {
     done_until: Option<Instant>,
     last_verify_ok: Option<bool>,
     modules_popover_open: bool,
+    pocket_popover_open: bool,
     quick_jump_open: bool,
     quick_jump_query: String,
     toasts: ToastHost,
     pending_open: Option<PathBuf>,
+    pending_ctx_cmd: Option<ContextCommand>,
     assistant: AssistantHandle,
     overlay: OverlayState,
     overlay_tx: Sender<OverlayAction>,
@@ -346,6 +353,7 @@ impl FastArcApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial_archive: Option<PathBuf>,
+        initial_ctx_cmd: Option<ContextCommand>,
         demo_mode: bool,
         tray_mode: bool,
         cli_lang: Option<UiLanguage>,
@@ -398,12 +406,14 @@ impl FastArcApp {
 
         let assistant =
             AssistantHandle::start(cc.egui_ctx.clone(), settings.assistant_enabled, active_lang);
-        let overlay = OverlayState::new(
+        let mut overlay = OverlayState::new(
             settings.mood,
             settings.dark_mode,
             active_lang,
             gl_renderer.clone(),
         );
+        overlay.pocket = load_pocket();
+        overlay.sync_shared(&settings);
         let (overlay_tx, overlay_rx) = unbounded();
         let (feed_tx, feed_rx) = unbounded();
 
@@ -471,10 +481,12 @@ impl FastArcApp {
             done_until: None,
             last_verify_ok: None,
             modules_popover_open: false,
+            pocket_popover_open: false,
             quick_jump_open: false,
             quick_jump_query: String::new(),
             toasts,
             pending_open: initial_archive,
+            pending_ctx_cmd: initial_ctx_cmd,
             assistant,
             overlay,
             overlay_tx,
@@ -1605,6 +1617,27 @@ impl FastArcApp {
                             palette,
                         ) {
                             self.modules_popover_open = !self.modules_popover_open;
+                            if self.modules_popover_open {
+                                self.pocket_popover_open = false;
+                            }
+                        }
+
+                        // Persistent Metapy Pocket badge when holding stashed items
+                        if !self.overlay.pocket.is_empty() {
+                            let pocket_lbl =
+                                fmt_pocket_badge(self.active_lang, self.overlay.pocket.len());
+                            if quiet_chip_button(
+                                ui,
+                                &pocket_lbl,
+                                self.pocket_popover_open,
+                                palette.success,
+                                palette,
+                            ) {
+                                self.pocket_popover_open = !self.pocket_popover_open;
+                                if self.pocket_popover_open {
+                                    self.modules_popover_open = false;
+                                }
+                            }
                         }
 
                         // Optional update notification pill when remote feed reports newer version
@@ -3220,6 +3253,333 @@ impl FastArcApp {
                     self.restore_main_window(ctx);
                     self.open_archive_path(path, None, ctx);
                 }
+                AssistantEvent::ContextCommand(cmd) => {
+                    self.handle_context_command(cmd, ctx);
+                }
+            }
+        }
+    }
+
+    fn persist_pocket(&self) {
+        if let Err(err) = save_pocket(&self.overlay.pocket) {
+            eprintln!("Meta-Pouch: failed to persist pocket.json: {err}");
+        }
+        self.overlay.sync_shared(&self.settings);
+    }
+
+    fn add_to_pocket(&mut self, paths: Vec<PathBuf>) {
+        let mut added = 0usize;
+        for p in paths {
+            if !self.overlay.pocket.contains(&p) {
+                self.overlay.pocket.push(p);
+                added += 1;
+            }
+        }
+        self.persist_pocket();
+        self.toasts.push(
+            ToastKind::Info,
+            fmt_pocket_added(self.active_lang, added, self.overlay.pocket.len()),
+        );
+    }
+
+    fn execute_pocket_out(&mut self, dest_dir: &Path, moved: bool, ctx: &egui::Context) {
+        let s = tr(self.active_lang);
+        if self.overlay.pocket.is_empty() {
+            self.restore_main_window(ctx);
+            self.toasts.push(ToastKind::Warning, s.pocket_empty);
+            return;
+        }
+        let items = self.overlay.pocket.clone();
+        let result = if moved {
+            pocket_out_move(&items, dest_dir)
+        } else {
+            pocket_out_copy(&items, dest_dir)
+        };
+        match result {
+            Ok(count) => {
+                self.overlay.pocket.clear();
+                self.pocket_popover_open = false;
+                self.persist_pocket();
+                self.assistant.clear_last_selection();
+                self.toasts.push(
+                    ToastKind::Success,
+                    fmt_pocket_out_done(self.active_lang, count, moved),
+                );
+            }
+            Err(err) => {
+                self.restore_main_window(ctx);
+                self.toasts.push(ToastKind::Danger, err);
+            }
+        }
+    }
+
+    fn handle_context_command(&mut self, cmd: ContextCommand, ctx: &egui::Context) {
+        match cmd {
+            ContextCommand::ExtractFolder(archive) => {
+                self.overlay.hide();
+                let parent = archive.parent().map(PathBuf::from).unwrap_or_default();
+                let stem = archive
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "extracted".to_owned());
+                self.restore_main_window(ctx);
+                self.run_overlay_extract(archive, parent.join(stem), ctx);
+            }
+            ContextCommand::ExtractHere(archive) => {
+                self.overlay.hide();
+                let parent = archive.parent().map(PathBuf::from).unwrap_or_default();
+                self.restore_main_window(ctx);
+                self.run_overlay_extract(archive, parent, ctx);
+            }
+            ContextCommand::CompressMpch(path) => {
+                self.overlay.hide();
+                self.restore_main_window(ctx);
+                self.run_overlay_compress(vec![path], CompressPreset::MpchZstd, ctx);
+            }
+            ContextCommand::CompressZip(path) => {
+                self.overlay.hide();
+                self.restore_main_window(ctx);
+                self.run_overlay_compress(vec![path], CompressPreset::Zip, ctx);
+            }
+            ContextCommand::PocketIn(path) => {
+                self.add_to_pocket(vec![path]);
+            }
+            ContextCommand::PocketOutCopy(dest_dir) => {
+                self.execute_pocket_out(&dest_dir, false, ctx);
+            }
+            ContextCommand::PocketOutMove(dest_dir) => {
+                self.execute_pocket_out(&dest_dir, true, ctx);
+            }
+            ContextCommand::PocketCompress(dest_dir) => {
+                let s = tr(self.active_lang);
+                if self.overlay.pocket.is_empty() {
+                    self.restore_main_window(ctx);
+                    self.toasts.push(ToastKind::Warning, s.pocket_empty);
+                    return;
+                }
+                let items = std::mem::take(&mut self.overlay.pocket);
+                self.pocket_popover_open = false;
+                self.persist_pocket();
+                self.restore_main_window(ctx);
+                let output =
+                    unique_dest_path(&dest_dir, std::ffi::OsStr::new("metapy_pocket.mpch"));
+                self.run_compress_to_output(items, output, CompressPreset::MpchZstd, ctx);
+            }
+            ContextCommand::PocketClear => {
+                self.overlay.pocket.clear();
+                self.pocket_popover_open = false;
+                self.persist_pocket();
+                self.toasts
+                    .push(ToastKind::Info, tr(self.active_lang).pocket_clear_all);
+            }
+        }
+    }
+
+    fn show_pocket_popover(&mut self, ctx: &egui::Context, palette: &CleanroomPalette) {
+        if !self.pocket_popover_open {
+            return;
+        }
+        let s = tr(self.active_lang);
+        let (accent_a, _accent_b, _ring) = mood_accent(self.settings.mood);
+        let card_bg = if self.theme == ThemeVariant::Dark {
+            Color32::from_rgba_unmultiplied(0x13, 0x15, 0x29, 245)
+        } else {
+            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 248)
+        };
+        let mut remove_idx: Option<usize> = None;
+        let mut clear_all = false;
+        let mut copy_out = false;
+        let mut move_out = false;
+        let mut compress_all = false;
+        let mut close = false;
+
+        egui::Window::new("pocket_popover")
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-18.0, 56.0))
+            .fixed_size(Vec2::new(320.0, 0.0))
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(card_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({})",
+                                    s.pocket_popover_title,
+                                    self.overlay.pocket.len()
+                                ))
+                                .size(13.0)
+                                .strong()
+                                .color(palette.text_primary),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        close = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        if self.overlay.pocket.is_empty() {
+                            ui.label(
+                                RichText::new(s.pocket_empty)
+                                    .size(11.5)
+                                    .color(palette.text_muted),
+                            );
+                        } else {
+                            ScrollArea::vertical()
+                                .max_height(180.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for (idx, p) in self.overlay.pocket.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(file_name_display(p))
+                                                        .size(11.5)
+                                                        .color(palette.text_primary),
+                                                );
+                                                if let Some(parent) = p.parent() {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            parent.to_string_lossy().into_owned(),
+                                                        )
+                                                        .size(9.5)
+                                                        .color(palette.text_muted),
+                                                    );
+                                                }
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("×").clicked() {
+                                                        remove_idx = Some(idx);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(2.0);
+                                    }
+                                });
+                            ui.add_space(8.0);
+                            let btn_w = ui.available_width();
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(s.pocket_copy_to_folder)
+                                            .size(11.5)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(palette.success)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .min_size(Vec2::new(btn_w, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                copy_out = true;
+                            }
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(s.pocket_move_to_folder)
+                                            .size(11.5)
+                                            .color(accent_a),
+                                    )
+                                    .fill(palette.neutral_badge_bg)
+                                    .stroke(Stroke::new(0.8_f32, palette.border))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .min_size(Vec2::new(btn_w, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                move_out = true;
+                            }
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(s.pocket_compress_all)
+                                            .size(11.5)
+                                            .color(palette.text_primary),
+                                    )
+                                    .fill(palette.neutral_badge_bg)
+                                    .stroke(Stroke::new(0.8_f32, palette.border))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .min_size(Vec2::new(btn_w, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                compress_all = true;
+                            }
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(s.pocket_clear_all)
+                                            .size(11.5)
+                                            .color(palette.danger),
+                                    )
+                                    .fill(palette.danger_bg)
+                                    .stroke(Stroke::new(0.8_f32, palette.danger))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .min_size(Vec2::new(btn_w, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                clear_all = true;
+                            }
+                        }
+                    });
+            });
+
+        if close {
+            self.pocket_popover_open = false;
+        }
+        if let Some(idx) = remove_idx
+            && idx < self.overlay.pocket.len()
+        {
+            self.overlay.pocket.remove(idx);
+            self.persist_pocket();
+            if self.overlay.pocket.is_empty() {
+                self.pocket_popover_open = false;
+            }
+        }
+        if clear_all {
+            self.overlay.pocket.clear();
+            self.pocket_popover_open = false;
+            self.persist_pocket();
+        }
+        if copy_out && let Some(dest) = rfd::FileDialog::new().pick_folder() {
+            self.execute_pocket_out(&dest, false, ctx);
+        }
+        if move_out && let Some(dest) = rfd::FileDialog::new().pick_folder() {
+            self.execute_pocket_out(&dest, true, ctx);
+        }
+        if compress_all {
+            let items = std::mem::take(&mut self.overlay.pocket);
+            self.pocket_popover_open = false;
+            self.persist_pocket();
+            if !items.is_empty() {
+                let dest_dir = items[0]
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let output =
+                    unique_dest_path(&dest_dir, std::ffi::OsStr::new("metapy_pocket.mpch"));
+                self.run_compress_to_output(items, output, CompressPreset::MpchZstd, ctx);
             }
         }
     }
@@ -3304,25 +3664,42 @@ impl FastArcApp {
                     self.maybe_trigger_dup_check(ctx);
                 }
                 OverlayAction::PocketAdd(paths) => {
-                    let mut added = 0usize;
-                    for p in paths {
-                        if !self.overlay.pocket.contains(&p) {
-                            self.overlay.pocket.push(p);
-                            added += 1;
-                        }
-                    }
-                    self.overlay.sync_shared(&self.settings);
-                    self.toasts.push(
-                        ToastKind::Info,
-                        fmt_pocket_added(self.active_lang, added, self.overlay.pocket.len()),
-                    );
+                    self.add_to_pocket(paths);
+                }
+                OverlayAction::PocketOutCopy(dest_dir) => {
+                    self.overlay.hide();
+                    self.execute_pocket_out(&dest_dir, false, ctx);
+                }
+                OverlayAction::PocketOutMove(dest_dir) => {
+                    self.overlay.hide();
+                    self.execute_pocket_out(&dest_dir, true, ctx);
                 }
                 OverlayAction::PocketCompress => {
                     let items = std::mem::take(&mut self.overlay.pocket);
+                    self.pocket_popover_open = false;
+                    self.persist_pocket();
                     self.overlay.hide();
                     if !items.is_empty() {
-                        self.run_overlay_compress(items, CompressPreset::MpchZstd, ctx);
+                        let dest_dir = items[0]
+                            .parent()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        let output =
+                            unique_dest_path(&dest_dir, std::ffi::OsStr::new("metapy_pocket.mpch"));
+                        self.run_compress_to_output(items, output, CompressPreset::MpchZstd, ctx);
                     }
+                }
+                OverlayAction::PocketClear => {
+                    self.overlay.pocket.clear();
+                    self.pocket_popover_open = false;
+                    self.persist_pocket();
+                    self.toasts
+                        .push(ToastKind::Info, tr(self.active_lang).pocket_clear_all);
+                }
+                OverlayAction::OpenPocketInMain => {
+                    self.overlay.hide();
+                    self.restore_main_window(ctx);
+                    self.pocket_popover_open = true;
                 }
                 OverlayAction::SendToMcpInbox(paths) => {
                     self.overlay.hide();
@@ -3396,6 +3773,19 @@ impl FastArcApp {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "archive".to_owned());
         let output = parent.join(format!("{stem}.{}", preset.extension()));
+        self.run_compress_to_output(paths, output, preset, ctx);
+    }
+
+    fn run_compress_to_output(
+        &mut self,
+        paths: Vec<PathBuf>,
+        output: PathBuf,
+        preset: CompressPreset,
+        ctx: &egui::Context,
+    ) {
+        if self.active_job.is_some() || paths.is_empty() {
+            return;
+        }
         let cancel = CancelToken::new();
         let s = tr(self.active_lang);
         self.chart.clear();
@@ -3502,6 +3892,9 @@ impl eframe::App for FastArcApp {
         if let Some(path) = self.pending_open.take() {
             self.open_archive_path(path, None, ctx);
         }
+        if let Some(cmd) = self.pending_ctx_cmd.take() {
+            self.handle_context_command(cmd, ctx);
+        }
 
         self.handle_assistant_events(ctx);
         self.handle_overlay_actions(ctx);
@@ -3529,6 +3922,7 @@ impl eframe::App for FastArcApp {
         self.show_action_capsule(ctx, &palette);
         self.show_central_body(ctx, &palette);
         self.show_modules_popover(ctx, &palette);
+        self.show_pocket_popover(ctx, &palette);
         self.show_drop_overlay(ctx, &palette);
         self.overlay
             .show_viewport(ctx, &self.settings, &self.overlay_tx);

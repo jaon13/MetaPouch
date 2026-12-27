@@ -126,8 +126,11 @@ fn main() -> ExitCode {
         .position(|a| a == "--lang")
         .and_then(|pos| args.get(pos + 1))
         .and_then(|code| i18n::UiLanguage::try_from_cli(code));
+    let initial_ctx_cmd = parse_context_command(&args);
     let initial_archive = if demo_mode || any_overlay_test {
         build_demo_archive()
+    } else if initial_ctx_cmd.is_some() {
+        None
     } else {
         args.iter()
             .enumerate()
@@ -140,6 +143,14 @@ fn main() -> ExitCode {
                                 | "--export-icon-previews"
                                 | "--export-store-assets"
                                 | "--export-linux-icons"
+                                | "--ctx-extract-folder"
+                                | "--ctx-extract-here"
+                                | "--ctx-compress-mpch"
+                                | "--ctx-compress-zip"
+                                | "--ctx-pocket-in"
+                                | "--ctx-pocket-out-copy"
+                                | "--ctx-pocket-out-move"
+                                | "--ctx-pocket-compress"
                         ))
             })
             .map(|(_, a)| PathBuf::from(a))
@@ -151,11 +162,15 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| PathBuf::from("sample_archive.zip"))
     });
 
-    // Prevent duplicate processes: forward open path or wake the existing window instead.
+    // Prevent duplicate processes: forward open path or context command to the existing instance.
     let _instance_guard = if any_overlay_test {
         None
     } else {
-        match assistant::acquire_single_instance(initial_archive.as_deref(), tray_mode) {
+        match assistant::acquire_single_instance(
+            initial_archive.as_deref(),
+            initial_ctx_cmd.as_ref(),
+            tray_mode,
+        ) {
             Some(guard) => Some(guard),
             None => return ExitCode::SUCCESS,
         }
@@ -180,6 +195,7 @@ fn main() -> ExitCode {
             let mut app = FastArcApp::new(
                 cc,
                 initial_archive,
+                initial_ctx_cmd,
                 demo_mode,
                 tray_mode || any_overlay_test,
                 cli_lang,
@@ -240,6 +256,45 @@ fn build_demo_archive() -> Option<PathBuf> {
     };
     FastArcEngine::compress(&[root], &arc, &opts, &NoopProgress, &CancelToken::new()).ok()?;
     Some(arc)
+}
+
+fn parse_context_command(args: &[String]) -> Option<assistant::ContextCommand> {
+    use assistant::ContextCommand;
+    let flag_path = |flag: &str| -> Option<PathBuf> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|pos| args.get(pos + 1))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(p) = flag_path("--ctx-extract-folder") {
+        return Some(ContextCommand::ExtractFolder(p));
+    }
+    if let Some(p) = flag_path("--ctx-extract-here") {
+        return Some(ContextCommand::ExtractHere(p));
+    }
+    if let Some(p) = flag_path("--ctx-compress-mpch") {
+        return Some(ContextCommand::CompressMpch(p));
+    }
+    if let Some(p) = flag_path("--ctx-compress-zip") {
+        return Some(ContextCommand::CompressZip(p));
+    }
+    if let Some(p) = flag_path("--ctx-pocket-in") {
+        return Some(ContextCommand::PocketIn(p));
+    }
+    if let Some(p) = flag_path("--ctx-pocket-out-copy") {
+        return Some(ContextCommand::PocketOutCopy(p));
+    }
+    if let Some(p) = flag_path("--ctx-pocket-out-move") {
+        return Some(ContextCommand::PocketOutMove(p));
+    }
+    if let Some(p) = flag_path("--ctx-pocket-compress") {
+        return Some(ContextCommand::PocketCompress(p));
+    }
+    if args.iter().any(|a| a == "--ctx-pocket-clear") {
+        return Some(ContextCommand::PocketClear);
+    }
+    None
 }
 
 /// Headless sanity check verifying palettes, all 4 Metapy moods, spring-damper physics,

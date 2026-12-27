@@ -2,6 +2,7 @@
 //! and atomic MCP inbox writer (`inbox.json`).
 
 pub mod overlay;
+pub mod pocket;
 #[cfg(target_os = "windows")]
 mod win_hook;
 
@@ -15,6 +16,67 @@ use serde::{Deserialize, Serialize};
 
 use crate::components::virtual_grid::format_bytes;
 use crate::i18n::{UiLanguage, fmt_selection_summary};
+
+/// Action invoked from OS Explorer right-click cascading menus (`--ctx-*` CLI flags).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextCommand {
+    ExtractFolder(PathBuf),
+    ExtractHere(PathBuf),
+    CompressMpch(PathBuf),
+    CompressZip(PathBuf),
+    PocketIn(PathBuf),
+    PocketOutCopy(PathBuf),
+    PocketOutMove(PathBuf),
+    PocketCompress(PathBuf),
+    PocketClear,
+}
+
+impl ContextCommand {
+    /// Encode as `<verb>` or `<verb>\n<path>` for single-instance `WM_COPYDATA` transport.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[must_use]
+    pub fn encode(&self) -> String {
+        match self {
+            Self::ExtractFolder(p) => format!("extract_folder\n{}", p.to_string_lossy()),
+            Self::ExtractHere(p) => format!("extract_here\n{}", p.to_string_lossy()),
+            Self::CompressMpch(p) => format!("compress_mpch\n{}", p.to_string_lossy()),
+            Self::CompressZip(p) => format!("compress_zip\n{}", p.to_string_lossy()),
+            Self::PocketIn(p) => format!("pocket_in\n{}", p.to_string_lossy()),
+            Self::PocketOutCopy(p) => format!("pocket_out_copy\n{}", p.to_string_lossy()),
+            Self::PocketOutMove(p) => format!("pocket_out_move\n{}", p.to_string_lossy()),
+            Self::PocketCompress(p) => format!("pocket_compress\n{}", p.to_string_lossy()),
+            Self::PocketClear => "pocket_clear".to_owned(),
+        }
+    }
+
+    /// Decode a payload produced by [`Self::encode`].
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[must_use]
+    pub fn decode(raw: &str) -> Option<Self> {
+        let (verb, rest) = match raw.split_once('\n') {
+            Some((v, r)) => (v.trim(), r.trim()),
+            None => (raw.trim(), ""),
+        };
+        if verb == "pocket_clear" {
+            return Some(Self::PocketClear);
+        }
+        if rest.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(rest);
+        match verb {
+            "extract_folder" => Some(Self::ExtractFolder(path)),
+            "extract_here" => Some(Self::ExtractHere(path)),
+            "compress_mpch" => Some(Self::CompressMpch(path)),
+            "compress_zip" => Some(Self::CompressZip(path)),
+            "pocket_in" => Some(Self::PocketIn(path)),
+            "pocket_out_copy" => Some(Self::PocketOutCopy(path)),
+            "pocket_out_move" => Some(Self::PocketOutMove(path)),
+            "pocket_compress" => Some(Self::PocketCompress(path)),
+            _ => None,
+        }
+    }
+}
 
 /// Events emitted from the background Explorer / system-tray assistant thread to the GUI.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -32,6 +94,7 @@ pub enum AssistantEvent {
     TrayToggleAssistant,
     TrayQuit,
     OpenExternalPath(PathBuf),
+    ContextCommand(ContextCommand),
 }
 
 /// Shared JSON inbox payload matching `fastarc-cli/src/inbox.rs`.
@@ -224,15 +287,16 @@ pub struct SingleInstanceGuard;
 #[must_use]
 pub fn acquire_single_instance(
     open_path: Option<&Path>,
+    ctx_cmd: Option<&ContextCommand>,
     tray_only: bool,
 ) -> Option<SingleInstanceGuard> {
     #[cfg(target_os = "windows")]
     {
-        win_hook::acquire_single_instance(open_path, tray_only)
+        win_hook::acquire_single_instance(open_path, ctx_cmd, tray_only)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (open_path, tray_only);
+        let _ = (open_path, ctx_cmd, tray_only);
         Some(SingleInstanceGuard)
     }
 }
@@ -783,5 +847,26 @@ mod tests {
         assert!(!target.with_file_name("inbox.json.tmp").exists());
 
         assert!(std::fs::remove_dir_all(&dir).is_ok());
+    }
+
+    #[test]
+    fn context_command_encode_decode_roundtrips() {
+        let cases = [
+            ContextCommand::ExtractFolder(PathBuf::from("C:/a/b.zip")),
+            ContextCommand::ExtractHere(PathBuf::from("C:/a/b.mpch")),
+            ContextCommand::CompressMpch(PathBuf::from("C:/a/dir")),
+            ContextCommand::CompressZip(PathBuf::from("C:/a/file with spaces.txt")),
+            ContextCommand::PocketIn(PathBuf::from("C:/a/item.png")),
+            ContextCommand::PocketOutCopy(PathBuf::from("C:/dest")),
+            ContextCommand::PocketOutMove(PathBuf::from("C:/dest")),
+            ContextCommand::PocketCompress(PathBuf::from("C:/dest")),
+            ContextCommand::PocketClear,
+        ];
+        for cmd in cases {
+            let enc = cmd.encode();
+            assert_eq!(ContextCommand::decode(&enc), Some(cmd));
+        }
+        assert_eq!(ContextCommand::decode("unknown\nC:/x"), None);
+        assert_eq!(ContextCommand::decode("pocket_in"), None);
     }
 }
