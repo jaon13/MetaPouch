@@ -1,12 +1,67 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use walkdir::WalkDir;
 
 use crate::error::{FastArcError, Result};
+
+/// Execute `f` inside a cached Rayon thread pool capped at `threads` (minimum 1).
+pub fn run_in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> Result<R> {
+    let n = threads.max(1);
+    if n == 1 {
+        return Ok(f());
+    }
+    if rayon::current_thread_index().is_some() && rayon::current_num_threads() <= n {
+        return Ok(f());
+    }
+    let pool = cached_pool(n)?;
+    Ok(pool.install(f))
+}
+
+fn cached_pool(threads: usize) -> Result<Arc<rayon::ThreadPool>> {
+    static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+    let map = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pool) = guard.get(&threads) {
+            return Ok(Arc::clone(pool));
+        }
+    }
+    let built = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| {
+                FastArcError::Io(io::Error::other(format!(
+                    "failed to build rayon pool ({threads} threads): {e}"
+                )))
+            })?,
+    );
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pool = guard.entry(threads).or_insert_with(|| Arc::clone(&built));
+    Ok(Arc::clone(pool))
+}
+
+/// Cap parallel writer threads when a batch consists of many small files.
+#[must_use]
+pub fn adaptive_small_file_threads(
+    requested_threads: usize,
+    file_count: usize,
+    total_bytes: u64,
+) -> usize {
+    if file_count >= 256 && (total_bytes / file_count.max(1) as u64) < 64 * 1024 {
+        requested_threads.clamp(1, 4)
+    } else {
+        requested_threads.max(1)
+    }
+}
 
 /// Thread-safe, lock-free positional file reader (`seek_read` on Windows, `read_at` on Unix).
 pub struct PositionalRead {
@@ -293,7 +348,7 @@ pub fn is_likely_incompressible(path: &Path, sample: &[u8]) -> bool {
                 | "br"
                 | "lz"
                 | "sz"
-                | "farc"
+                | "mpch"
                 | "woff2"
                 | "ktx2"
                 | "parquet"
@@ -458,4 +513,30 @@ pub fn decode_zip_name(raw: &[u8], utf8_flag: bool) -> String {
     }
     let (decoded, _, _) = encoding_rs::EUC_KR.decode(raw);
     decoded.into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_in_pool_caps_nested_threads() -> Result<()> {
+        assert_eq!(run_in_pool(1, || 42usize)?, 42);
+        let nested = run_in_pool(4, || run_in_pool(2, rayon::current_num_threads))??;
+        assert_eq!(nested, 2);
+        let same_or_wider = run_in_pool(2, || run_in_pool(4, rayon::current_num_threads))??;
+        assert_eq!(same_or_wider, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_threads_and_mpch_extension() {
+        assert_eq!(adaptive_small_file_threads(16, 256, 256 * 1024), 4);
+        assert_eq!(adaptive_small_file_threads(2, 256, 256 * 1024), 2);
+        assert_eq!(adaptive_small_file_threads(16, 255, 255 * 1024), 16);
+        assert_eq!(adaptive_small_file_threads(16, 256, 256 * 64 * 1024), 16);
+        assert_eq!(adaptive_small_file_threads(0, 10, 100), 1);
+        assert!(is_likely_incompressible(Path::new("archive.mpch"), &[]));
+        assert!(!is_likely_incompressible(Path::new("archive.farc"), &[]));
+    }
 }

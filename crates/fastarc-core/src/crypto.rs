@@ -164,6 +164,94 @@ pub fn derive_mpch_keys(creds: &DecryptCredentials, params: &MpchCryptoParams) -
     Ok(MpchKeys { toc_key, block_key })
 }
 
+/// Cached AEAD cipher instance for encrypting or decrypting multiple `.mpch` blocks.
+pub enum MpchAead {
+    Aes256Gcm(Box<Aes256Gcm>),
+    XChaCha20Poly1305(Box<XChaCha20Poly1305>),
+}
+
+impl MpchAead {
+    /// Initialize a reusable `.mpch` AEAD cipher instance for `key`.
+    pub fn new(cipher: CipherId, key: &[u8; 32]) -> Result<Self> {
+        match cipher {
+            CipherId::Aes256Gcm => {
+                let aead = Aes256Gcm::new_from_slice(key).map_err(|e| {
+                    FastArcError::CryptoError(format!("AES-256-GCM init failed: {e}"))
+                })?;
+                Ok(Self::Aes256Gcm(Box::new(aead)))
+            }
+            CipherId::XChaCha20Poly1305 => {
+                let aead = XChaCha20Poly1305::new_from_slice(key).map_err(|e| {
+                    FastArcError::CryptoError(format!("XChaCha20-Poly1305 init failed: {e}"))
+                })?;
+                Ok(Self::XChaCha20Poly1305(Box::new(aead)))
+            }
+            CipherId::None | CipherId::WinZipAes256 => Err(FastArcError::CryptoError(format!(
+                "unsupported MPCH AEAD cipher: {cipher:?}"
+            ))),
+        }
+    }
+
+    /// Encrypt plaintext with a deterministic domain+index nonce.
+    pub fn encrypt(
+        &self,
+        nonce_prefix: &[u8; 24],
+        domain: u8,
+        idx: u64,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>> {
+        let payload = Payload {
+            msg: plaintext,
+            aad,
+        };
+        match self {
+            Self::Aes256Gcm(aead) => {
+                let nonce_bytes = build_gcm_nonce(nonce_prefix, domain, idx);
+                aead.encrypt(GcmNonce::from_slice(&nonce_bytes), payload)
+                    .map_err(|e| {
+                        FastArcError::CryptoError(format!("AES-256-GCM encrypt failed: {e}"))
+                    })
+            }
+            Self::XChaCha20Poly1305(aead) => {
+                let nonce_bytes = build_xchacha_nonce(nonce_prefix, domain, idx);
+                aead.encrypt(XNonce::from_slice(&nonce_bytes), payload)
+                    .map_err(|e| {
+                        FastArcError::CryptoError(format!("XChaCha20-Poly1305 encrypt failed: {e}"))
+                    })
+            }
+        }
+    }
+
+    /// Decrypt ciphertext with a deterministic domain+index nonce.
+    pub fn decrypt(
+        &self,
+        nonce_prefix: &[u8; 24],
+        domain: u8,
+        idx: u64,
+        aad: &[u8],
+        ciphertext: &[u8],
+        context: &str,
+    ) -> Result<Vec<u8>> {
+        let payload = Payload {
+            msg: ciphertext,
+            aad,
+        };
+        match self {
+            Self::Aes256Gcm(aead) => {
+                let nonce_bytes = build_gcm_nonce(nonce_prefix, domain, idx);
+                aead.decrypt(GcmNonce::from_slice(&nonce_bytes), payload)
+                    .map_err(|_| FastArcError::InvalidPassword(context.to_owned()))
+            }
+            Self::XChaCha20Poly1305(aead) => {
+                let nonce_bytes = build_xchacha_nonce(nonce_prefix, domain, idx);
+                aead.decrypt(XNonce::from_slice(&nonce_bytes), payload)
+                    .map_err(|_| FastArcError::InvalidPassword(context.to_owned()))
+            }
+        }
+    }
+}
+
 /// Encrypt plaintext with the specified `.mpch` AEAD cipher and deterministic domain+index nonce.
 pub fn encrypt_mpch_aead(
     cipher: CipherId,
@@ -174,32 +262,7 @@ pub fn encrypt_mpch_aead(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>> {
-    let payload = Payload {
-        msg: plaintext,
-        aad,
-    };
-    match cipher {
-        CipherId::Aes256Gcm => {
-            let aead = Aes256Gcm::new_from_slice(key)
-                .map_err(|e| FastArcError::CryptoError(format!("AES-256-GCM init failed: {e}")))?;
-            let nonce_bytes = build_gcm_nonce(nonce_prefix, domain, idx);
-            aead.encrypt(GcmNonce::from_slice(&nonce_bytes), payload)
-                .map_err(|e| FastArcError::CryptoError(format!("AES-256-GCM encrypt failed: {e}")))
-        }
-        CipherId::XChaCha20Poly1305 => {
-            let aead = XChaCha20Poly1305::new_from_slice(key).map_err(|e| {
-                FastArcError::CryptoError(format!("XChaCha20-Poly1305 init failed: {e}"))
-            })?;
-            let nonce_bytes = build_xchacha_nonce(nonce_prefix, domain, idx);
-            aead.encrypt(XNonce::from_slice(&nonce_bytes), payload)
-                .map_err(|e| {
-                    FastArcError::CryptoError(format!("XChaCha20-Poly1305 encrypt failed: {e}"))
-                })
-        }
-        CipherId::None | CipherId::WinZipAes256 => Err(FastArcError::CryptoError(format!(
-            "unsupported MPCH AEAD cipher: {cipher:?}"
-        ))),
-    }
+    MpchAead::new(cipher, key)?.encrypt(nonce_prefix, domain, idx, aad, plaintext)
 }
 
 /// Decrypt ciphertext with the specified `.mpch` AEAD cipher and deterministic domain+index nonce.
@@ -213,30 +276,7 @@ pub fn decrypt_mpch_aead(
     ciphertext: &[u8],
     context: &str,
 ) -> Result<Vec<u8>> {
-    let payload = Payload {
-        msg: ciphertext,
-        aad,
-    };
-    match cipher {
-        CipherId::Aes256Gcm => {
-            let aead = Aes256Gcm::new_from_slice(key)
-                .map_err(|e| FastArcError::CryptoError(format!("AES-256-GCM init failed: {e}")))?;
-            let nonce_bytes = build_gcm_nonce(nonce_prefix, domain, idx);
-            aead.decrypt(GcmNonce::from_slice(&nonce_bytes), payload)
-                .map_err(|_| FastArcError::InvalidPassword(context.to_owned()))
-        }
-        CipherId::XChaCha20Poly1305 => {
-            let aead = XChaCha20Poly1305::new_from_slice(key).map_err(|e| {
-                FastArcError::CryptoError(format!("XChaCha20-Poly1305 init failed: {e}"))
-            })?;
-            let nonce_bytes = build_xchacha_nonce(nonce_prefix, domain, idx);
-            aead.decrypt(XNonce::from_slice(&nonce_bytes), payload)
-                .map_err(|_| FastArcError::InvalidPassword(context.to_owned()))
-        }
-        CipherId::None | CipherId::WinZipAes256 => Err(FastArcError::CryptoError(format!(
-            "unsupported MPCH AEAD cipher: {cipher:?}"
-        ))),
-    }
+    MpchAead::new(cipher, key)?.decrypt(nonce_prefix, domain, idx, aad, ciphertext, context)
 }
 
 /// Encrypt plaintext in WinZip AES-256 AE-2 format:
@@ -268,24 +308,17 @@ pub fn encrypt_winzip_aes256(password: &[u8], plaintext: &[u8]) -> Result<Vec<u8
     Ok(out)
 }
 
-/// Decrypt a WinZip AES payload (`strength`: `1` = AES-128, `2` = AES-192, `3` = AES-256).
-pub fn decrypt_winzip_aes(
+/// Decrypt a WinZip AES payload in place (`strength`: `1` = AES-128, `2` = AES-192, `3` = AES-256).
+///
+/// Verifies the PVV and HMAC-SHA1-80 authentication tag before mutating `payload`,
+/// returning the decrypted plaintext subslice without allocating a copy.
+pub fn decrypt_winzip_aes_in_place<'a>(
     password: &[u8],
     strength: u8,
-    payload: &[u8],
+    payload: &'a mut [u8],
     context: &str,
-) -> Result<Vec<u8>> {
-    let (salt_len, key_len) = match strength {
-        1 => (8usize, 16usize),
-        2 => (12usize, 24usize),
-        3 => (16usize, 32usize),
-        _ => {
-            return Err(FastArcError::CryptoError(format!(
-                "unsupported WinZip AES strength {strength} for '{context}'"
-            )));
-        }
-    };
-
+) -> Result<&'a [u8]> {
+    let (salt_len, key_len) = winzip_aes_params(strength, context)?;
     let min_len = salt_len + WINZIP_PVV_LEN + WINZIP_AUTH_TAG_LEN;
     if payload.len() < min_len {
         return Err(FastArcError::InvalidArchive(format!(
@@ -293,45 +326,49 @@ pub fn decrypt_winzip_aes(
         )));
     }
 
-    let salt = &payload[..salt_len];
-    let pvv_stored = &payload[salt_len..salt_len + WINZIP_PVV_LEN];
+    let ct_start = salt_len + WINZIP_PVV_LEN;
     let tag_start = payload.len() - WINZIP_AUTH_TAG_LEN;
-    let ciphertext = &payload[salt_len + WINZIP_PVV_LEN..tag_start];
-    let tag_stored = &payload[tag_start..];
 
     let mut dk = Zeroizing::new(vec![0u8; key_len * 2 + WINZIP_PVV_LEN]);
-    pbkdf2_hmac::<Sha1>(password, salt, WINZIP_PBKDF2_ROUNDS, dk.as_mut_slice());
+    {
+        let salt = &payload[..salt_len];
+        let pvv_stored = &payload[salt_len..ct_start];
+        let ciphertext = &payload[ct_start..tag_start];
+        let tag_stored = &payload[tag_start..];
+
+        pbkdf2_hmac::<Sha1>(password, salt, WINZIP_PBKDF2_ROUNDS, dk.as_mut_slice());
+
+        let mac_key = &dk[key_len..key_len * 2];
+        let pvv_calc = &dk[key_len * 2..];
+
+        if !ct_eq(pvv_stored, pvv_calc) {
+            return Err(FastArcError::InvalidPassword(context.to_owned()));
+        }
+
+        let tag_calc = compute_winzip_tag(mac_key, ciphertext)?;
+        if !ct_eq(&tag_calc, tag_stored) {
+            return Err(FastArcError::InvalidPassword(context.to_owned()));
+        }
+    }
 
     let enc_key = &dk[..key_len];
-    let mac_key = &dk[key_len..key_len * 2];
-    let pvv_calc = &dk[key_len * 2..];
-
-    if !ct_eq(pvv_stored, pvv_calc) {
-        return Err(FastArcError::InvalidPassword(context.to_owned()));
-    }
-
-    let tag_calc = compute_winzip_tag(mac_key, ciphertext)?;
-    if !ct_eq(&tag_calc, tag_stored) {
-        return Err(FastArcError::InvalidPassword(context.to_owned()));
-    }
-
-    let mut plaintext = ciphertext.to_vec();
     let nonce = 1u128.to_le_bytes();
+    let plaintext = &mut payload[ct_start..tag_start];
     match strength {
         1 => {
             let mut cipher = Ctr128LE::<Aes128>::new_from_slices(enc_key, &nonce)
                 .map_err(|e| FastArcError::CryptoError(format!("AES-128-CTR init failed: {e}")))?;
-            cipher.apply_keystream(&mut plaintext);
+            cipher.apply_keystream(plaintext);
         }
         2 => {
             let mut cipher = Ctr128LE::<Aes192>::new_from_slices(enc_key, &nonce)
                 .map_err(|e| FastArcError::CryptoError(format!("AES-192-CTR init failed: {e}")))?;
-            cipher.apply_keystream(&mut plaintext);
+            cipher.apply_keystream(plaintext);
         }
         3 => {
             let mut cipher = Ctr128LE::<Aes256>::new_from_slices(enc_key, &nonce)
                 .map_err(|e| FastArcError::CryptoError(format!("AES-256-CTR init failed: {e}")))?;
-            cipher.apply_keystream(&mut plaintext);
+            cipher.apply_keystream(plaintext);
         }
         _ => {
             return Err(FastArcError::CryptoError(format!(
@@ -340,7 +377,34 @@ pub fn decrypt_winzip_aes(
         }
     }
 
-    Ok(plaintext)
+    Ok(&payload[ct_start..tag_start])
+}
+
+/// Decrypt a WinZip AES payload (`strength`: `1` = AES-128, `2` = AES-192, `3` = AES-256).
+pub fn decrypt_winzip_aes(
+    password: &[u8],
+    strength: u8,
+    payload: &[u8],
+    context: &str,
+) -> Result<Vec<u8>> {
+    let (salt_len, _) = winzip_aes_params(strength, context)?;
+    let mut buf = payload.to_vec();
+    let plain_len = decrypt_winzip_aes_in_place(password, strength, &mut buf, context)?.len();
+    let ct_start = salt_len + WINZIP_PVV_LEN;
+    buf.drain(..ct_start);
+    buf.truncate(plain_len);
+    Ok(buf)
+}
+
+fn winzip_aes_params(strength: u8, context: &str) -> Result<(usize, usize)> {
+    match strength {
+        1 => Ok((8usize, 16usize)),
+        2 => Ok((12usize, 24usize)),
+        3 => Ok((16usize, 32usize)),
+        _ => Err(FastArcError::CryptoError(format!(
+            "unsupported WinZip AES strength {strength} for '{context}'"
+        ))),
+    }
 }
 
 fn build_gcm_nonce(nonce_prefix: &[u8; 24], domain: u8, idx: u64) -> [u8; 12] {
@@ -378,4 +442,51 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mpch_aead_reuse_roundtrip() -> Result<()> {
+        let key = [0x42u8; 32];
+        let prefix = [0x11u8; 24];
+        for cipher in [CipherId::Aes256Gcm, CipherId::XChaCha20Poly1305] {
+            let aead = MpchAead::new(cipher, &key)?;
+            for idx in 0..3u64 {
+                let msg = format!("block-{idx}");
+                let ct = aead.encrypt(&prefix, MPCH_DOMAIN_BLOCK, idx, b"aad", msg.as_bytes())?;
+                let pt =
+                    aead.decrypt(&prefix, MPCH_DOMAIN_BLOCK, idx, b"aad", &ct, "test block")?;
+                assert_eq!(pt, msg.as_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn winzip_aes_in_place_verifies_before_mutating() -> Result<()> {
+        let plain = b"hello winzip in-place decryption";
+        let mut buf = encrypt_winzip_aes256(b"secret", plain)?;
+        let snapshot = buf.clone();
+
+        // Tamper with trailing auth tag and confirm payload is untouched on error.
+        if let Some(last) = buf.last_mut() {
+            *last ^= 0xFF;
+        }
+        let tampered_snapshot = buf.clone();
+        assert!(decrypt_winzip_aes_in_place(b"secret", 3, &mut buf, "tampered").is_err());
+        assert_eq!(buf, tampered_snapshot);
+
+        // Wrong password leaves payload untouched as well.
+        let mut wrong_pw = snapshot.clone();
+        assert!(decrypt_winzip_aes_in_place(b"wrong", 3, &mut wrong_pw, "wrong").is_err());
+        assert_eq!(wrong_pw, snapshot);
+
+        let mut ok_buf = snapshot;
+        let out = decrypt_winzip_aes_in_place(b"secret", 3, &mut ok_buf, "ok")?;
+        assert_eq!(out, plain);
+        Ok(())
+    }
 }

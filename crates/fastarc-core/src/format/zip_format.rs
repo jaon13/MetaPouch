@@ -1,6 +1,7 @@
 //! High-performance parallel ZIP writer and reader (ZIP64, UTF-8, EUC-KR fallback,
 //! Store / Deflate / BZip2 / LZMA / Zstd-93 / XZ-95).
 
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,9 +15,9 @@ use crate::codec;
 use crate::crypto;
 use crate::error::{FastArcError, Result};
 use crate::io_util::{
-    DirCache, PositionalRead, SourceItem, build_filter_set, collect_inputs, decode_zip_name,
-    is_likely_incompressible, matches_filter, sanitize_archive_path, set_handle_mtime,
-    write_file_with_mtime,
+    DirCache, PositionalRead, SourceItem, adaptive_small_file_threads, build_filter_set,
+    collect_inputs, decode_zip_name, is_likely_incompressible, matches_filter, run_in_pool,
+    sanitize_archive_path, set_handle_mtime, write_file_with_mtime,
 };
 use crate::types::{
     CancelToken, CipherId, CodecId, CompressOptions, DecryptCredentials, EntryMeta, ExtractOptions,
@@ -41,6 +42,11 @@ const WINZIP_VENDOR_ID: [u8; 2] = *b"AE";
 const WRITE_BUF_SIZE: usize = 1024 * 1024;
 const BATCH_MAX_FILES: usize = 256;
 const BATCH_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const STREAM_SCRATCH_SIZE: usize = 512 * 1024;
+
+thread_local! {
+    static ZIP_STREAM_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; STREAM_SCRATCH_SIZE]);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WinZipAesInfo {
@@ -145,11 +151,6 @@ pub fn compress_zip(
         fs::create_dir_all(parent)?;
     }
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|e| FastArcError::CodecError(format!("rayon pool error: {e}")))?;
-
     let mut writer = BufWriter::with_capacity(WRITE_BUF_SIZE, File::create(output)?);
     let mut central_dir: Vec<ZipCdEntry> = Vec::with_capacity(items.len());
     let mut offset = 0u64;
@@ -181,7 +182,7 @@ pub fn compress_zip(
             compress_one_item(&batch[0], &params, threads).map(|c| vec![c])
         } else {
             // Many files: parallelize across entries (and pass 1 thread per entry to avoid oversubscription).
-            pool.install(|| {
+            run_in_pool(threads, || {
                 batch
                     .par_iter()
                     .map(|item| {
@@ -193,7 +194,7 @@ pub fn compress_zip(
                         compress_one_item(item, &params, inner_threads)
                     })
                     .collect()
-            })
+            })?
         };
 
         for item in compressed_batch? {
@@ -444,17 +445,16 @@ pub fn extract_zip(
         .filter(|(e, rel)| !e.is_dir && !rel.as_os_str().is_empty())
         .collect();
     let total_files = file_entries.len() as u64;
+    let total_extract_bytes: u64 = file_entries.iter().map(|(e, _)| e.uncompressed_size).sum();
     let bytes_out_acc = AtomicU64::new(0);
     let files_done_acc = AtomicU64::new(0);
 
     let threads = opts.resolved_threads();
+    let extract_threads =
+        adaptive_small_file_threads(threads, file_entries.len(), total_extract_bytes);
     let creds = opts.credentials.as_ref();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|e| FastArcError::CodecError(format!("rayon pool error: {e}")))?;
 
-    pool.install(|| {
+    run_in_pool(extract_threads, || {
         file_entries
             .par_iter()
             .try_for_each(|(entry, rel)| -> Result<()> {
@@ -480,7 +480,7 @@ pub fn extract_zip(
                 }
                 Ok(())
             })
-    })?;
+    })??;
 
     Ok(OperationStats::finish(
         FormatId::Zip,
@@ -508,12 +508,7 @@ pub fn test_zip(
     let bytes_acc = AtomicU64::new(0);
     let done_acc = AtomicU64::new(0);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .build()
-        .map_err(|e| FastArcError::CodecError(format!("rayon pool error: {e}")))?;
-
-    pool.install(|| {
+    run_in_pool(threads.max(1), || {
         files.par_iter().try_for_each(|entry| -> Result<()> {
             if cancel.is_cancelled() {
                 return Err(FastArcError::Cancelled);
@@ -532,7 +527,7 @@ pub fn test_zip(
             }
             Ok(())
         })
-    })?;
+    })??;
 
     Ok(OperationStats::finish(
         FormatId::Zip,
@@ -551,108 +546,115 @@ fn extract_entry_to_file(
     verify_crc: bool,
 ) -> Result<u64> {
     const STREAM_THRESHOLD: u64 = 1024 * 1024;
-    if entry.uncompressed_size >= STREAM_THRESHOLD && (entry.flags & FLAG_ENCRYPTED) == 0 {
-        let lfh = reader.read_vec_at(entry.local_header_offset, 30)?;
-        if read_u32(&lfh, 0) != LFH_SIG {
-            return Err(FastArcError::InvalidArchive(format!(
-                "bad local header signature for '{}'",
-                entry.name
-            )));
-        }
-        let name_len = read_u16(&lfh, 26) as u64;
-        let extra_len = read_u16(&lfh, 28) as u64;
-        let data_offset = entry.local_header_offset + 30 + name_len + extra_len;
-        let comp_len = usize::try_from(entry.compressed_size).map_err(|_| {
-            FastArcError::InvalidArchive(format!("entry '{}' exceeds address space", entry.name))
-        })?;
-        let comp_bytes = reader.read_vec_at(data_offset, comp_len)?;
-        let codec_id = CodecId::from_zip_method(entry.method).ok_or_else(|| {
-            FastArcError::UnsupportedCodec(format!(
-                "unsupported ZIP method {} for '{}'",
-                entry.method, entry.name
-            ))
-        })?;
+    if entry.uncompressed_size >= STREAM_THRESHOLD {
+        let (mut raw_payload, aes_info) = read_entry_payload(reader, entry)?;
+        let (codec_id, should_verify_crc, comp_slice) =
+            prepare_entry_in_place(entry, &mut raw_payload, aes_info, creds, verify_crc)?;
 
         if codec_id == CodecId::Store {
-            if verify_crc {
-                let actual = crc32fast::hash(&comp_bytes);
-                if actual != entry.crc32 {
-                    return Err(FastArcError::ChecksumMismatch {
-                        entry: entry.name.clone(),
-                        expected: format!("{:08x}", entry.crc32),
-                        actual: format!("{actual:08x}"),
-                    });
-                }
-            }
-            write_file_with_mtime(dest, &comp_bytes, entry.unix_mtime)?;
-            return Ok(comp_bytes.len() as u64);
+            verify_decompressed_entry(entry, comp_slice, should_verify_crc)?;
+            write_file_with_mtime(dest, comp_slice, entry.unix_mtime)?;
+            return Ok(comp_slice.len() as u64);
         }
 
-        // Stream Deflate (`zlib-rs` SIMD) and Zstd directly through a 512 KiB buffer
-        // to avoid allocating and zero-faulting multi-tens-of-MB Vecs per file.
+        // Stream Deflate (`zlib-rs` SIMD) and Zstd directly through a thread-local 512 KiB
+        // scratch buffer to avoid allocating and zero-faulting multi-tens-of-MB Vecs per file.
         if matches!(codec_id, CodecId::Deflate | CodecId::Zstd) {
             let mut file = File::create(dest)?;
-            let mut buf = vec![0u8; 512 * 1024];
-            let mut hasher = crc32fast::Hasher::new();
-            let mut total = 0u64;
-            match codec_id {
-                CodecId::Deflate => {
-                    let mut dec = flate2::bufread::DeflateDecoder::new(comp_bytes.as_slice());
-                    loop {
-                        let n = dec.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        if verify_crc {
-                            hasher.update(&buf[..n]);
-                        }
-                        file.write_all(&buf[..n])?;
-                        total += n as u64;
+            let (total, actual_crc) = ZIP_STREAM_BUF.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                match codec_id {
+                    CodecId::Deflate => {
+                        let dec = flate2::bufread::DeflateDecoder::new(comp_slice);
+                        copy_stream_with_crc(dec, &mut file, &mut buf, should_verify_crc)
                     }
-                }
-                CodecId::Zstd => {
-                    let mut dec = zstd::stream::Decoder::new(comp_bytes.as_slice())
-                        .map_err(|e| FastArcError::CodecError(format!("zstd decoder init: {e}")))?;
-                    loop {
-                        let n = dec.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        if verify_crc {
-                            hasher.update(&buf[..n]);
-                        }
-                        file.write_all(&buf[..n])?;
-                        total += n as u64;
+                    CodecId::Zstd => {
+                        let dec = zstd::stream::Decoder::new(comp_slice).map_err(|e| {
+                            FastArcError::CodecError(format!("zstd decoder init: {e}"))
+                        })?;
+                        copy_stream_with_crc(dec, &mut file, &mut buf, should_verify_crc)
                     }
+                    _ => Ok((0, 0)),
                 }
-                _ => {}
-            }
+            })?;
             if total != entry.uncompressed_size {
                 return Err(FastArcError::InvalidArchive(format!(
                     "size mismatch for '{}': expected {}, got {total}",
                     entry.name, entry.uncompressed_size
                 )));
             }
-            if verify_crc {
-                let actual = hasher.finalize();
-                if actual != entry.crc32 {
-                    return Err(FastArcError::ChecksumMismatch {
-                        entry: entry.name.clone(),
-                        expected: format!("{:08x}", entry.crc32),
-                        actual: format!("{actual:08x}"),
-                    });
-                }
+            if should_verify_crc && actual_crc != entry.crc32 {
+                return Err(FastArcError::ChecksumMismatch {
+                    entry: entry.name.clone(),
+                    expected: format!("{:08x}", entry.crc32),
+                    actual: format!("{actual_crc:08x}"),
+                });
             }
             if let Some(mtime) = entry.unix_mtime {
                 set_handle_mtime(&file, mtime);
             }
             return Ok(total);
         }
+
+        // Non-streaming codec (e.g. XZ/BZip2/LZMA): decompress already-decrypted bytes without re-reading.
+        let expected_len = usize::try_from(entry.uncompressed_size).ok();
+        let raw = codec::decompress_block(codec_id, comp_slice, expected_len, None)?;
+        verify_decompressed_entry(entry, &raw, should_verify_crc)?;
+        write_file_with_mtime(dest, &raw, entry.unix_mtime)?;
+        return Ok(raw.len() as u64);
     }
 
     let raw = read_and_decompress_entry(reader, entry, creds, verify_crc)?;
     write_file_with_mtime(dest, &raw, entry.unix_mtime)?;
     Ok(raw.len() as u64)
+}
+
+fn copy_stream_with_crc<R: Read>(
+    mut dec: R,
+    file: &mut File,
+    buf: &mut [u8],
+    verify_crc: bool,
+) -> Result<(u64, u32)> {
+    let mut hasher = crc32fast::Hasher::new();
+    let mut total = 0u64;
+    loop {
+        let n = dec.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        if verify_crc {
+            hasher.update(&buf[..n]);
+        }
+        file.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+    Ok((total, hasher.finalize()))
+}
+
+fn verify_decompressed_entry(
+    entry: &ZipCdEntry,
+    raw: &[u8],
+    should_verify_crc: bool,
+) -> Result<()> {
+    if raw.len() as u64 != entry.uncompressed_size {
+        return Err(FastArcError::InvalidArchive(format!(
+            "size mismatch for '{}': expected {}, got {}",
+            entry.name,
+            entry.uncompressed_size,
+            raw.len()
+        )));
+    }
+    if should_verify_crc {
+        let actual_crc = crc32fast::hash(raw);
+        if actual_crc != entry.crc32 {
+            return Err(FastArcError::ChecksumMismatch {
+                entry: entry.name.clone(),
+                expected: format!("{:08x}", entry.crc32),
+                actual: format!("{actual_crc:08x}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn read_entry_payload(
@@ -696,13 +698,13 @@ fn read_entry_payload(
     Ok((comp_bytes, aes_info))
 }
 
-fn prepare_entry_bytes(
+fn prepare_entry_in_place<'a>(
     entry: &ZipCdEntry,
-    raw_payload: Vec<u8>,
+    raw_payload: &'a mut [u8],
     aes_info: Option<WinZipAesInfo>,
     creds: Option<&DecryptCredentials>,
     verify_crc: bool,
-) -> Result<(CodecId, bool, Vec<u8>)> {
+) -> Result<(CodecId, bool, &'a [u8])> {
     if (entry.flags & FLAG_ENCRYPTED) == 0 {
         let codec_id = CodecId::from_zip_method(entry.method).ok_or_else(|| {
             FastArcError::UnsupportedCodec(format!(
@@ -728,8 +730,8 @@ fn prepare_entry_bytes(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| FastArcError::PasswordRequired(entry.name.clone()))?;
 
-    let decrypted =
-        crypto::decrypt_winzip_aes(pw.as_bytes(), aes.strength, &raw_payload, &entry.name)?;
+    let comp_slice =
+        crypto::decrypt_winzip_aes_in_place(pw.as_bytes(), aes.strength, raw_payload, &entry.name)?;
     let codec_id = CodecId::from_zip_method(aes.actual_method).ok_or_else(|| {
         FastArcError::UnsupportedCodec(format!(
             "unsupported ZIP method {} for '{}'",
@@ -738,7 +740,7 @@ fn prepare_entry_bytes(
     })?;
     // AE-1 (vendor_version == 1) stores a valid CRC-32; AE-2 (vendor_version == 2) mandates CRC=0.
     let should_verify_crc = verify_crc && aes.vendor_version == 1;
-    Ok((codec_id, should_verify_crc, decrypted))
+    Ok((codec_id, should_verify_crc, comp_slice))
 }
 
 fn read_and_decompress_entry(
@@ -747,35 +749,18 @@ fn read_and_decompress_entry(
     creds: Option<&DecryptCredentials>,
     verify_crc: bool,
 ) -> Result<Vec<u8>> {
-    let (raw_payload, aes_info) = read_entry_payload(reader, entry)?;
-    let (codec_id, should_verify_crc, comp_bytes) =
-        prepare_entry_bytes(entry, raw_payload, aes_info, creds, verify_crc)?;
+    let (mut raw_payload, aes_info) = read_entry_payload(reader, entry)?;
+    let (codec_id, should_verify_crc, comp_slice) =
+        prepare_entry_in_place(entry, &mut raw_payload, aes_info, creds, verify_crc)?;
 
     let expected_len = usize::try_from(entry.uncompressed_size).ok();
     let raw = if codec_id == CodecId::Store {
-        comp_bytes
+        comp_slice.to_vec()
     } else {
-        codec::decompress_block(codec_id, &comp_bytes, expected_len, None)?
+        codec::decompress_block(codec_id, comp_slice, expected_len, None)?
     };
 
-    if raw.len() as u64 != entry.uncompressed_size {
-        return Err(FastArcError::InvalidArchive(format!(
-            "size mismatch for '{}': expected {}, got {}",
-            entry.name,
-            entry.uncompressed_size,
-            raw.len()
-        )));
-    }
-    if should_verify_crc {
-        let actual_crc = crc32fast::hash(&raw);
-        if actual_crc != entry.crc32 {
-            return Err(FastArcError::ChecksumMismatch {
-                entry: entry.name.clone(),
-                expected: format!("{:08x}", entry.crc32),
-                actual: format!("{actual_crc:08x}"),
-            });
-        }
-    }
+    verify_decompressed_entry(entry, &raw, should_verify_crc)?;
     Ok(raw)
 }
 
@@ -1263,31 +1248,30 @@ pub fn read_zip_entry_preview(
         return reader.read_vec_at(data_offset, len);
     }
 
-    let (raw_payload, aes_info) = read_entry_payload(&reader, entry)?;
-    let (codec_id, _verify_crc, comp_bytes) =
-        prepare_entry_bytes(entry, raw_payload, aes_info, creds, false)?;
+    let (mut raw_payload, aes_info) = read_entry_payload(&reader, entry)?;
+    let (codec_id, _verify_crc, comp_slice) =
+        prepare_entry_in_place(entry, &mut raw_payload, aes_info, creds, false)?;
     if codec_id == CodecId::Store {
-        let mut out = comp_bytes;
-        out.truncate(max_bytes);
-        return Ok(out);
+        let take_len = comp_slice.len().min(max_bytes);
+        return Ok(comp_slice[..take_len].to_vec());
     }
 
     // Stream truncated preview for Deflate/Zstd to avoid allocating huge buffers.
     let mut out = Vec::with_capacity(max_bytes.min(entry.uncompressed_size as usize));
     match codec_id {
         CodecId::Deflate => {
-            let dec = flate2::bufread::DeflateDecoder::new(comp_bytes.as_slice());
+            let dec = flate2::bufread::DeflateDecoder::new(comp_slice);
             dec.take(max_bytes as u64).read_to_end(&mut out)?;
         }
         CodecId::Zstd => {
-            let dec = zstd::stream::Decoder::new(comp_bytes.as_slice())
+            let dec = zstd::stream::Decoder::new(comp_slice)
                 .map_err(|e| FastArcError::CodecError(format!("zstd preview error: {e}")))?;
             dec.take(max_bytes as u64).read_to_end(&mut out)?;
         }
         _ => {
             let mut full = codec::decompress_block(
                 codec_id,
-                &comp_bytes,
+                comp_slice,
                 usize::try_from(entry.uncompressed_size).ok(),
                 None,
             )?;

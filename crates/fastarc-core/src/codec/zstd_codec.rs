@@ -1,6 +1,14 @@
+use std::cell::RefCell;
 use std::io::{Read, Write};
 
 use crate::error::{FastArcError, Result};
+
+thread_local! {
+    static ZSTD_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
+        const { RefCell::new(None) };
+    static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
 
 /// Compress a byte slice with Zstd (supports multi-threading for large inputs and optional dict).
 pub fn compress_bytes(
@@ -31,8 +39,22 @@ pub fn compress_bytes(
         return Ok(out);
     }
 
-    zstd::bulk::compress(data, lvl)
-        .map_err(|e| FastArcError::CodecError(format!("zstd compress error: {e}")))
+    ZSTD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if !matches!(slot.as_ref(), Some((cached_lvl, _)) if *cached_lvl == lvl) {
+            let encoder = zstd::bulk::Compressor::new(lvl)
+                .map_err(|e| FastArcError::CodecError(format!("zstd encoder init error: {e}")))?;
+            *slot = Some((lvl, encoder));
+        }
+        match slot.as_mut() {
+            Some((_, encoder)) => encoder
+                .compress(data)
+                .map_err(|e| FastArcError::CodecError(format!("zstd compress error: {e}"))),
+            None => Err(FastArcError::CodecError(
+                "zstd cached encoder missing".to_owned(),
+            )),
+        }
+    })
 }
 
 /// Decompress a Zstd frame into bytes (with optional exact capacity & dictionary).
@@ -50,11 +72,23 @@ pub fn decompress_bytes(
     }
 
     if let Some(expected) = expected_len {
-        let mut dec = zstd::bulk::Decompressor::new()
-            .map_err(|e| FastArcError::CodecError(format!("zstd decoder init error: {e}")))?;
-        return dec
-            .decompress(compressed, expected)
-            .map_err(|e| FastArcError::CodecError(format!("zstd decompress error: {e}")));
+        return ZSTD_DECOMPRESSOR.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                let dec = zstd::bulk::Decompressor::new().map_err(|e| {
+                    FastArcError::CodecError(format!("zstd decoder init error: {e}"))
+                })?;
+                *slot = Some(dec);
+            }
+            match slot.as_mut() {
+                Some(dec) => dec
+                    .decompress(compressed, expected)
+                    .map_err(|e| FastArcError::CodecError(format!("zstd decompress error: {e}"))),
+                None => Err(FastArcError::CodecError(
+                    "zstd cached decoder missing".to_owned(),
+                )),
+            }
+        });
     }
 
     let mut out = Vec::new();
@@ -106,4 +140,20 @@ pub fn train_zstd_dict(samples: &[Vec<u8>], max_dict_size: usize) -> Result<Vec<
     let slices: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
     zstd::dict::from_samples(&slices, max_dict_size.max(1024))
         .map_err(|e| FastArcError::CodecError(format!("zstd dict train error: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_local_codec_reuse_and_level_switch() -> Result<()> {
+        let data = b"zstd cached compressor and decompressor test data ".repeat(128);
+        for level in [1, 3, 1, 5] {
+            let compressed = compress_bytes(&data, level, 1, None)?;
+            let decompressed = decompress_bytes(&compressed, Some(data.len()), None)?;
+            assert_eq!(decompressed, data);
+        }
+        Ok(())
+    }
 }

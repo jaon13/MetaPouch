@@ -19,11 +19,12 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use crate::codec;
-use crate::crypto::{self, MPCH_CRYPTO_HEADER_LEN, MpchCryptoParams, MpchKeys};
+use crate::crypto::{self, MPCH_CRYPTO_HEADER_LEN, MpchAead, MpchCryptoParams, MpchKeys};
 use crate::error::{FastArcError, Result};
 use crate::io_util::{
-    DirCache, PositionalRead, build_filter_set, collect_inputs, matches_filter,
-    sanitize_archive_path, set_handle_mtime, write_file_with_mtime,
+    DirCache, PositionalRead, adaptive_small_file_threads, build_filter_set, collect_inputs,
+    is_likely_incompressible, matches_filter, run_in_pool, sanitize_archive_path, set_handle_mtime,
+    write_file_with_mtime,
 };
 use crate::types::{
     ArchiveInfo, CancelToken, CipherId, CodecId, CompressOptions, DecryptCredentials, EntryMeta,
@@ -38,13 +39,17 @@ pub const MPCH_FOOTER_SIZE: usize = 64;
 pub const FLAG_ALIGN_4K: u32 = 1 << 0;
 pub const FLAG_ENCRYPTED: u32 = 1 << 1;
 pub const FLAG_KEYFILE_USED: u32 = 1 << 2;
+pub const FLAG_RAW_LZ4: u32 = 1 << 3;
 
 const HEADER_BLAKE3_OFFSET: usize = 88;
 const CRYPTO_HEADER_OFFSET: usize = 120;
 const HEADER_HASH_END: usize = 256;
 const SOLID_FILE_THRESHOLD: u64 = 512 * 1024;
+const SMALL_INCOMPRESSIBLE_THRESHOLD: u64 = 64 * 1024;
 const WRITE_BUF_SIZE: usize = 1024 * 1024;
+const MULTI_SPAN_WRITE_BUF_SIZE: usize = 512 * 1024;
 const MAX_TOC_RAW_LEN: usize = 256 * 1024 * 1024;
+const ZERO_PAD: [u8; 4096] = [0u8; 4096];
 
 #[derive(Debug, Clone)]
 struct BlockDesc {
@@ -92,13 +97,127 @@ struct MpchToc {
 
 struct RawBlockJob {
     data: Vec<u8>,
+    skip_compress: bool,
 }
 
-type CompressedBlock = (Vec<u8>, CodecId, u64, [u8; 32]);
-type MpchCryptoContext = (MpchCryptoParams, MpchKeys);
+type CompressedBlock = (u32, Vec<u8>, CodecId, u64, [u8; 32]);
+
+struct MpchCryptoContext {
+    params: MpchCryptoParams,
+    keys: MpchKeys,
+    block_aead: MpchAead,
+}
+
+struct BatchEncodeCfg<'a> {
+    threads: usize,
+    requested_codec: CodecId,
+    level: Option<i32>,
+    zstd_dict: Option<&'a [u8]>,
+    align_4k: bool,
+    total_in_est: u64,
+    crypto_ctx: Option<&'a MpchCryptoContext>,
+    progress: &'a dyn ProgressSink,
+    cancel: &'a CancelToken,
+}
+
+fn flush_compress_batch(
+    batch: &mut Vec<(u32, RawBlockJob)>,
+    cfg: &BatchEncodeCfg<'_>,
+    writer: &mut BufWriter<File>,
+    cursor: &mut u64,
+    block_descs: &mut Vec<BlockDesc>,
+    done_blocks: &AtomicU64,
+    bytes_done: &AtomicU64,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let jobs = std::mem::take(batch);
+    let compressed_blocks: Vec<CompressedBlock> = run_in_pool(cfg.threads, || {
+        jobs.into_par_iter()
+            .map(|(block_idx, job)| -> Result<CompressedBlock> {
+                if cfg.cancel.is_cancelled() {
+                    return Err(FastArcError::Cancelled);
+                }
+                let raw_len = job.data.len() as u64;
+                let digest = *blake3::hash(&job.data).as_bytes();
+                let (mut payload, used_codec) =
+                    if job.skip_compress || cfg.requested_codec == CodecId::Store {
+                        (job.data, CodecId::Store)
+                    } else {
+                        let comp = if cfg.requested_codec == CodecId::Lz4 {
+                            codec::lz4_codec::compress_raw_block(&job.data)
+                        } else {
+                            codec::compress_block(
+                                cfg.requested_codec,
+                                &job.data,
+                                cfg.level,
+                                1,
+                                cfg.zstd_dict,
+                            )?
+                        };
+                        if comp.len() < job.data.len() {
+                            (comp, cfg.requested_codec)
+                        } else {
+                            (job.data, CodecId::Store)
+                        }
+                    };
+                if let Some(ctx) = cfg.crypto_ctx {
+                    let aad = block_idx.to_le_bytes();
+                    payload = ctx.block_aead.encrypt(
+                        &ctx.params.nonce_prefix,
+                        crypto::MPCH_DOMAIN_BLOCK,
+                        block_idx as u64,
+                        &aad,
+                        &payload,
+                    )?;
+                }
+                let bd = bytes_done.fetch_add(raw_len, Ordering::Relaxed) + raw_len;
+                let b = done_blocks.fetch_add(1, Ordering::Relaxed) + 1;
+                if b.is_multiple_of(16) {
+                    cfg.progress.on_progress(&ProgressEvent {
+                        files_done: b,
+                        files_total: None,
+                        bytes_done: bd,
+                        bytes_total: Some(cfg.total_in_est),
+                        current_entry: format!("block #{b}"),
+                    });
+                }
+                Ok((block_idx, payload, used_codec, raw_len, digest))
+            })
+            .collect::<Result<Vec<CompressedBlock>>>()
+    })??;
+
+    for (block_idx, payload, used_codec, raw_len, digest) in compressed_blocks {
+        if block_idx as usize != block_descs.len() {
+            return Err(FastArcError::InvalidArchive(format!(
+                "MPCH internal block index mismatch: expected {}, got {block_idx}",
+                block_descs.len()
+            )));
+        }
+        if cfg.align_4k {
+            let pad = align_padding(*cursor, 4096);
+            if pad > 0 {
+                writer.write_all(&ZERO_PAD[..pad])?;
+                *cursor += pad as u64;
+            }
+        }
+        let comp_len = payload.len() as u64;
+        writer.write_all(&payload)?;
+        block_descs.push(BlockDesc {
+            offset: *cursor,
+            compressed_len: comp_len,
+            uncompressed_len: raw_len,
+            codec: used_codec,
+            blake3: digest,
+        });
+        *cursor += comp_len;
+    }
+    Ok(())
+}
 
 /// Compress inputs into a `.mpch` container with adaptive solid bundling for tiny files,
-/// 2 MiB parallel chunking for large files, and optional AEAD encryption.
+/// bounded-RAM streaming parallel chunking for large files, and optional AEAD encryption.
 pub fn compress_mpch(
     inputs: &[PathBuf],
     output: &Path,
@@ -113,15 +232,17 @@ pub fn compress_mpch(
     let chunk_size = opts.resolved_chunk_size();
     let align_4k = opts.align_4k;
     let mut flags = if align_4k { FLAG_ALIGN_4K } else { 0 };
-    if let Some((params, _)) = crypto_ctx.as_ref() {
+    if requested_codec == CodecId::Lz4 {
+        flags |= FLAG_RAW_LZ4;
+    }
+    if let Some(ctx) = crypto_ctx.as_ref() {
         flags |= FLAG_ENCRYPTED;
-        if params.keyfile_used {
+        if ctx.params.keyfile_used {
             flags |= FLAG_KEYFILE_USED;
         }
     }
     let threads = opts.resolved_threads();
-    let level = opts.level;
-    let zstd_dict = opts.zstd_dict.as_deref();
+    let total_in_est: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
 
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
@@ -129,12 +250,48 @@ pub fn compress_mpch(
         fs::create_dir_all(parent)?;
     }
 
-    // Build block packing plan: group small files into solid blocks; chunk large files.
-    let mut raw_blocks: Vec<RawBlockJob> = Vec::new();
+    // Write 4KB placeholder header upfront so blocks can stream out in bounded batches.
+    let mut writer = BufWriter::with_capacity(WRITE_BUF_SIZE, File::create(output)?);
+    writer.write_all(&ZERO_PAD)?;
+    let mut cursor = MPCH_HEADER_SIZE as u64;
+
+    let batch_limit = (threads * 2).clamp(8, 32);
+    let mut batch: Vec<(u32, RawBlockJob)> = Vec::with_capacity(batch_limit);
+    let mut block_descs: Vec<BlockDesc> = Vec::new();
+    let mut next_block_idx = 0u32;
     let mut entries: Vec<MpchEntry> = Vec::with_capacity(items.len());
     let mut current_solid: Vec<u8> = Vec::new();
     let mut current_solid_idx: Option<u32> = None;
     let mut total_in = 0u64;
+    let done_blocks = AtomicU64::new(0);
+    let bytes_done = AtomicU64::new(0);
+    let cfg = BatchEncodeCfg {
+        threads,
+        requested_codec,
+        level: opts.level,
+        zstd_dict: opts.zstd_dict.as_deref(),
+        align_4k,
+        total_in_est,
+        crypto_ctx: crypto_ctx.as_ref(),
+        progress,
+        cancel,
+    };
+
+    let flush_solid = |current_solid: &mut Vec<u8>,
+                       current_solid_idx: &mut Option<u32>,
+                       batch: &mut Vec<(u32, RawBlockJob)>| {
+        if let Some(solid_idx) = current_solid_idx.take()
+            && !current_solid.is_empty()
+        {
+            batch.push((
+                solid_idx,
+                RawBlockJob {
+                    data: std::mem::take(current_solid),
+                    skip_compress: false,
+                },
+            ));
+        }
+    };
 
     for item in &items {
         if cancel.is_cancelled() {
@@ -148,6 +305,86 @@ pub fn compress_mpch(
                 modified_unix_secs: item.modified_unix_secs,
                 blake3: [0u8; 32],
                 spans: Vec::new(),
+            });
+            continue;
+        }
+
+        if item.size >= SOLID_FILE_THRESHOLD {
+            flush_solid(&mut current_solid, &mut current_solid_idx, &mut batch);
+            if batch.len() >= batch_limit {
+                flush_compress_batch(
+                    &mut batch,
+                    &cfg,
+                    &mut writer,
+                    &mut cursor,
+                    &mut block_descs,
+                    &done_blocks,
+                    &bytes_done,
+                )?;
+            }
+
+            let mut file = File::open(&item.abs_path)?;
+            let mut spans = Vec::new();
+            let mut file_bytes = 0u64;
+            let mut first_chunk = true;
+            let mut file_skip = false;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(FastArcError::Cancelled);
+                }
+                let remaining = item.size.saturating_sub(file_bytes);
+                let mut buf = Vec::with_capacity(chunk_size.min(remaining as usize));
+                let n = Read::by_ref(&mut file)
+                    .take(chunk_size as u64)
+                    .read_to_end(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                file_bytes += n as u64;
+                total_in += n as u64;
+                if first_chunk {
+                    first_chunk = false;
+                    file_skip =
+                        opts.skip_incompressible && is_likely_incompressible(&item.abs_path, &buf);
+                }
+                let b_idx = next_block_idx;
+                next_block_idx += 1;
+                batch.push((
+                    b_idx,
+                    RawBlockJob {
+                        data: buf,
+                        skip_compress: file_skip,
+                    },
+                ));
+                spans.push(EntrySpan {
+                    block_idx: b_idx,
+                    offset_in_block: 0,
+                    len: n as u64,
+                });
+                if batch.len() >= batch_limit {
+                    flush_compress_batch(
+                        &mut batch,
+                        &cfg,
+                        &mut writer,
+                        &mut cursor,
+                        &mut block_descs,
+                        &done_blocks,
+                        &bytes_done,
+                    )?;
+                }
+            }
+            let entry_blake3 = if file_bytes == 0 {
+                *blake3::hash(&[]).as_bytes()
+            } else {
+                [0u8; 32]
+            };
+            entries.push(MpchEntry {
+                path: item.entry_name.clone(),
+                is_dir: false,
+                uncompressed_size: file_bytes,
+                modified_unix_secs: item.modified_unix_secs,
+                blake3: entry_blake3,
+                spans,
             });
             continue;
         }
@@ -169,19 +406,32 @@ pub fn compress_mpch(
             continue;
         }
 
-        if file_len < SOLID_FILE_THRESHOLD {
+        let skip_small = opts.skip_incompressible
+            && file_len >= SMALL_INCOMPRESSIBLE_THRESHOLD
+            && is_likely_incompressible(&item.abs_path, &data);
+
+        if file_len < SOLID_FILE_THRESHOLD && !skip_small {
             // Solid-packed tiny files skip per-file hashing on the main thread;
             // the enclosing block's BLAKE3 digest protects all bundled slices.
             if current_solid_idx.is_some() && current_solid.len() + data.len() > chunk_size {
-                raw_blocks.push(RawBlockJob {
-                    data: std::mem::take(&mut current_solid),
-                });
-                current_solid_idx = None;
+                flush_solid(&mut current_solid, &mut current_solid_idx, &mut batch);
+                if batch.len() >= batch_limit {
+                    flush_compress_batch(
+                        &mut batch,
+                        &cfg,
+                        &mut writer,
+                        &mut cursor,
+                        &mut block_descs,
+                        &done_blocks,
+                        &bytes_done,
+                    )?;
+                }
             }
             let b_idx = match current_solid_idx {
                 Some(idx) => idx,
                 None => {
-                    let idx = raw_blocks.len() as u32;
+                    let idx = next_block_idx;
+                    next_block_idx += 1;
                     current_solid_idx = Some(idx);
                     idx
                 }
@@ -200,25 +450,73 @@ pub fn compress_mpch(
                     len: file_len,
                 }],
             });
-        } else {
-            // Flush any pending solid block to keep block indices contiguous.
-            if current_solid_idx.is_some() {
-                raw_blocks.push(RawBlockJob {
-                    data: std::mem::take(&mut current_solid),
-                });
-                current_solid_idx = None;
+        } else if skip_small {
+            // Standalone incompressible small file so it does not pollute compressible solid blocks.
+            flush_solid(&mut current_solid, &mut current_solid_idx, &mut batch);
+            let b_idx = next_block_idx;
+            next_block_idx += 1;
+            batch.push((
+                b_idx,
+                RawBlockJob {
+                    data,
+                    skip_compress: true,
+                },
+            ));
+            entries.push(MpchEntry {
+                path: item.entry_name.clone(),
+                is_dir: false,
+                uncompressed_size: file_len,
+                modified_unix_secs: item.modified_unix_secs,
+                blake3: [0u8; 32],
+                spans: vec![EntrySpan {
+                    block_idx: b_idx,
+                    offset_in_block: 0,
+                    len: file_len,
+                }],
+            });
+            if batch.len() >= batch_limit {
+                flush_compress_batch(
+                    &mut batch,
+                    &cfg,
+                    &mut writer,
+                    &mut cursor,
+                    &mut block_descs,
+                    &done_blocks,
+                    &bytes_done,
+                )?;
             }
+        } else {
+            // Defensive fallback if a file grew past SOLID_FILE_THRESHOLD after collect_inputs.
+            flush_solid(&mut current_solid, &mut current_solid_idx, &mut batch);
+            let file_skip =
+                opts.skip_incompressible && is_likely_incompressible(&item.abs_path, &data);
             let mut spans = Vec::new();
             for chunk in data.chunks(chunk_size) {
-                let b_idx = raw_blocks.len() as u32;
-                raw_blocks.push(RawBlockJob {
-                    data: chunk.to_vec(),
-                });
+                let b_idx = next_block_idx;
+                next_block_idx += 1;
+                batch.push((
+                    b_idx,
+                    RawBlockJob {
+                        data: chunk.to_vec(),
+                        skip_compress: file_skip,
+                    },
+                ));
                 spans.push(EntrySpan {
                     block_idx: b_idx,
                     offset_in_block: 0,
                     len: chunk.len() as u64,
                 });
+                if batch.len() >= batch_limit {
+                    flush_compress_batch(
+                        &mut batch,
+                        &cfg,
+                        &mut writer,
+                        &mut cursor,
+                        &mut block_descs,
+                        &done_blocks,
+                        &bytes_done,
+                    )?;
+                }
             }
             entries.push(MpchEntry {
                 path: item.entry_name.clone(),
@@ -230,104 +528,33 @@ pub fn compress_mpch(
             });
         }
     }
-    if current_solid_idx.is_some() && !current_solid.is_empty() {
-        raw_blocks.push(RawBlockJob {
-            data: current_solid,
+
+    flush_solid(&mut current_solid, &mut current_solid_idx, &mut batch);
+    flush_compress_batch(
+        &mut batch,
+        &cfg,
+        &mut writer,
+        &mut cursor,
+        &mut block_descs,
+        &done_blocks,
+        &bytes_done,
+    )?;
+
+    let total_blocks = block_descs.len() as u64;
+    if total_blocks > 0 {
+        progress.on_progress(&ProgressEvent {
+            files_done: total_blocks,
+            files_total: Some(total_blocks),
+            bytes_done: total_in,
+            bytes_total: Some(total_in),
+            current_entry: format!("block #{total_blocks}"),
         });
-    }
-
-    // Compress (and optionally AEAD-encrypt) all blocks in parallel across CPU cores.
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|e| FastArcError::CodecError(format!("rayon pool error: {e}")))?;
-
-    let done_blocks = AtomicU64::new(0);
-    let bytes_done = AtomicU64::new(0);
-    let total_blocks = raw_blocks.len() as u64;
-    let crypto_ref = crypto_ctx.as_ref();
-    let compressed_blocks: Result<Vec<CompressedBlock>> = pool.install(|| {
-        raw_blocks
-            .into_par_iter()
-            .enumerate()
-            .map(|(block_idx, job)| {
-                if cancel.is_cancelled() {
-                    return Err(FastArcError::Cancelled);
-                }
-                let raw_len = job.data.len() as u64;
-                let digest = *blake3::hash(&job.data).as_bytes();
-                let (mut payload, used_codec) = if requested_codec == CodecId::Store {
-                    (job.data, CodecId::Store)
-                } else {
-                    let comp =
-                        codec::compress_block(requested_codec, &job.data, level, 1, zstd_dict)?;
-                    if comp.len() < job.data.len() {
-                        (comp, requested_codec)
-                    } else {
-                        (job.data, CodecId::Store)
-                    }
-                };
-                if let Some((params, keys)) = crypto_ref {
-                    let aad = (block_idx as u32).to_le_bytes();
-                    payload = crypto::encrypt_mpch_aead(
-                        params.cipher,
-                        &keys.block_key,
-                        &params.nonce_prefix,
-                        crypto::MPCH_DOMAIN_BLOCK,
-                        block_idx as u64,
-                        &aad,
-                        &payload,
-                    )?;
-                }
-                let bd = bytes_done.fetch_add(raw_len, Ordering::Relaxed) + raw_len;
-                let b = done_blocks.fetch_add(1, Ordering::Relaxed) + 1;
-                if b.is_multiple_of(16) || b == total_blocks {
-                    progress.on_progress(&ProgressEvent {
-                        files_done: b,
-                        files_total: Some(total_blocks),
-                        bytes_done: bd,
-                        bytes_total: Some(total_in),
-                        current_entry: format!("block #{b}"),
-                    });
-                }
-                Ok((payload, used_codec, raw_len, digest))
-            })
-            .collect()
-    });
-    let compressed_blocks = compressed_blocks?;
-
-    // Emit 4KB placeholder header, aligned blocks, Zstd-compressed (optionally encrypted) TOC,
-    // EOF footer, then patch final header at offset 0.
-    let mut writer = BufWriter::with_capacity(WRITE_BUF_SIZE, File::create(output)?);
-    let empty_hdr = vec![0u8; MPCH_HEADER_SIZE];
-    writer.write_all(&empty_hdr)?;
-    let mut cursor = MPCH_HEADER_SIZE as u64;
-
-    let mut block_descs = Vec::with_capacity(compressed_blocks.len());
-    for (payload, used_codec, raw_len, digest) in compressed_blocks {
-        if align_4k {
-            let pad = align_padding(cursor, 4096);
-            if pad > 0 {
-                writer.write_all(&vec![0u8; pad])?;
-                cursor += pad as u64;
-            }
-        }
-        let comp_len = payload.len() as u64;
-        writer.write_all(&payload)?;
-        block_descs.push(BlockDesc {
-            offset: cursor,
-            compressed_len: comp_len,
-            uncompressed_len: raw_len,
-            codec: used_codec,
-            blake3: digest,
-        });
-        cursor += comp_len;
     }
 
     if align_4k {
         let pad = align_padding(cursor, 4096);
         if pad > 0 {
-            writer.write_all(&vec![0u8; pad])?;
+            writer.write_all(&ZERO_PAD[..pad])?;
             cursor += pad as u64;
         }
     }
@@ -354,21 +581,21 @@ pub fn compress_mpch(
     hdr[40..48].copy_from_slice(&(expected_toc_stored_len as u64).to_le_bytes());
     hdr[48..56].copy_from_slice(&(toc_raw.len() as u64).to_le_bytes());
     hdr[56..88].copy_from_slice(&toc_blake3);
-    if let Some((params, _)) = crypto_ctx.as_ref() {
+    if let Some(ctx) = crypto_ctx.as_ref() {
         write_crypto_header(
             &mut hdr[CRYPTO_HEADER_OFFSET..CRYPTO_HEADER_OFFSET + MPCH_CRYPTO_HEADER_LEN],
-            params,
+            &ctx.params,
         );
     }
     let header_blake3 = compute_header_blake3(&hdr);
     hdr[HEADER_BLAKE3_OFFSET..CRYPTO_HEADER_OFFSET].copy_from_slice(&header_blake3);
 
-    let toc_stored = if let Some((params, keys)) = crypto_ctx.as_ref() {
+    let toc_stored = if let Some(ctx) = crypto_ctx.as_ref() {
         let toc_aad = build_toc_aad(toc_offset, &header_blake3);
         crypto::encrypt_mpch_aead(
-            params.cipher,
-            &keys.toc_key,
-            &params.nonce_prefix,
+            ctx.params.cipher,
+            &ctx.keys.toc_key,
+            &ctx.params.nonce_prefix,
             crypto::MPCH_DOMAIN_TOC,
             0,
             &toc_aad,
@@ -557,10 +784,6 @@ pub fn extract_mpch(
     }
 
     let threads = opts.resolved_threads();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|e| FastArcError::CodecError(format!("rayon pool error: {e}")))?;
 
     // Map each needed block -> list of (entry_index, span) so each block is read/decompressed ONCE.
     let mut block_targets: HashMap<u32, Vec<(usize, &EntrySpan)>> = HashMap::new();
@@ -577,10 +800,12 @@ pub fn extract_mpch(
     }
 
     // Fast path for single-span entries: decode block & write all contained files in parallel.
-    let mut multi_span_entries: HashSet<usize> = HashSet::new();
+    let mut multi_span_set: HashSet<usize> = HashSet::new();
+    let mut multi_span_vec: Vec<usize> = Vec::new();
     for (e_idx, (entry, _)) in selected.iter().enumerate() {
         if entry.spans.len() > 1 {
-            multi_span_entries.insert(e_idx);
+            multi_span_set.insert(e_idx);
+            multi_span_vec.push(e_idx);
         }
     }
 
@@ -588,13 +813,22 @@ pub fn extract_mpch(
         .iter()
         .copied()
         .filter(|b| {
-            block_targets.get(b).is_some_and(|targets| {
-                targets
-                    .iter()
-                    .all(|(ei, _)| !multi_span_entries.contains(ei))
-            })
+            block_targets
+                .get(b)
+                .is_some_and(|targets| targets.iter().all(|(ei, _)| !multi_span_set.contains(ei)))
         })
         .collect();
+
+    let mut single_file_count = 0usize;
+    let mut single_bytes = 0u64;
+    for &b_idx in &single_block_ids {
+        if let Some(targets) = block_targets.get(&b_idx) {
+            for &(_, sp) in targets {
+                single_file_count += 1;
+                single_bytes += sp.len;
+            }
+        }
+    }
 
     let files_done = AtomicU64::new(0);
     let bytes_out = AtomicU64::new(0);
@@ -602,40 +836,44 @@ pub fn extract_mpch(
     let overwrite = opts.overwrite;
     let crypto_ref = crypto_ctx.as_ref();
 
-    pool.install(|| {
-        single_block_ids
-            .par_iter()
-            .try_for_each(|&b_idx| -> Result<()> {
-                if cancel.is_cancelled() {
-                    return Err(FastArcError::Cancelled);
-                }
-                let block = toc.blocks.get(b_idx as usize).ok_or_else(|| {
-                    FastArcError::InvalidArchive("invalid MPCH block index".to_owned())
-                })?;
-                let raw_block = read_and_decode_block(
-                    &reader,
-                    block,
-                    verify,
-                    b_idx,
-                    crypto_ref,
-                    &archive_label,
-                )?;
-                if let Some(targets) = block_targets.get(&b_idx) {
-                    for &(e_idx, sp) in targets {
-                        let (entry, rel) = &selected[e_idx];
-                        let slice = slice_block(&raw_block, sp)?;
-                        let dest = out_dir.join(rel);
-                        if !overwrite && dest.exists() {
-                            continue;
-                        }
-                        write_file_with_mtime(&dest, slice, Some(entry.modified_unix_secs))?;
-                        bytes_out.fetch_add(sp.len, Ordering::Relaxed);
-                        files_done.fetch_add(1, Ordering::Relaxed);
+    if !single_block_ids.is_empty() {
+        let small_threads = adaptive_small_file_threads(threads, single_file_count, single_bytes);
+        run_in_pool(small_threads, || {
+            single_block_ids
+                .par_iter()
+                .try_for_each(|&b_idx| -> Result<()> {
+                    if cancel.is_cancelled() {
+                        return Err(FastArcError::Cancelled);
                     }
-                }
-                Ok(())
-            })
-    })?;
+                    let block = toc.blocks.get(b_idx as usize).ok_or_else(|| {
+                        FastArcError::InvalidArchive("invalid MPCH block index".to_owned())
+                    })?;
+                    let raw_block = read_and_decode_block(
+                        &reader,
+                        block,
+                        toc.flags,
+                        verify,
+                        b_idx,
+                        crypto_ref,
+                        &archive_label,
+                    )?;
+                    if let Some(targets) = block_targets.get(&b_idx) {
+                        for &(e_idx, sp) in targets {
+                            let (entry, rel) = &selected[e_idx];
+                            let slice = slice_block(&raw_block, sp)?;
+                            let dest = out_dir.join(rel);
+                            if !overwrite && dest.exists() {
+                                continue;
+                            }
+                            write_file_with_mtime(&dest, slice, Some(entry.modified_unix_secs))?;
+                            bytes_out.fetch_add(sp.len, Ordering::Relaxed);
+                            files_done.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(())
+                })
+        })??;
+    }
 
     // Extract zero-byte files.
     for (entry, rel) in &selected {
@@ -649,45 +887,14 @@ pub fn extract_mpch(
         }
     }
 
-    // Extract multi-span (large) files: decode all their chunks in parallel, then write sequentially.
-    for e_idx in multi_span_entries {
-        if cancel.is_cancelled() {
-            return Err(FastArcError::Cancelled);
-        }
-        let (entry, rel) = &selected[e_idx];
-        let dest = out_dir.join(rel);
-        if !overwrite && dest.exists() {
-            continue;
-        }
-        let chunks: Result<Vec<Vec<u8>>> = pool.install(|| {
-            entry
-                .spans
-                .par_iter()
-                .map(|sp| {
-                    let block = toc.blocks.get(sp.block_idx as usize).ok_or_else(|| {
-                        FastArcError::InvalidArchive("invalid MPCH block index".to_owned())
-                    })?;
-                    let raw = read_and_decode_block(
-                        &reader,
-                        block,
-                        verify,
-                        sp.block_idx,
-                        crypto_ref,
-                        &archive_label,
-                    )?;
-                    Ok(slice_block(&raw, sp)?.to_vec())
-                })
-                .collect()
-        });
-        let mut f = BufWriter::with_capacity(WRITE_BUF_SIZE, File::create(&dest)?);
-        let check_entry_hash = verify && entry.blake3 != [0u8; 32];
-        let mut hasher = blake3::Hasher::new();
-        for ch in chunks? {
-            if check_entry_hash {
-                hasher.update(&ch);
-            }
-            f.write_all(&ch)?;
-        }
+    // Extract multi-span (large) files: parallel across files when >= 2, bounded parallel batches
+    // within a single large file otherwise.
+    let finish_entry = |f: BufWriter<File>,
+                        entry: &MpchEntry,
+                        check_entry_hash: bool,
+                        hasher: blake3::Hasher|
+     -> Result<()> {
+        let mut f = f;
         f.flush()?;
         if check_entry_hash {
             let digest = hasher.finalize();
@@ -711,6 +918,108 @@ pub fn extract_mpch(
             bytes_total: None,
             current_entry: entry.path.clone(),
         });
+        Ok(())
+    };
+
+    let file_parallel_threshold = (threads / 2).max(2);
+    if multi_span_vec.len() >= file_parallel_threshold {
+        run_in_pool(threads, || {
+            multi_span_vec
+                .par_iter()
+                .try_for_each(|&e_idx| -> Result<()> {
+                    if cancel.is_cancelled() {
+                        return Err(FastArcError::Cancelled);
+                    }
+                    let (entry, rel) = &selected[e_idx];
+                    let dest = out_dir.join(rel);
+                    if !overwrite && dest.exists() {
+                        return Ok(());
+                    }
+                    let mut f =
+                        BufWriter::with_capacity(MULTI_SPAN_WRITE_BUF_SIZE, File::create(&dest)?);
+                    let check_entry_hash = verify && entry.blake3 != [0u8; 32];
+                    let mut hasher = blake3::Hasher::new();
+                    for sp in &entry.spans {
+                        if cancel.is_cancelled() {
+                            return Err(FastArcError::Cancelled);
+                        }
+                        let block = toc.blocks.get(sp.block_idx as usize).ok_or_else(|| {
+                            FastArcError::InvalidArchive("invalid MPCH block index".to_owned())
+                        })?;
+                        let raw = read_and_decode_block(
+                            &reader,
+                            block,
+                            toc.flags,
+                            verify,
+                            sp.block_idx,
+                            crypto_ref,
+                            &archive_label,
+                        )?;
+                        let slice = slice_block(&raw, sp)?;
+                        if check_entry_hash {
+                            hasher.update(slice);
+                        }
+                        f.write_all(slice)?;
+                    }
+                    finish_entry(f, entry, check_entry_hash, hasher)
+                })
+        })??;
+    } else {
+        let span_batch = threads.clamp(2, 16);
+        for &e_idx in &multi_span_vec {
+            if cancel.is_cancelled() {
+                return Err(FastArcError::Cancelled);
+            }
+            let (entry, rel) = &selected[e_idx];
+            let dest = out_dir.join(rel);
+            if overwrite || !dest.exists() {
+                let mut f = BufWriter::with_capacity(WRITE_BUF_SIZE, File::create(&dest)?);
+                let check_entry_hash = verify && entry.blake3 != [0u8; 32];
+                let mut hasher = blake3::Hasher::new();
+                for span_chunk in entry.spans.chunks(span_batch) {
+                    if cancel.is_cancelled() {
+                        return Err(FastArcError::Cancelled);
+                    }
+                    let chunks: Vec<Vec<u8>> = run_in_pool(threads, || {
+                        span_chunk
+                            .par_iter()
+                            .map(|sp| -> Result<Vec<u8>> {
+                                if cancel.is_cancelled() {
+                                    return Err(FastArcError::Cancelled);
+                                }
+                                let block =
+                                    toc.blocks.get(sp.block_idx as usize).ok_or_else(|| {
+                                        FastArcError::InvalidArchive(
+                                            "invalid MPCH block index".to_owned(),
+                                        )
+                                    })?;
+                                let raw = read_and_decode_block(
+                                    &reader,
+                                    block,
+                                    toc.flags,
+                                    verify,
+                                    sp.block_idx,
+                                    crypto_ref,
+                                    &archive_label,
+                                )?;
+                                if sp.offset_in_block == 0 && sp.len == raw.len() as u64 {
+                                    Ok(raw)
+                                } else {
+                                    Ok(slice_block(&raw, sp)?.to_vec())
+                                }
+                            })
+                            .collect::<Result<Vec<Vec<u8>>>>()
+                    })??;
+                    for ch in chunks {
+                        if check_entry_hash {
+                            hasher.update(&ch);
+                        }
+                        f.write_all(&ch)?;
+                    }
+                }
+                finish_entry(f, entry, check_entry_hash, hasher)?;
+            }
+        }
     }
 
     Ok(OperationStats::finish(
@@ -740,12 +1049,7 @@ pub fn test_mpch(
     let done_acc = AtomicU64::new(0);
     let crypto_ref = crypto_ctx.as_ref();
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .build()
-        .map_err(|e| FastArcError::CodecError(format!("rayon pool error: {e}")))?;
-
-    pool.install(|| {
+    run_in_pool(threads.max(1), || {
         toc.blocks
             .par_iter()
             .enumerate()
@@ -756,6 +1060,7 @@ pub fn test_mpch(
                 let raw = read_and_decode_block(
                     &reader,
                     block,
+                    toc.flags,
                     true,
                     idx as u32,
                     crypto_ref,
@@ -774,7 +1079,7 @@ pub fn test_mpch(
                 }
                 Ok(())
             })
-    })?;
+    })??;
 
     Ok(OperationStats::finish(
         FormatId::Mpch,
@@ -817,6 +1122,7 @@ pub fn read_mpch_entry_preview(
         let raw_block = read_and_decode_block(
             &reader,
             block,
+            toc.flags,
             false,
             sp.block_idx,
             crypto_ref,
@@ -864,12 +1170,18 @@ fn prepare_encrypt_context(opts: &CompressOptions) -> Result<Option<MpchCryptoCo
         keyfile: enc.keyfile.clone(),
     };
     let keys = crypto::derive_mpch_keys(&creds, &params)?;
-    Ok(Some((params, keys)))
+    let block_aead = MpchAead::new(params.cipher, &keys.block_key)?;
+    Ok(Some(MpchCryptoContext {
+        params,
+        keys,
+        block_aead,
+    }))
 }
 
 fn read_and_decode_block(
     reader: &PositionalRead,
     block: &BlockDesc,
+    flags: u32,
     verify: bool,
     idx: u32,
     crypto_ctx: Option<&MpchCryptoContext>,
@@ -878,12 +1190,10 @@ fn read_and_decode_block(
     let stored_len = usize::try_from(block.compressed_len)
         .map_err(|_| FastArcError::InvalidArchive(format!("mpch block {idx} length overflow")))?;
     let stored = reader.read_vec_at(block.offset, stored_len)?;
-    let comp = if let Some((params, keys)) = crypto_ctx {
+    let comp = if let Some(ctx) = crypto_ctx {
         let aad = idx.to_le_bytes();
-        crypto::decrypt_mpch_aead(
-            params.cipher,
-            &keys.block_key,
-            &params.nonce_prefix,
+        ctx.block_aead.decrypt(
+            &ctx.params.nonce_prefix,
             crypto::MPCH_DOMAIN_BLOCK,
             idx as u64,
             &aad,
@@ -897,6 +1207,8 @@ fn read_and_decode_block(
         .map_err(|_| FastArcError::InvalidArchive(format!("mpch block {idx} size overflow")))?;
     let raw = if block.codec == CodecId::Store {
         comp
+    } else if block.codec == CodecId::Lz4 && (flags & FLAG_RAW_LZ4) != 0 {
+        codec::lz4_codec::decompress_raw_block(&comp, expected_raw_len)?
     } else {
         codec::decompress_block(block.codec, &comp, Some(expected_raw_len), None)?
     };
@@ -1141,18 +1453,23 @@ fn read_toc_from_header(
             }
             other => other,
         })?;
-        Some((params, keys))
+        let block_aead = MpchAead::new(params.cipher, &keys.block_key)?;
+        Some(MpchCryptoContext {
+            params,
+            keys,
+            block_aead,
+        })
     } else {
         None
     };
 
     let toc_stored = reader.read_vec_at(header.toc_offset, header.toc_comp_len)?;
-    let toc_comp = if let Some((params, keys)) = crypto_ctx.as_ref() {
+    let toc_comp = if let Some(ctx) = crypto_ctx.as_ref() {
         let toc_aad = build_toc_aad(header.toc_offset, &header.header_blake3);
         crypto::decrypt_mpch_aead(
-            params.cipher,
-            &keys.toc_key,
-            &params.nonce_prefix,
+            ctx.params.cipher,
+            &ctx.keys.toc_key,
+            &ctx.params.nonce_prefix,
             crypto::MPCH_DOMAIN_TOC,
             0,
             &toc_aad,

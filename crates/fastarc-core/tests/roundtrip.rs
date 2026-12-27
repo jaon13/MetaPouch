@@ -1261,3 +1261,78 @@ fn entry_preview_zip_mpch_tar_zst() {
         );
     }
 }
+
+#[test]
+fn roundtrip_mpch_raw_lz4_and_skip_incompressible() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("media");
+    fs::create_dir_all(&src).expect("create media dir");
+
+    // Deterministic high-entropy payload (>= 2 MiB large + 96 KiB small) + compressible log.
+    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut make_incompressible = |len: usize| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(len);
+        while buf.len() < len {
+            rng_state = rng_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let bytes = rng_state.to_le_bytes();
+            let take = (len - buf.len()).min(bytes.len());
+            buf.extend_from_slice(&bytes[..take]);
+        }
+        buf
+    };
+
+    let big_tex = src.join("texture_2_5m.ktx2");
+    let small_png = src.join("thumb_96k.png");
+    let big_log = src.join("trace_2_5m.log");
+    fs::write(&big_tex, make_incompressible(2_621_440)).expect("write ktx2");
+    fs::write(&small_png, make_incompressible(98_304)).expect("write png");
+    fs::write(
+        &big_log,
+        b"2026-12-27 INFO chamber=A pressure=1.25mTorr status=OK\n".repeat(50_000),
+    )
+    .expect("write log");
+
+    let arc = tmp.path().join("raw_lz4_skip.mpch");
+    let opts = CompressOptions {
+        format: Some(FormatId::Mpch),
+        codec: Some(CodecId::Lz4),
+        level: Some(3),
+        align_4k: true,
+        skip_incompressible: true,
+        ..CompressOptions::default()
+    };
+    FastArcEngine::compress(
+        std::slice::from_ref(&src),
+        &arc,
+        &opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("mpch raw lz4 compress");
+
+    // Verify FLAG_RAW_LZ4 bit is set in the 4 KiB header flags field at [12..16].
+    let hdr = fs::read(&arc).expect("read mpch header");
+    let flags = u32::from_le_bytes(hdr[12..16].try_into().expect("header flags bytes"));
+    assert_ne!(
+        flags & fastarc_core::format::mpch::FLAG_RAW_LZ4,
+        0,
+        "expected FLAG_RAW_LZ4 to be set on LZ4 .mpch archive"
+    );
+
+    FastArcEngine::test(&arc, None, &NoopProgress, &CancelToken::new()).expect("mpch test");
+    let out = tmp.path().join("out_raw_lz4");
+    FastArcEngine::extract(
+        &arc,
+        &out,
+        &ExtractOptions::default(),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("mpch extract");
+
+    assert_file_bytes_and_hashes_match(&big_tex, &out.join("media/texture_2_5m.ktx2"));
+    assert_file_bytes_and_hashes_match(&small_png, &out.join("media/thumb_96k.png"));
+    assert_file_bytes_and_hashes_match(&big_log, &out.join("media/trace_2_5m.log"));
+}

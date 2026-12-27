@@ -1,6 +1,7 @@
 //! Single-pass streaming TAR and compound `.tar.{gz,bz2,xz,zst,lz4,br,sz,lz}` archives.
 //! Never writes an intermediate `.tar` file to disk.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,15 +12,18 @@ use tar::{Archive, Builder, Header};
 use crate::codec;
 use crate::error::{FastArcError, Result};
 use crate::io_util::{
-    DirCache, build_filter_set, collect_inputs, matches_filter, sanitize_archive_path,
-    set_handle_mtime,
+    build_filter_set, collect_inputs, matches_filter, sanitize_archive_path, set_handle_mtime,
 };
 use crate::types::{
-    CancelToken, CompressOptions, EntryMeta, ExtractOptions, FormatId, OperationStats,
+    CancelToken, CodecId, CompressOptions, EntryMeta, ExtractOptions, FormatId, OperationStats,
     ProgressEvent, ProgressSink,
 };
 
 const IO_BUF: usize = 512 * 1024;
+const SLAB_SIZE: usize = 256 * 1024;
+const SMALL_FILE_THRESHOLD: u64 = 64 * 1024;
+const EXTRACT_COPY_BUF_SIZE: usize = 64 * 1024;
+const DECODE_QUEUE_DEPTH: usize = 16;
 
 /// Compress inputs directly into `.tar` or `.tar.<codec>` in a single streaming pass.
 pub fn compress_tar(
@@ -56,7 +60,11 @@ pub fn compress_tar(
         Ok(())
     });
 
-    let mut builder = Builder::new(ChannelWriter { tx });
+    let mut builder = Builder::new(ChannelWriter {
+        tx,
+        slab: Vec::with_capacity(SLAB_SIZE),
+    });
+    let mut small_buf: Vec<u8> = Vec::with_capacity(SMALL_FILE_THRESHOLD as usize);
     let mut total_in = 0u64;
     let mut files_done = 0u64;
     let total_files = items.len() as u64;
@@ -78,7 +86,7 @@ pub fn compress_tar(
                 break;
             }
         } else {
-            let f = match File::open(&item.abs_path) {
+            let mut f = match File::open(&item.abs_path) {
                 Ok(f) => f,
                 Err(e) => {
                     write_err = Some(e.into());
@@ -88,11 +96,26 @@ pub fn compress_tar(
             header.set_entry_type(tar::EntryType::Regular);
             header.set_mode(0o644);
             header.set_size(item.size);
-            if let Err(e) = builder.append_data(
-                &mut header,
-                &item.entry_name,
-                BufReader::with_capacity(256 * 1024, f),
-            ) {
+            let append_res = if item.size <= SMALL_FILE_THRESHOLD {
+                small_buf.clear();
+                match f.read_to_end(&mut small_buf) {
+                    Ok(_) => {
+                        let actual_len = small_buf.len() as u64;
+                        if actual_len != item.size {
+                            header.set_size(actual_len);
+                        }
+                        builder.append_data(&mut header, &item.entry_name, small_buf.as_slice())
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                builder.append_data(
+                    &mut header,
+                    &item.entry_name,
+                    BufReader::with_capacity(256 * 1024, f),
+                )
+            };
+            if let Err(e) = append_res {
                 write_err = Some(e.into());
                 break;
             }
@@ -114,6 +137,13 @@ pub fn compress_tar(
         && let Err(e) = builder.finish()
     {
         write_err = Some(e.into());
+    }
+    if write_err.is_none() {
+        if let Err(e) = builder.get_mut().flush() {
+            write_err = Some(e.into());
+        }
+    } else {
+        builder.get_mut().slab.clear();
     }
     drop(builder);
 
@@ -169,13 +199,102 @@ pub fn extract_tar(
 ) -> Result<OperationStats> {
     let started = Instant::now();
     let archive_size = fs::metadata(archive_path)?.len();
-    let file = BufReader::with_capacity(IO_BUF, File::open(archive_path)?);
     let codec_id = format.default_codec();
-    let decoder = codec::open_decoder(codec_id, file)?;
-    let mut archive = Archive::new(decoder);
+
+    let (extract_res, decoder_handle) = if codec_id == CodecId::Store {
+        let file = BufReader::with_capacity(IO_BUF, File::open(archive_path)?);
+        let res = extract_tar_entries(file, out_dir, opts, progress, cancel);
+        (res, None)
+    } else {
+        let (data_tx, data_rx) = crossbeam_channel::bounded::<Vec<u8>>(DECODE_QUEUE_DEPTH);
+        let (free_tx, free_rx) = crossbeam_channel::bounded::<Vec<u8>>(DECODE_QUEUE_DEPTH);
+        for _ in 0..DECODE_QUEUE_DEPTH {
+            if free_tx.send(vec![0u8; SLAB_SIZE]).is_err() {
+                break;
+            }
+        }
+        let path = archive_path.to_path_buf();
+        let handle = std::thread::spawn(move || -> Result<()> {
+            let file = BufReader::with_capacity(IO_BUF, File::open(&path)?);
+            let mut decoder = codec::open_decoder(codec_id, file)?;
+            loop {
+                let Ok(mut buf) = free_rx.recv() else {
+                    return Ok(());
+                };
+                buf.resize(SLAB_SIZE, 0);
+                let mut filled = 0usize;
+                let mut hit_eof = false;
+                while filled < SLAB_SIZE {
+                    let n = decoder.read(&mut buf[filled..])?;
+                    if n == 0 {
+                        hit_eof = true;
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled > 0 {
+                    buf.truncate(filled);
+                    if data_tx.send(buf).is_err() {
+                        return Ok(());
+                    }
+                }
+                if hit_eof {
+                    break;
+                }
+            }
+            Ok(())
+        });
+
+        let reader = RecyclingChannelReader {
+            data_rx,
+            free_tx,
+            buf: Vec::new(),
+            pos: 0,
+            eof: false,
+        };
+        let res = extract_tar_entries(reader, out_dir, opts, progress, cancel);
+        (res, Some(handle))
+    };
+
+    let decoder_res = match decoder_handle {
+        Some(handle) => handle
+            .join()
+            .map_err(|_| FastArcError::CodecError("tar decoder thread panicked".to_owned()))?,
+        None => Ok(()),
+    };
+    let (files_done, bytes_out) = extract_res?;
+    decoder_res?;
+
+    Ok(OperationStats::finish(
+        format,
+        files_done,
+        bytes_out,
+        archive_size,
+        started,
+    ))
+}
+
+fn ensure_dir_local(created: &mut HashSet<PathBuf>, dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() || created.contains(dir) {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    created.insert(dir.to_path_buf());
+    Ok(())
+}
+
+fn extract_tar_entries<R: Read>(
+    reader: R,
+    out_dir: &Path,
+    opts: &ExtractOptions,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<(u64, u64)> {
+    let mut archive = Archive::new(reader);
     let filter_set = build_filter_set(opts.filter_entries.as_deref());
-    let dir_cache = DirCache::new();
-    dir_cache.ensure_dir(out_dir)?;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    ensure_dir_local(&mut created_dirs, out_dir)?;
+    let mut copy_buf = vec![0u8; EXTRACT_COPY_BUF_SIZE];
 
     let mut files_done = 0u64;
     let mut bytes_out = 0u64;
@@ -196,7 +315,7 @@ pub fn extract_tar(
         let dest = out_dir.join(&rel);
         let etype = entry.header().entry_type();
         if etype.is_dir() {
-            dir_cache.ensure_dir(&dest)?;
+            ensure_dir_local(&mut created_dirs, &dest)?;
             continue;
         }
         if !etype.is_file() {
@@ -207,16 +326,21 @@ pub fn extract_tar(
             continue;
         }
         if let Some(parent) = dest.parent() {
-            dir_cache.ensure_dir(parent)?;
+            ensure_dir_local(&mut created_dirs, parent)?;
         }
         let mtime = entry.header().mtime().ok().map(|m| m as i64);
-        let mut out_file = BufWriter::with_capacity(256 * 1024, File::create(&dest)?);
-        let copied = std::io::copy(&mut entry, &mut out_file)?;
-        out_file.flush()?;
-        if let Some(mt) = mtime
-            && let Ok(inner) = out_file.into_inner()
-        {
-            set_handle_mtime(&inner, mt);
+        let mut out_file = File::create(&dest)?;
+        let mut copied = 0u64;
+        loop {
+            let n = entry.read(&mut copy_buf)?;
+            if n == 0 {
+                break;
+            }
+            out_file.write_all(&copy_buf[..n])?;
+            copied += n as u64;
+        }
+        if let Some(mt) = mtime {
+            set_handle_mtime(&out_file, mt);
         }
         bytes_out += copied;
         files_done += 1;
@@ -231,13 +355,7 @@ pub fn extract_tar(
         }
     }
 
-    Ok(OperationStats::finish(
-        format,
-        files_done,
-        bytes_out,
-        archive_size,
-        started,
-    ))
+    Ok((files_done, bytes_out))
 }
 
 /// Test a `.tar` or `.tar.<codec>` archive by streaming all bytes through its decoder.
@@ -315,9 +433,22 @@ pub fn read_tar_entry_preview(
     )))
 }
 
-/// Helper adapter pushing written chunks over a bounded channel to the encoder thread.
+/// Helper adapter coalescing writes into 256 KiB slabs over a bounded channel.
 struct ChannelWriter {
     tx: crossbeam_channel::Sender<Vec<u8>>,
+    slab: Vec<u8>,
+}
+
+impl ChannelWriter {
+    fn flush_slab(&mut self) -> std::io::Result<()> {
+        if self.slab.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.slab, Vec::with_capacity(SLAB_SIZE));
+        self.tx.send(chunk).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "encoder thread closed")
+        })
+    }
 }
 
 impl Write for ChannelWriter {
@@ -325,14 +456,40 @@ impl Write for ChannelWriter {
         if buf.is_empty() {
             return Ok(0);
         }
-        self.tx.send(buf.to_vec()).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "encoder thread closed")
-        })?;
+        let mut remaining = buf;
+        while !remaining.is_empty() {
+            if self.slab.is_empty() && remaining.len() >= SLAB_SIZE {
+                self.tx.send(remaining.to_vec()).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "encoder thread closed")
+                })?;
+                break;
+            }
+            let space = SLAB_SIZE.saturating_sub(self.slab.len());
+            let take = remaining.len().min(space);
+            self.slab.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.slab.len() >= SLAB_SIZE {
+                self.flush_slab()?;
+            }
+        }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.flush_slab()
+    }
+}
+
+impl Drop for ChannelWriter {
+    fn drop(&mut self) {
+        if !self.slab.is_empty() {
+            let chunk = std::mem::take(&mut self.slab);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "encoder thread may already be closed on error or cancellation"
+            )]
+            let _ = self.tx.send(chunk);
+        }
     }
 }
 
@@ -351,6 +508,48 @@ impl Read for ChannelReader {
         }
         if self.pos >= self.buf.len() {
             match self.rx.recv() {
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+            }
+        }
+        let avail = self.buf.len() - self.pos;
+        let to_copy = avail.min(out.len());
+        out[..to_copy].copy_from_slice(&self.buf[self.pos..self.pos + to_copy]);
+        self.pos += to_copy;
+        Ok(to_copy)
+    }
+}
+
+/// Helper adapter consuming decoded slabs and recycling them back to the decoder thread.
+struct RecyclingChannelReader {
+    data_rx: crossbeam_channel::Receiver<Vec<u8>>,
+    free_tx: crossbeam_channel::Sender<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl Read for RecyclingChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.eof {
+            return Ok(0);
+        }
+        while self.pos >= self.buf.len() {
+            if !self.buf.is_empty() {
+                let old = std::mem::take(&mut self.buf);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "decoder thread may have already exited at EOF or error"
+                )]
+                let _ = self.free_tx.try_send(old);
+            }
+            match self.data_rx.recv() {
                 Ok(chunk) => {
                     self.buf = chunk;
                     self.pos = 0;
