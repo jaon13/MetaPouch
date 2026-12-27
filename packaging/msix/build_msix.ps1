@@ -10,9 +10,10 @@
 [CmdletBinding()]
 param(
     [string]$Version = "",
-    [string]$PackageName = "MetaPouch.Desktop",
-    [string]$Publisher = "CN=MetaPouchDev",
-    [string]$PublisherDisplayName = "MetaPouch",
+    [string]$DisplayName = "Meta-Pouch",
+    [string]$PackageName = "D4E04E6D.Meta-Pouch",
+    [string]$Publisher = "CN=3696A6FC-A199-4193-AA3D-8544CCBA5AD6",
+    [string]$PublisherDisplayName = "$([char]0xAE40)$([char]0xC81C)$([char]0xC5B8)",
     [string]$OutDir = "dist",
     [switch]$SkipBuild,
     [switch]$SideloadSign,
@@ -87,6 +88,7 @@ Copy-Item -Path $CliExe -Destination (Join-Path $StagingDir "metapouch.exe") -Fo
 
 $TemplatePath = Join-Path $PSScriptRoot "AppxManifest.template.xml"
 $Manifest = Get-Content -Path $TemplatePath -Raw -Encoding UTF8
+$Manifest = $Manifest.Replace('${DISPLAY_NAME}', $DisplayName)
 $Manifest = $Manifest.Replace('${PACKAGE_NAME}', $PackageName)
 $Manifest = $Manifest.Replace('${PUBLISHER}', $Publisher)
 $Manifest = $Manifest.Replace('${PUBLISHER_DISPLAY_NAME}', $PublisherDisplayName)
@@ -94,7 +96,7 @@ $Manifest = $Manifest.Replace('${VERSION}', $Version)
 $ManifestOut = Join-Path $StagingDir "AppxManifest.xml"
 [System.IO.File]::WriteAllText($ManifestOut, $Manifest, (New-Object System.Text.UTF8Encoding($false)))
 
-$MsixPath = Join-Path $OutFull "MetaPouch_${Version}_x64.msix"
+$MsixPath = Join-Path $OutFull "Meta-Pouch_${Version}_x64.msix"
 Write-Host "Packing MSIX: $MsixPath" -ForegroundColor Cyan
 & $MakeAppx pack /o /d $StagingDir /p $MsixPath
 if ($LASTEXITCODE -ne 0) {

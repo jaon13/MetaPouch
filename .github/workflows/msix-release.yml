@@ -6,18 +6,22 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      display_name:
+        description: "Partner Center reserved DisplayName"
+        required: false
+        default: "Meta-Pouch"
       package_name:
         description: "Partner Center Package/Identity/Name"
         required: false
-        default: "MetaPouch.Desktop"
+        default: "D4E04E6D.Meta-Pouch"
       publisher:
         description: "Partner Center Package/Identity/Publisher (CN=...)"
         required: false
-        default: "CN=MetaPouchDev"
+        default: "CN=3696A6FC-A199-4193-AA3D-8544CCBA5AD6"
       publisher_display_name:
         description: "Partner Center PublisherDisplayName"
         required: false
-        default: "MetaPouch"
+        default: "김제언"
 
 permissions:
   contents: write
@@ -46,11 +50,13 @@ jobs:
       - name: Build MSIX package
         shell: pwsh
         env:
-          PKG_NAME: ${{ inputs.package_name || vars.MSSTORE_PACKAGE_NAME || 'MetaPouch.Desktop' }}
-          PKG_PUBLISHER: ${{ inputs.publisher || vars.MSSTORE_PUBLISHER || 'CN=MetaPouchDev' }}
-          PKG_DISPLAY: ${{ inputs.publisher_display_name || vars.MSSTORE_PUBLISHER_DISPLAY_NAME || 'MetaPouch' }}
+          PKG_DISPLAY_TITLE: ${{ inputs.display_name || vars.MSSTORE_DISPLAY_NAME || 'Meta-Pouch' }}
+          PKG_NAME: ${{ inputs.package_name || vars.MSSTORE_PACKAGE_NAME || 'D4E04E6D.Meta-Pouch' }}
+          PKG_PUBLISHER: ${{ inputs.publisher || vars.MSSTORE_PUBLISHER || 'CN=3696A6FC-A199-4193-AA3D-8544CCBA5AD6' }}
+          PKG_DISPLAY: ${{ inputs.publisher_display_name || vars.MSSTORE_PUBLISHER_DISPLAY_NAME || '김제언' }}
         run: |
           ./packaging/msix/build_msix.ps1 `
+            -DisplayName "$env:PKG_DISPLAY_TITLE" `
             -PackageName "$env:PKG_NAME" `
             -Publisher "$env:PKG_PUBLISHER" `
             -PublisherDisplayName "$env:PKG_DISPLAY"

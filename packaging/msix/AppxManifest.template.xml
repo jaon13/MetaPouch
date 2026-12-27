@@ -14,7 +14,7 @@
     ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>MetaPouch</DisplayName>
+    <DisplayName>${DISPLAY_NAME}</DisplayName>
     <PublisherDisplayName>${PUBLISHER_DISPLAY_NAME}</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
     <Description>Pure-Rust multi-core archive engine and Metapy glass-jelly desktop assistant supporting .mpch, ZIP (WinZip AES-256), 7Z, TAR, RAR, CAB, ISO, LZH, Zstd, LZ4, Brotli, and more.</Description>
@@ -39,7 +39,7 @@
       EntryPoint="Windows.FullTrustApplication">
 
       <uap:VisualElements
-        DisplayName="MetaPouch"
+        DisplayName="${DISPLAY_NAME}"
         Description="MetaPouch — 매타피(Metapy) 멀티코어 압축·암호화 워크벤치"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"

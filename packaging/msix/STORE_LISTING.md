@@ -4,21 +4,20 @@ This guide contains everything needed to submit **MetaPouch** (`dist\MetaPouch_<
 
 ---
 
-## 1. Required Partner Center Reservation Details
+## 1. Reserved Partner Center Identity
 
-Before uploading the MSIX package, reserve the app name in [Microsoft Partner Center](https://partner.microsoft.com/dashboard) and copy these 3 exact values from **Product management → Product identity**:
+- **Free Individual Developer Onboarding**: [https://storedeveloper.microsoft.com](https://storedeveloper.microsoft.com)
+- **Apps and Games Dashboard**: [https://partner.microsoft.com/dashboard/apps-and-games/overview](https://partner.microsoft.com/dashboard/apps-and-games/overview)
+- **Reserved Product Name (`DisplayName`)**: `Meta-Pouch`
+- **Store ID**: `9N3NNPJR0C6P`
+- **`Package/Identity/Name`**: `D4E04E6D.Meta-Pouch`
+- **`Package/Identity/Publisher`**: `CN=3696A6FC-A199-4193-AA3D-8544CCBA5AD6`
+- **`Package/Properties/PublisherDisplayName`**: `김제언`
 
-- `Package/Identity/Name` (e.g., `12345YourPublisher.MetaPouch`)
-- `Package/Identity/Publisher` (e.g., `CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`)
-- `Package/Properties/PublisherDisplayName`
-
-Then rebuild the Store-ready MSIX (no self-signing needed — Microsoft Store signs it automatically upon certification):
+Rebuild the Store-ready MSIX (no self-signing needed — Microsoft Store signs it automatically upon certification):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File packaging/msix/build_msix.ps1 `
-  -PackageName "<Reserved Package/Identity/Name>" `
-  -Publisher "<Reserved Package/Identity/Publisher>" `
-  -PublisherDisplayName "<Reserved PublisherDisplayName>"
+powershell -ExecutionPolicy Bypass -File packaging/msix/build_msix.ps1
 ```
 
 ---
