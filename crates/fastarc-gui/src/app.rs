@@ -1704,6 +1704,7 @@ impl FastArcApp {
                     accent_a,
                     accent_b,
                     self.theme,
+                    self.metapy_rect.map(|r| r.center()),
                 );
 
                 let pad = 18.0;
@@ -1765,11 +1766,19 @@ impl FastArcApp {
             self.metapy_phys.set_speaking(false);
         }
 
-        let top_pad = if show_ad_props {
-            (ui.available_height() * 0.10).clamp(52.0, 68.0)
-        } else {
-            (ui.available_height() * 0.08).clamp(8.0, 48.0)
-        };
+        let bubble_overhang = if show_ad_props { 26.0 } else { 0.0 };
+        let mut core_below_top = METAPY_SIZE + 76.0;
+        if self.mode == AppMode::Archive && self.locked {
+            core_below_top += 110.0;
+        }
+        if self.active_job.is_some() {
+            core_below_top += 64.0;
+        }
+        let total_visual_h = bubble_overhang + core_below_top;
+        let min_visual_top = if show_ad_props { 20.0 } else { 12.0 };
+        let avail_h = ui.available_height();
+        let ideal_visual_top = ((avail_h - total_visual_h) * 0.44).max(min_visual_top);
+        let top_pad = ideal_visual_top + bubble_overhang;
         ui.add_space(top_pad);
 
         // Metapy Jelly widget (200x200)
@@ -1916,7 +1925,7 @@ impl FastArcApp {
         // Sleek inline toast notifications in the open hero space below 매타피
         let remaining_h = ui.available_height();
         if remaining_h > 44.0 {
-            ui.add_space((remaining_h * 0.14).clamp(10.0, 28.0));
+            ui.add_space((remaining_h * 0.12).clamp(12.0, 22.0));
             let toast_w = (ui.available_width() - 28.0).clamp(160.0, 320.0);
             self.toasts.show_inline(ui, palette, toast_w);
         }
@@ -3337,6 +3346,7 @@ fn paint_aura_backdrop(
     accent_a: Color32,
     accent_b: Color32,
     theme: ThemeVariant,
+    metapy_center: Option<Pos2>,
 ) {
     let strips = 18usize;
     let bottom = if theme == ThemeVariant::Dark {
@@ -3357,12 +3367,8 @@ fn paint_aura_backdrop(
     }
     let inner_w = (rect.width() - 36.0).max(600.0);
     let hero_w = (inner_w * 0.37).clamp(280.0, 420.0);
-    let inner_h = (rect.height() - 36.0).max(200.0);
-    let top_pad = (inner_h * 0.08).clamp(8.0, 48.0);
-    let glow_center = Pos2::new(
-        rect.left() + 18.0 + hero_w * 0.5,
-        rect.top() + 18.0 + top_pad + METAPY_SIZE * 0.5,
-    );
+    let glow_center = metapy_center
+        .unwrap_or_else(|| Pos2::new(rect.left() + 18.0 + hero_w * 0.5, rect.center().y - 36.0));
     let radius = 210.0_f32
         .min((glow_center.y - rect.top()).max(0.0))
         .min((glow_center.x - rect.left()).max(0.0))
