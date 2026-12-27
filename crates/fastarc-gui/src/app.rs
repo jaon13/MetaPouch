@@ -682,8 +682,13 @@ impl FastArcApp {
     }
 
     /// Clear currently loaded archive / compress queue and hide the main window to tray
-    /// without terminating the background Explorer assistant.
+    /// without terminating the background Explorer assistant (on Windows).
+    /// On platforms without a tray icon, performs a full application exit.
     fn close_to_tray_and_clear(&mut self, ctx: &egui::Context) {
+        if !cfg!(target_os = "windows") {
+            self.request_full_exit(ctx);
+            return;
+        }
         if let Some(job) = self.active_job.take() {
             job.cancel.cancel();
         }
@@ -706,14 +711,10 @@ impl FastArcApp {
         self.compress.show_pw = false;
         self.mode = AppMode::Compress;
         self.status_headline = tr(self.active_lang).headline_drop_files.to_owned();
-        if cfg!(target_os = "windows") {
-            if let Some(rect) = crate::assistant::park_main_window_to_tray() {
-                self.saved_window_rect = Some(rect);
-            }
-            self.parked_in_tray = true;
-        } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if let Some(rect) = crate::assistant::park_main_window_to_tray() {
+            self.saved_window_rect = Some(rect);
         }
+        self.parked_in_tray = true;
     }
 
     /// Restore the main window from the system tray and re-apply native rounded corners.
@@ -3490,8 +3491,12 @@ impl eframe::App for FastArcApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.close_to_tray_and_clear(ctx);
+            if cfg!(target_os = "windows") {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_to_tray_and_clear(ctx);
+            } else {
+                self.request_full_exit(ctx);
+            }
         }
 
         if let Some(path) = self.pending_open.take() {

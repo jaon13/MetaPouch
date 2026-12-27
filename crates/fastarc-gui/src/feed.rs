@@ -99,6 +99,16 @@ pub fn is_safe_external_url(url: &str) -> bool {
     trimmed.starts_with("https://") || trimmed.starts_with("ms-windows-store://")
 }
 
+/// Strictly permit only `https://` links safe to pass to Linux CLI helpers (`xdg-open`, `curl`).
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+pub fn is_safe_linux_external_url(url: &str) -> bool {
+    is_safe_external_url(url)
+        && url.starts_with("https://")
+        && !url.trim().starts_with('-')
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// Compare two `major.minor.patch` version strings (optional leading `v` and `-pre` suffix).
 #[must_use]
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
@@ -142,7 +152,22 @@ pub fn open_external_url(url: &str) -> bool {
         };
         res.0 as isize > 32
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::{Command, Stdio};
+        if !is_safe_linux_external_url(url) {
+            return false;
+        }
+        Command::new("xdg-open")
+            .arg("--")
+            .arg(url.trim())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         false
     }
@@ -285,6 +310,7 @@ fn send_and_wake(
     ctx.request_repaint();
 }
 
+#[cfg(target_os = "windows")]
 fn parse_https_host_path(url: &str) -> Option<(String, u16, String)> {
     let rest = url.strip_prefix("https://")?;
     let (authority, path_part) = match rest.find('/') {
@@ -418,9 +444,53 @@ fn fetch_https_json(url: &str) -> Result<RemoteFeed, String> {
     serde_json::from_slice::<RemoteFeed>(&body).map_err(|e| format!("invalid feed JSON: {e}"))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn fetch_https_json(url: &str) -> Result<RemoteFeed, String> {
+    use std::process::{Command, Stdio};
+
+    if !is_safe_linux_external_url(url) {
+        return Err("invalid HTTPS feed URL".to_owned());
+    }
+    let output = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--max-time",
+            "5",
+            "--max-filesize",
+            "65536",
+            "--user-agent",
+            "Meta-Pouch/0.1.0",
+            "--",
+            url.trim(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("curl unavailable or failed to launch: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        return if msg.is_empty() {
+            Err(format!("curl exited with status {}", output.status))
+        } else {
+            Err(format!("curl failed: {msg}"))
+        };
+    }
+    if output.stdout.len() > MAX_FEED_BYTES {
+        return Err("feed exceeds max size".to_owned());
+    }
+    serde_json::from_slice::<RemoteFeed>(&output.stdout)
+        .map_err(|e| format!("invalid feed JSON: {e}"))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn fetch_https_json(_url: &str) -> Result<RemoteFeed, String> {
-    Err("online feed sync is enabled on Windows builds".to_owned())
+    Err("online feed sync is only supported on Windows and Linux builds".to_owned())
 }
 
 #[cfg(test)]
@@ -447,6 +517,20 @@ mod tests {
         assert!(!is_safe_external_url("file:///C:/Windows/cmd.exe"));
         assert!(!is_safe_external_url("javascript:alert(1)"));
         assert!(!is_safe_external_url("https://bad url.com"));
+    }
+
+    #[test]
+    fn safe_linux_external_url_allows_only_strict_https() {
+        assert!(is_safe_linux_external_url(
+            "https://github.com/jaon13/MetaPouch-Public/issues"
+        ));
+        assert!(!is_safe_linux_external_url(STORE_DEEP_LINK));
+        assert!(!is_safe_linux_external_url("http://example.com"));
+        assert!(!is_safe_linux_external_url("-https://example.com"));
+        assert!(!is_safe_linux_external_url("https://bad url.com"));
+        assert!(!is_safe_linux_external_url(" https://example.com"));
+        assert!(!is_safe_linux_external_url("https://example.com "));
+        assert!(!is_safe_linux_external_url("javascript:alert(1)"));
     }
 
     #[test]

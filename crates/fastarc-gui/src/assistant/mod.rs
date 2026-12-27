@@ -259,50 +259,259 @@ pub fn unpark_main_window_from_tray(saved: Option<(i32, i32, i32, i32)>) -> bool
     }
 }
 
-/// Register `.mpch` file association & custom Metapy pouch icon under `HKCU\Software\Classes`.
+#[cfg(target_os = "linux")]
+fn linux_data_dir() -> Result<PathBuf, String> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg));
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local").join("share"))
+        .ok_or_else(|| "could not determine XDG_DATA_HOME or HOME".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn format_desktop_exec_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let needs_quote = raw.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '\\'
+                    | '`'
+                    | '$'
+                    | '>'
+                    | '<'
+                    | '~'
+                    | '|'
+                    | '&'
+                    | ';'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '('
+                    | ')'
+            )
+    });
+    if !needs_quote {
+        return raw.replace('%', "%%");
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' | '\\' | '`' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_db_refresh(program: &str, arg: &Path) {
+    use std::process::{Command, Stdio};
+    match Command::new(program)
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!("Meta-Pouch: {program} exited with status {status}");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            eprintln!("Meta-Pouch: failed to run {program}: {e}");
+        }
+    }
+}
+
+/// Register `.mpch` file association & custom Metapy pouch icon under `HKCU\Software\Classes`
+/// on Windows, or XDG MIME/desktop/icon directories on Linux.
 pub fn register_mpch_association() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         win_hook::register_mpch_association()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let data_dir = linux_data_dir()?;
+        let mime_dir = data_dir.join("mime");
+        let mime_pkg_dir = mime_dir.join("packages");
+        let apps_dir = data_dir.join("applications");
+        let app_icon_dir = data_dir.join("icons/hicolor/256x256/apps");
+        let mime_icon_dir = data_dir.join("icons/hicolor/256x256/mimetypes");
+
+        for dir in [&mime_pkg_dir, &apps_dir, &app_icon_dir, &mime_icon_dir] {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+        }
+
+        let mime_xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n",
+            "  <mime-type type=\"application/x-metapouch\">\n",
+            "    <comment>Meta-Pouch Archive</comment>\n",
+            "    <comment xml:lang=\"ko\">Meta-Pouch 압축 파일</comment>\n",
+            "    <icon name=\"application-x-metapouch\"/>\n",
+            "    <glob pattern=\"*.mpch\"/>\n",
+            "    <magic priority=\"80\">\n",
+            "      <match type=\"string\" offset=\"0\" value=\"MPCH\"/>\n",
+            "    </magic>\n",
+            "  </mime-type>\n",
+            "</mime-info>\n",
+        );
+        let mime_file = mime_pkg_dir.join("metapouch.xml");
+        std::fs::write(&mime_file, mime_xml)
+            .map_err(|e| format!("failed to write {}: {e}", mime_file.display()))?;
+
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("failed to resolve current executable path: {e}"))?;
+        let exec_cmd = format_desktop_exec_path(&exe);
+        let desktop_entry = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=Meta-Pouch\n\
+             GenericName=Archive Manager\n\
+             GenericName[ko]=압축 관리자\n\
+             Comment=Fast modern archive manager for MPCH, ZIP, 7Z, TAR and more\n\
+             Comment[ko]=MPCH, ZIP, 7Z, TAR 등을 지원하는 빠르고 모던한 압축 관리자\n\
+             Exec={exec_cmd} %F\n\
+             Icon=io.github.jaon13.MetaPouch\n\
+             Terminal=false\n\
+             Categories=Utility;Archiving;Compression;\n\
+             StartupWMClass=Meta-Pouch\n\
+             MimeType=application/x-metapouch;application/zip;application/x-7z-compressed;application/x-tar;application/gzip;application/x-bzip2;application/x-xz;application/zstd;application/vnd.rar;application/x-iso9660-image;application/vnd.ms-cab-compressed;application/x-lzh-compressed;application/x-archive;application/vnd.debian.binary-package;\n"
+        );
+        let desktop_file = apps_dir.join("io.github.jaon13.MetaPouch.desktop");
+        std::fs::write(&desktop_file, desktop_entry)
+            .map_err(|e| format!("failed to write {}: {e}", desktop_file.display()))?;
+
+        let (app_png, mpch_png) = crate::icon_gen::render_linux_icon_pair_png_256();
+        let app_icon_file = app_icon_dir.join("io.github.jaon13.MetaPouch.png");
+        let mime_icon_file = mime_icon_dir.join("application-x-metapouch.png");
+        std::fs::write(&app_icon_file, app_png)
+            .map_err(|e| format!("failed to write {}: {e}", app_icon_file.display()))?;
+        std::fs::write(&mime_icon_file, mpch_png)
+            .map_err(|e| format!("failed to write {}: {e}", mime_icon_file.display()))?;
+
+        run_linux_db_refresh("update-mime-database", &mime_dir);
+        run_linux_db_refresh("update-desktop-database", &apps_dir);
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         Ok(())
     }
 }
 
-/// Remove `.mpch` file association keys from `HKCU\Software\Classes`.
+/// Remove `.mpch` file association keys from `HKCU\Software\Classes` on Windows,
+/// or remove XDG MIME/desktop/icon files on Linux.
 pub fn unregister_mpch_association() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         win_hook::unregister_mpch_association()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let data_dir = linux_data_dir()?;
+        let mime_dir = data_dir.join("mime");
+        let apps_dir = data_dir.join("applications");
+        let files = [
+            mime_dir.join("packages/metapouch.xml"),
+            apps_dir.join("io.github.jaon13.MetaPouch.desktop"),
+            data_dir.join("icons/hicolor/256x256/apps/io.github.jaon13.MetaPouch.png"),
+            data_dir.join("icons/hicolor/256x256/mimetypes/application-x-metapouch.png"),
+        ];
+        for path in &files {
+            if let Err(e) = std::fs::remove_file(path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("failed to remove {}: {e}", path.display()));
+            }
+        }
+        run_linux_db_refresh("update-mime-database", &mime_dir);
+        run_linux_db_refresh("update-desktop-database", &apps_dir);
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         Ok(())
     }
 }
 
 /// Move selected files/folders to the Windows Recycle Bin (`FOF_ALLOWUNDO`) on Windows,
-/// or remove them safely on non-Windows platforms.
+/// or delegate to freedesktop trash tools (`gio`, `trash-put`, `kioclient5`, `kioclient`)
+/// on Linux. Never permanently deletes files.
 pub fn move_paths_to_trash(paths: &[PathBuf]) -> Result<usize, String> {
     #[cfg(target_os = "windows")]
     {
         win_hook::move_paths_to_recycle_bin(paths)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
     {
-        let mut deleted = 0usize;
-        for path in paths {
-            let res = if path.is_dir() {
-                std::fs::remove_dir_all(path)
-            } else {
-                std::fs::remove_file(path)
-            };
-            res.map_err(|e| format!("삭제 실패 ({}): {e}", path.display()))?;
-            deleted += 1;
+        use std::process::{Command, Stdio};
+
+        if paths.is_empty() {
+            return Ok(0);
         }
-        Ok(deleted)
+        let abs_paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| {
+                if p.is_absolute() {
+                    p.clone()
+                } else {
+                    std::env::current_dir()
+                        .map(|cwd| cwd.join(p))
+                        .unwrap_or_else(|_| p.clone())
+                }
+            })
+            .collect();
+
+        let candidates: &[(&str, &[&str], &[&str])] = &[
+            ("gio", &["trash", "--"], &[]),
+            ("trash-put", &["--"], &[]),
+            ("kioclient5", &["move"], &["trash:/"]),
+            ("kioclient", &["move"], &["trash:/"]),
+        ];
+
+        let mut errors: Vec<String> = Vec::new();
+        for &(program, prefix, suffix) in candidates {
+            let mut cmd = Command::new(program);
+            cmd.args(prefix)
+                .args(&abs_paths)
+                .args(suffix)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            match cmd.status() {
+                Ok(status) if status.success() => return Ok(abs_paths.len()),
+                Ok(status) => errors.push(format!("{program} exited with {status}")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    errors.push(format!("{program} not found"));
+                }
+                Err(e) => errors.push(format!("{program}: {e}")),
+            }
+        }
+        Err(format!(
+            "휴지통 이동 도구를 찾을 수 없거나 실패했습니다 ({}). 파일은 삭제되지 않았습니다.",
+            errors.join(", ")
+        ))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = paths;
+        Err("휴지통 이동은 이 플랫폼에서 지원되지 않습니다.".to_owned())
     }
 }
 

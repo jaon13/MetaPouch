@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=Meta-Pouch
+GenericName=Archive Manager
+GenericName[ko]=압축 관리자
+Comment=Fast, local-first archive manager and encryptor
+Comment[ko]=빠르고 안전한 로컬 우선 압축·암호화 관리자
+Comment[zh_CN]=快速、本地优先的压缩与加密管理工具
+Comment[ja]=高速でローカルファーストな圧縮・暗号化マネージャー
+Comment[es]=Gestor de archivos comprimidos y cifrado rápido y local
+Exec=metapouch-gui %F
+Icon=io.github.jaon13.MetaPouch
+Terminal=false
+Categories=Utility;Archiving;Compression;
+StartupWMClass=Meta-Pouch
+Keywords=archive;compress;extract;zip;7z;tar;zstd;mpch;encrypt;
+Keywords[ko]=압축;해제;아카이브;암호화;메타파우치;
+MimeType=application/x-metapouch;application/zip;application/x-7z-compressed;application/x-tar;application/gzip;application/x-bzip2;application/x-xz;application/zstd;application/vnd.rar;application/x-iso9660-image;application/vnd.ms-cab-compressed;application/x-lzh-compressed;application/x-archive;application/vnd.debian.binary-package;

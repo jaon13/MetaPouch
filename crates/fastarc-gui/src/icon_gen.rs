@@ -8,6 +8,7 @@ use flate2::{Compression, write::ZlibEncoder};
 
 const ICON_VERSION: &str = "v1";
 const ICO_SIZES: &[u32] = &[16, 32, 48, 64, 256];
+const LINUX_ICON_SIZES: &[u32] = &[16, 32, 48, 64, 128, 256, 512];
 
 /// Return the 64×64 RGBA window icon data for `ViewportBuilder::with_icon`.
 #[must_use]
@@ -143,6 +144,42 @@ pub fn export_store_assets(dir: &Path) -> std::io::Result<()> {
         &dir.join("MpchFileLogo.png"),
         &encode_png_rgba(256, 256, &mpch_256),
     )?;
+    Ok(())
+}
+
+/// Render the 256×256 PNG icon pair `(app_png_256, mpch_png_256)` for Linux desktop integration.
+#[must_use]
+pub fn render_linux_icon_pair_png_256() -> (Vec<u8>, Vec<u8>) {
+    let app_rgba = render_app_icon_rgba(256);
+    let mpch_rgba = render_mpch_icon_rgba(256);
+    (
+        encode_png_rgba(256, 256, &app_rgba),
+        encode_png_rgba(256, 256, &mpch_rgba),
+    )
+}
+
+/// Export all 14 freedesktop hicolor app and `.mpch` MIME icon PNGs into `dir`.
+pub fn export_linux_icons(dir: &Path) -> std::io::Result<()> {
+    for &size in LINUX_ICON_SIZES {
+        let size_dir = format!("{size}x{size}");
+        let apps_dir = dir.join("hicolor").join(&size_dir).join("apps");
+        let mime_dir = dir.join("hicolor").join(&size_dir).join("mimetypes");
+        std::fs::create_dir_all(&apps_dir)?;
+        std::fs::create_dir_all(&mime_dir)?;
+
+        let (app_png, mpch_png) = if size == 256 {
+            render_linux_icon_pair_png_256()
+        } else {
+            let app_rgba = render_app_icon_rgba(size);
+            let mpch_rgba = render_mpch_icon_rgba(size);
+            (
+                encode_png_rgba(size, size, &app_rgba),
+                encode_png_rgba(size, size, &mpch_rgba),
+            )
+        };
+        write_atomic(&apps_dir.join("io.github.jaon13.MetaPouch.png"), &app_png)?;
+        write_atomic(&mime_dir.join("application-x-metapouch.png"), &mpch_png)?;
+    }
     Ok(())
 }
 
@@ -779,6 +816,37 @@ mod tests {
             assert_eq!(&b[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         }
 
+        assert!(std::fs::remove_dir_all(&dir).is_ok());
+    }
+
+    #[test]
+    fn export_linux_icons_writes_all_14_valid_hicolor_pngs() {
+        let unique = format!(
+            "metapouch_linux_icons_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let dir = std::env::temp_dir().join(unique);
+        assert!(export_linux_icons(&dir).is_ok());
+
+        let mut count = 0usize;
+        for &size in LINUX_ICON_SIZES {
+            let size_dir = format!("{size}x{size}");
+            for rel in [
+                format!("hicolor/{size_dir}/apps/io.github.jaon13.MetaPouch.png"),
+                format!("hicolor/{size_dir}/mimetypes/application-x-metapouch.png"),
+            ] {
+                let bytes = std::fs::read(dir.join(&rel));
+                assert!(bytes.is_ok(), "missing linux icon {rel}");
+                let b = bytes.unwrap_or_default();
+                assert!(b.len() > 8, "truncated linux icon {rel}");
+                assert_eq!(&b[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 14);
         assert!(std::fs::remove_dir_all(&dir).is_ok());
     }
 }

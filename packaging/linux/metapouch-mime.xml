@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-metapouch">
+    <comment>Meta-Pouch encrypted archive</comment>
+    <comment xml:lang="ko">Meta-Pouch 암호화 압축 파일</comment>
+    <comment xml:lang="zh_CN">Meta-Pouch 加密压缩包</comment>
+    <comment xml:lang="ja">Meta-Pouch 暗号化アーカイブ</comment>
+    <comment xml:lang="es">Archivo cifrado de Meta-Pouch</comment>
+    <icon name="application-x-metapouch"/>
+    <magic priority="80">
+      <match type="string" value="MPCH" offset="0"/>
+    </magic>
+    <glob pattern="*.mpch"/>
+  </mime-type>
+</mime-info>

@@ -1,0 +1,36 @@
+id: io.github.jaon13.MetaPouch
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: metapouch-gui
+
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --filesystem=home
+  - --share=network
+
+modules:
+  - name: meta-pouch
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 bin/metapouch /app/bin/metapouch
+      - install -Dm755 bin/metapouch-gui /app/bin/metapouch-gui
+      - install -d /app/share/metapouch/fonts
+      - install -m644 share/metapouch/fonts/*.ttf /app/share/metapouch/fonts/
+      - install -Dm644 share/applications/io.github.jaon13.MetaPouch.desktop /app/share/applications/io.github.jaon13.MetaPouch.desktop
+      - install -Dm644 share/metainfo/io.github.jaon13.MetaPouch.metainfo.xml /app/share/metainfo/io.github.jaon13.MetaPouch.metainfo.xml
+      - install -Dm644 share/mime/packages/metapouch.xml /app/share/mime/packages/io.github.jaon13.MetaPouch.xml
+      - install -d /app/share/icons/hicolor
+      - cp -a share/icons/hicolor/. /app/share/icons/hicolor/
+      - install -Dm644 LICENSE-COMMERCIAL.md /app/share/licenses/io.github.jaon13.MetaPouch/LICENSE-COMMERCIAL.md
+      - install -Dm644 PRIVACY.md /app/share/licenses/io.github.jaon13.MetaPouch/PRIVACY.md
+      - install -Dm644 THIRD_PARTY_NOTICES.txt /app/share/licenses/io.github.jaon13.MetaPouch/THIRD_PARTY_NOTICES.txt
+    sources:
+      - type: archive
+        url: https://github.com/jaon13/MetaPouch-Public/releases/download/v0.1.0/Meta-Pouch-0.1.0-linux-x86_64.tar.gz
+        strip-components: 0
+        # UPDATE_FROM_SHA256SUMS_TXT before submitting a Flathub PR
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000

@@ -101,6 +101,21 @@ fn main() -> ExitCode {
         };
     }
 
+    if let Some(pos) = args.iter().position(|a| a == "--export-linux-icons")
+        && let Some(dir) = args.get(pos + 1)
+    {
+        return match icon_gen::export_linux_icons(std::path::Path::new(dir)) {
+            Ok(()) => {
+                println!("exported Linux hicolor icons to {dir}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("export-linux-icons failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let demo_mode = args.iter().any(|a| a == "--demo");
     let tray_mode = args.iter().any(|a| a == "--tray" || a == "--assistant");
     let test_overlay = args.iter().any(|a| a == "--test-overlay");
@@ -121,7 +136,10 @@ fn main() -> ExitCode {
                     && !(*idx > 0
                         && matches!(
                             args[*idx - 1].as_str(),
-                            "--lang" | "--export-icon-previews" | "--export-store-assets"
+                            "--lang"
+                                | "--export-icon-previews"
+                                | "--export-store-assets"
+                                | "--export-linux-icons"
                         ))
             })
             .map(|(_, a)| PathBuf::from(a))

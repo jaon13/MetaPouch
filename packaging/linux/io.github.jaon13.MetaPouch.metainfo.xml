@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.jaon13.MetaPouch</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+
+  <name>Meta-Pouch</name>
+  <summary>Fast, local-first archive manager and encryptor</summary>
+  <summary xml:lang="ko">빠르고 안전한 로컬 우선 압축·암호화 관리자</summary>
+
+  <developer id="io.github.jaon13">
+    <name>김제언 (Kim Jae-eon)</name>
+  </developer>
+
+  <description>
+    <p>
+      Meta-Pouch is a fast, local-first desktop archive manager and encryption utility
+      supporting MPCH, ZIP, 7z, TAR, GZIP, BZIP2, XZ, ZSTD, RAR, ISO, CAB, LZH, AR, and DEB formats.
+    </p>
+    <p>
+      It is free for personal, student, non-profit, all business (including large enterprises),
+      and government use. Meta-Pouch runs strictly offline by default with zero third-party
+      ad SDKs and zero telemetry. An optional Pro plan may be offered for ad-free builds and
+      enterprise support.
+    </p>
+    <ul>
+      <li>High-speed multi-threaded compression and extraction across common archive formats</li>
+      <li>Strong local encryption including AES-256-GCM, XChaCha20-Poly1305, ZIP AES-256, and 7z AES-256</li>
+      <li>Integrity verification with BLAKE3 and CRC32</li>
+      <li>Zero third-party advertising SDKs, cookies, or telemetry collection</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.jaon13.MetaPouch.desktop</launchable>
+
+  <categories>
+    <category>Utility</category>
+    <category>Archiving</category>
+    <category>Compression</category>
+  </categories>
+
+  <url type="homepage">https://github.com/jaon13/MetaPouch-Public</url>
+  <url type="bugtracker">https://github.com/jaon13/MetaPouch-Public/issues</url>
+
+  <provides>
+    <binary>metapouch-gui</binary>
+    <binary>metapouch</binary>
+  </provides>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0" date="2026-12-27" />
+  </releases>
+</component>

@@ -18,14 +18,22 @@ struct LoadedFonts {
 }
 
 fn bundled_candidates(file_name: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::with_capacity(5);
+    let mut paths = Vec::with_capacity(9);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         // MSIX / portable release layout (`<app>\Fonts\*.ttf`).
         paths.push(dir.join("Fonts").join(file_name));
-        // Cargo dev/release layout (`target\<profile>\` -> `assets\fonts\`).
         if let Some(parent) = dir.parent() {
+            // Linux package layout (`.deb`, AppImage, Flatpak `/app`, Snap `$SNAP`).
+            paths.push(
+                parent
+                    .join("share")
+                    .join("metapouch")
+                    .join("fonts")
+                    .join(file_name),
+            );
+            // Cargo dev/release layout (`target\<profile>\` -> `assets\fonts\`).
             paths.push(parent.join("assets").join("fonts").join(file_name));
             if let Some(root) = parent.parent() {
                 paths.push(root.join("assets").join("fonts").join(file_name));
@@ -33,6 +41,17 @@ fn bundled_candidates(file_name: &str) -> Vec<PathBuf> {
         }
     }
     paths.push(PathBuf::from("assets").join("fonts").join(file_name));
+    paths.push(PathBuf::from("/usr/share/metapouch/fonts").join(file_name));
+    paths.push(PathBuf::from("/app/share/metapouch/fonts").join(file_name));
+    if let Some(snap) = std::env::var_os("SNAP").filter(|s| !s.is_empty()) {
+        paths.push(
+            PathBuf::from(snap)
+                .join("share")
+                .join("metapouch")
+                .join("fonts")
+                .join(file_name),
+        );
+    }
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         paths.push(
             PathBuf::from(local_app_data)
@@ -156,4 +175,20 @@ pub fn install_fonts_for_language(ctx: &egui::Context, lang: UiLanguage) -> usiz
         ctx.set_fonts(fonts);
     }
     loaded_count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_candidates_include_linux_package_paths() {
+        let candidates = bundled_candidates("Pretendard-Medium.ttf");
+        assert!(candidates.contains(&PathBuf::from(
+            "/usr/share/metapouch/fonts/Pretendard-Medium.ttf"
+        )));
+        assert!(candidates.contains(&PathBuf::from(
+            "/app/share/metapouch/fonts/Pretendard-Medium.ttf"
+        )));
+    }
 }

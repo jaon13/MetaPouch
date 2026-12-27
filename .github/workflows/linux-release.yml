@@ -1,0 +1,100 @@
+name: Linux Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            pkg-config \
+            desktop-file-utils \
+            appstream \
+            shared-mime-info \
+            libxml2-utils
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting, lints, and tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Run cargo-deny security and license checks
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: licenses advisories
+
+      - name: Validate freedesktop metadata and packaging script
+        run: |
+          desktop-file-validate packaging/linux/io.github.jaon13.MetaPouch.desktop
+          appstreamcli validate --no-net packaging/linux/io.github.jaon13.MetaPouch.metainfo.xml
+          xmllint --noout packaging/linux/metapouch-mime.xml
+          bash -n packaging/linux/build_linux.sh
+
+      - name: Download appimagetool
+        run: |
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          mkdir -p /tmp/appimagetool-bin
+          ln -sf /tmp/appimagetool /tmp/appimagetool-bin/appimagetool
+          echo "/tmp/appimagetool-bin" >> "${GITHUB_PATH}"
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "${GITHUB_ENV}"
+
+      - name: Build Linux packages
+        run: bash packaging/linux/build_linux.sh
+
+      - name: Verify release artifacts and binaries
+        run: |
+          set -euo pipefail
+          ls -la dist/linux/
+          for pattern in "dist/linux/*.tar.gz" "dist/linux/*.deb" "dist/linux/*.AppImage" "dist/linux/SHA256SUMS.txt"; do
+            matches=( ${pattern} )
+            if [[ ! -e "${matches[0]}" ]]; then
+              echo "error: missing expected artifact matching ${pattern}" >&2
+              exit 1
+            fi
+            for file in "${matches[@]}"; do
+              if [[ ! -s "${file}" ]]; then
+                echo "error: artifact is empty: ${file}" >&2
+                exit 1
+              fi
+            done
+          done
+          (cd dist/linux && sha256sum -c SHA256SUMS.txt)
+          ./target/release/metapouch-gui --self-test
+          ./target/release/metapouch --version
+          dpkg-deb --info dist/linux/*.deb
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MetaPouch-linux-x86_64
+          path: dist/linux/*
