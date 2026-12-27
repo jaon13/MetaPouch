@@ -32,5 +32,4 @@ modules:
       - type: archive
         url: https://github.com/jaon13/MetaPouch-Public/releases/download/v0.1.0/Meta-Pouch-0.1.0-linux-x86_64.tar.gz
         strip-components: 0
-        # UPDATE_FROM_SHA256SUMS_TXT before submitting a Flathub PR
-        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+        sha256: 117bc8a101e69830a46b388d663078ea192728f30f64a688afa7026c46ab071c
