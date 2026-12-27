@@ -1450,11 +1450,13 @@ name = "fastarc-gui"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crc32fast",
  "crossbeam-channel",
  "eframe",
  "egui",
  "egui_extras",
  "fastarc-core",
+ "flate2",
  "rfd",
  "serde",
  "serde_json",
