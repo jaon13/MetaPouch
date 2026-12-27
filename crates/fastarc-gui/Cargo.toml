@@ -1,0 +1,25 @@
+[package]
+name = "fastarc-gui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "metapouch-gui"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+fastarc-core.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+zeroize.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+rfd.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "fastarc-bench"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "fastarc-bench"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+fastarc-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+sha2.workspace = true
+walkdir.workspace = true
+tempfile.workspace = true

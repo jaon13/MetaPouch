@@ -1,0 +1,246 @@
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
+mod app;
+mod components;
+mod fonts;
+mod settings;
+mod theme;
+mod worker;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use app::FastArcApp;
+use components::metapy_jelly::{MetapyPhysics, MetapyVisualState};
+use fastarc_core::{CancelToken, CodecId, CompressOptions, FastArcEngine, FormatId, NoopProgress};
+use settings::{JellyMood, MetaPouchSettings};
+use theme::{CleanroomPalette, ThemeVariant, mood_accent};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--self-test") {
+        return run_self_test();
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("metapouch-gui {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    let demo_mode = args.iter().any(|a| a == "--demo");
+    let initial_archive = if demo_mode {
+        build_demo_archive()
+    } else {
+        args.first().map(PathBuf::from).filter(|p| p.exists())
+    };
+
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("MetaPouch")
+            .with_inner_size([1120.0, 720.0])
+            .with_min_inner_size([840.0, 560.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+
+    let res = eframe::run_native(
+        "MetaPouch",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(FastArcApp::new(cc, initial_archive, demo_mode)))),
+    );
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("metapouch-gui launch error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Create a deterministic showcase `.mpch` archive in temp storage containing Korean logs,
+/// Rust source, and binary telemetry samples.
+fn build_demo_archive() -> Option<PathBuf> {
+    let root = std::env::temp_dir().join("metapouch_demo_src");
+    let arc = std::env::temp_dir().join("metapouch_demo.mpch");
+    fs::create_dir_all(root.join("logs")).ok()?;
+    fs::create_dir_all(root.join("engine")).ok()?;
+
+    fs::write(
+        root.join("logs/한글_텔레메트리.jsonl"),
+        "{\"ts\":\"2026-12-27T12:10:00Z\",\"engine\":\"MetaPouch\",\"mode\":\"METAPY_JELLY\",\"mb_s\":2991.5}\n"
+            .repeat(800),
+    )
+    .ok()?;
+    fs::write(
+        root.join("engine/renderer_core.rs"),
+        "pub fn render_metapy_jelly() { /* Metapy SDF shader 60fps */ }\n".repeat(400),
+    )
+    .ok()?;
+    fs::write(root.join("engine/physics_world.bin"), vec![0x42u8; 180_000]).ok()?;
+    for i in 0..10 {
+        fs::write(
+            root.join(format!("logs/shard_{i:02}.log")),
+            format!("[INFO] pouch shard {i} verified blake3 OK\n").repeat(220 * (i + 1)),
+        )
+        .ok()?;
+    }
+
+    let opts = CompressOptions {
+        format: Some(FormatId::Mpch),
+        codec: Some(CodecId::Zstd),
+        level: Some(3),
+        align_4k: true,
+        ..CompressOptions::default()
+    };
+    FastArcEngine::compress(&[root], &arc, &opts, &NoopProgress, &CancelToken::new()).ok()?;
+    Some(arc)
+}
+
+/// Headless sanity check verifying palettes, all 4 Metapy moods, spring-damper physics,
+/// settings defaults, and throughput chart peak tracking.
+fn run_self_test() -> ExitCode {
+    let dark = CleanroomPalette::for_variant(ThemeVariant::Dark);
+    let light = CleanroomPalette::for_variant(ThemeVariant::Light);
+    if dark.window_bg == light.window_bg {
+        eprintln!("self-test failed: Dark/Light palettes must differ");
+        return ExitCode::FAILURE;
+    }
+
+    let moods = JellyMood::all();
+    if moods.len() != 4 {
+        eprintln!("self-test failed: expected 4 Metapy moods");
+        return ExitCode::FAILURE;
+    }
+    for &mood in moods {
+        let (c1, c2, c3, c4) = mood.shader_colors();
+        let (pa, pb, ring) = mood_accent(mood);
+        if c1 == c2 && c2 == c3 && c3 == c4 {
+            eprintln!("self-test failed: mood {:?} shader colors are flat", mood);
+            return ExitCode::FAILURE;
+        }
+        if pa == pb && pb == ring {
+            eprintln!("self-test failed: mood {:?} accent colors are flat", mood);
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let mut phys = MetapyPhysics::new(JellyMood::Blush);
+    phys.poke();
+    phys.trigger_wrong_password();
+    phys.step(
+        0.016,
+        MetapyVisualState::Idle,
+        JellyMood::Blush,
+        (0.2, -0.1),
+    );
+    if phys.wrong_tint() <= 0.0 || !phys.time_s().is_finite() {
+        eprintln!("self-test failed: MetapyPhysics did not respond to poke/wrong_password");
+        return ExitCode::FAILURE;
+    }
+
+    let defaults = MetaPouchSettings::default();
+    if defaults.mood != JellyMood::Blush || defaults.mcp_ai_enabled {
+        eprintln!("self-test failed: unexpected MetaPouchSettings defaults");
+        return ExitCode::FAILURE;
+    }
+
+    let mut chart = components::throughput_chart::ThroughputChart::new();
+    chart.push(1200.0);
+    chart.push(2991.5);
+    if (chart.peak() - 2991.5).abs() > 1e-6 {
+        eprintln!("self-test failed: chart peak mismatch");
+        return ExitCode::FAILURE;
+    }
+
+    println!("metapouch-gui self-test PASS (Metapy Jelly OK, Moods OK, Settings OK, Chart OK)");
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use components::virtual_grid::{
+        CategoryFilter, SortColumn, SortState, format_bytes, rebuild_view_indices,
+    };
+    use fastarc_core::EntryMeta;
+
+    #[test]
+    fn cleanroom_palette_and_metapy_moods_work() {
+        let dark = CleanroomPalette::for_variant(ThemeVariant::Dark);
+        let light = CleanroomPalette::for_variant(ThemeVariant::Light);
+        assert_eq!(dark.accent, egui::Color32::from_rgb(0x81, 0x8C, 0xF8));
+        assert_eq!(light.window_bg, egui::Color32::from_rgb(0xF3, 0xF4, 0xFB));
+
+        assert_eq!(JellyMood::all().len(), 4);
+        assert_ne!(
+            mood_accent(JellyMood::Blush).0,
+            mood_accent(JellyMood::Azure).0
+        );
+        assert_ne!(
+            mood_accent(JellyMood::Peach).0,
+            mood_accent(JellyMood::Aurora).0
+        );
+    }
+
+    #[test]
+    fn metapy_physics_and_settings_defaults() {
+        let defaults = MetaPouchSettings::default();
+        assert_eq!(defaults.mood, JellyMood::Blush);
+        assert!(!defaults.mcp_ai_enabled);
+        assert!(defaults.dup_check);
+
+        let mut phys = MetapyPhysics::new(JellyMood::Azure);
+        phys.poke();
+        phys.step(0.016, MetapyVisualState::Idle, JellyMood::Azure, (0.3, 0.2));
+        assert!(phys.time_s() > 0.0);
+        phys.trigger_wrong_password();
+        assert!(phys.wrong_tint() > 0.0);
+    }
+
+    #[test]
+    fn virtual_grid_filter_and_sort_work() {
+        let entries = vec![
+            EntryMeta {
+                path: "b.txt".to_owned(),
+                is_dir: false,
+                uncompressed_size: 100,
+                compressed_size: 50,
+                codec: CodecId::Zstd,
+                modified_unix_secs: None,
+                unix_mode: None,
+                checksum_hex: None,
+                encrypted: false,
+            },
+            EntryMeta {
+                path: "a.bin".to_owned(),
+                is_dir: false,
+                uncompressed_size: 4096,
+                compressed_size: 2048,
+                codec: CodecId::Lz4,
+                modified_unix_secs: None,
+                unix_mode: None,
+                checksum_hex: None,
+                encrypted: false,
+            },
+        ];
+        let view = rebuild_view_indices(&entries, "", CategoryFilter::All, SortState::default());
+        assert_eq!(view, vec![1, 0]);
+        let files_only =
+            rebuild_view_indices(&entries, "", CategoryFilter::Files, SortState::default());
+        assert_eq!(files_only, vec![1, 0]);
+        let by_sz = rebuild_view_indices(
+            &entries,
+            "",
+            CategoryFilter::All,
+            SortState {
+                column: SortColumn::RawSize,
+                ascending: false,
+            },
+        );
+        assert_eq!(by_sz, vec![1, 0]);
+        assert_eq!(format_bytes(2048), "2.0 KiB");
+    }
+}

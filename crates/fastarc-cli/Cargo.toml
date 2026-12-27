@@ -1,0 +1,19 @@
+[package]
+name = "fastarc-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "metapouch"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+fastarc-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

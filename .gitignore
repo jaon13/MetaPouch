@@ -1,0 +1,19 @@
+# Build artifacts
+/target
+
+# Temp & backup files
+*.tmp
+*.bak
+**/*.rs.bk
+*.log
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Archive artifacts
+*.mpch
+*.farc
+*.zip
+*.7z
+*.tar.*
