@@ -20,7 +20,8 @@ use crate::assistant::overlay::{OverlayAction, OverlayState};
 use crate::assistant::{AssistantEvent, AssistantHandle, push_mcp_inbox};
 use crate::components::hex_viewer::{EntryPreview, InspectorTab, show_inspector};
 use crate::components::metapy_jelly::{
-    MetapyGlRenderer, MetapyPhysics, MetapyVisualState, show_metapy_widget,
+    MetapyAdProps, MetapyGlRenderer, MetapyPhysics, MetapyVisualState, paint_metapy_ad_props,
+    show_metapy_widget,
 };
 use crate::components::quick_jump::{PaletteAction, ToastHost, ToastKind, show_quick_jump};
 use crate::components::throughput_chart::ThroughputChart;
@@ -37,6 +38,20 @@ use crate::worker::{WorkerBridge, WorkerEvent};
 
 const PREVIEW_MAX_BYTES: usize = 64 * 1024;
 const METAPY_SIZE: f32 = 200.0;
+const SPONSOR_INQUIRY_URL: &str = "https://github.com/jaon13/MetaPouch/issues";
+const SPONSOR_DEMO_STAGES: &[(&str, &str, &str)] = &[
+    (
+        "저기요~! 여기 광고 달아보실래요?",
+        "광고 문의",
+        "AD · SPONSOR",
+    ),
+    (
+        "추적 없는 100% 오프라인 자리예요!",
+        "제휴 환영",
+        "100% OFFLINE",
+    ),
+    ("기업 라이선스 · 제휴 환영해요!", "B2B 문의", "ENTERPRISE"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum AppMode {
@@ -315,6 +330,9 @@ pub struct FastArcApp {
     allow_exit: bool,
     exit_requested_at: Option<Instant>,
     main_chrome_applied: bool,
+    demo_mode: bool,
+    sponsor_ad_visible: bool,
+    demo_ad_stage: usize,
 }
 
 impl FastArcApp {
@@ -438,6 +456,9 @@ impl FastArcApp {
             allow_exit: false,
             exit_requested_at: None,
             main_chrome_applied: false,
+            demo_mode,
+            sponsor_ad_visible: true,
+            demo_ad_stage: 0,
         }
     }
 
@@ -1627,6 +1648,24 @@ impl FastArcApp {
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
+                        let (accent_a, _accent_b, _ring) = mood_accent(self.settings.mood);
+                        let sponsor_btn = egui::Button::new(
+                            RichText::new("기업 라이선스 · 광고/제휴 문의")
+                                .size(11.5)
+                                .color(accent_a),
+                        )
+                        .fill(palette.neutral_badge_bg)
+                        .stroke(Stroke::new(0.8_f32, palette.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .min_size(Vec2::new(ui.available_width(), 28.0));
+                        if ui.add(sponsor_btn).clicked() {
+                            ctx.copy_text(SPONSOR_INQUIRY_URL.to_owned());
+                            self.toasts.push(
+                                ToastKind::Info,
+                                "라이선스 · 광고/제휴 문의 링크를 복사했어요.",
+                            );
+                        }
+                        ui.add_space(4.0);
                         let quit_btn = egui::Button::new(
                             RichText::new("MetaPouch 완전 종료")
                                 .size(11.5)
@@ -1708,7 +1747,29 @@ impl FastArcApp {
         accent_a: Color32,
         accent_b: Color32,
     ) {
-        let top_pad = (ui.available_height() * 0.08).clamp(8.0, 48.0);
+        let show_ad_props = self.sponsor_ad_visible
+            && self.active_job.is_none()
+            && !(self.mode == AppMode::Archive && self.locked);
+        if show_ad_props && self.demo_mode {
+            const STAGE_LEN: f32 = 3.2;
+            let t = self.metapy_phys.time_s();
+            let stage = ((t / STAGE_LEN) as usize) % SPONSOR_DEMO_STAGES.len();
+            let elapsed_in_stage = t % STAGE_LEN;
+            if stage != self.demo_ad_stage {
+                self.demo_ad_stage = stage;
+                self.metapy_phys.poke();
+                self.metapy_phys.spawn_droplets(5, true, self.settings.mood);
+            }
+            self.metapy_phys.set_speaking(elapsed_in_stage < 2.25);
+        } else {
+            self.metapy_phys.set_speaking(false);
+        }
+
+        let top_pad = if show_ad_props {
+            (ui.available_height() * 0.10).clamp(52.0, 68.0)
+        } else {
+            (ui.available_height() * 0.08).clamp(8.0, 48.0)
+        };
         ui.add_space(top_pad);
 
         // Metapy Jelly widget (200x200)
@@ -1724,6 +1785,48 @@ impl FastArcApp {
             self.gl_renderer.as_ref(),
             dark_mode,
         );
+
+        if show_ad_props {
+            let (full_speech, panel_title, panel_sub) = if self.demo_mode {
+                SPONSOR_DEMO_STAGES[self.demo_ad_stage]
+            } else {
+                (
+                    "기업 라이선스 · 광고/제휴 문의 환영해요!",
+                    "광고 문의",
+                    "AD · SPONSOR",
+                )
+            };
+            let speech_buf;
+            let speech_text = if self.demo_mode {
+                let elapsed_in_stage = self.metapy_phys.time_s() % 3.2;
+                let total_chars = full_speech.chars().count();
+                let frac = (elapsed_in_stage / 1.35).clamp(0.0, 1.0);
+                let visible_chars = ((total_chars as f32 * frac).ceil() as usize).max(1);
+                speech_buf = full_speech.chars().take(visible_chars).collect::<String>();
+                speech_buf.as_str()
+            } else {
+                full_speech
+            };
+            let props = MetapyAdProps {
+                speech_text,
+                panel_title,
+                panel_sub,
+                dark_mode,
+            };
+            let (panel_resp, dismiss_clicked) =
+                paint_metapy_ad_props(ui, rect, self.settings.mood, &self.metapy_phys, &props);
+            if dismiss_clicked {
+                self.sponsor_ad_visible = false;
+                self.metapy_phys.set_speaking(false);
+            }
+            if panel_resp.clicked() {
+                ctx.copy_text(SPONSOR_INQUIRY_URL.to_owned());
+                self.metapy_phys.poke();
+                self.metapy_phys.spawn_droplets(5, true, self.settings.mood);
+                self.toasts
+                    .push(ToastKind::Info, "광고 · 제휴 문의 링크를 복사했어요.");
+            }
+        }
 
         ui.add_space(12.0);
 
@@ -3060,6 +3163,7 @@ impl eframe::App for FastArcApp {
         // Smooth 60fps during animations/jobs, low-power gentle breathing at idle.
         if self.active_job.is_some()
             || self.is_hovering_drop
+            || self.demo_mode
             || self.metapy_phys.is_animating(state)
         {
             ctx.request_repaint_after(Duration::from_millis(16));

@@ -35,10 +35,10 @@ _Last updated: 2026-12-27_
 ### 5. 보증 부인 및 책임 제한
 본 소프트웨어는 **"있는 그대로(AS-IS)"** 제공되며, 상품성·특정 목적 적합성·비침해성을 포함한 어떠한 명시적 또는 묵시적 보증도 하지 않습니다. 관련 법령이 허용하는 최대 범위 내에서 저작권자는 소프트웨어 사용 또는 사용 불가로 인한 직접적·간접적·부수적·결과적 손해(데이터 손실 포함)에 대해 책임을 지지 않습니다.
 
-### 6. 기업 라이선스 문의
+### 6. 기업 라이선스 및 제휴·스폰서 광고 문의
 - **발행자**: 김제언 (`Meta-Pouch`)
 - **Microsoft Store ID**: `9N3NNPJR0C6P`
-- **문의**: [GitHub Issues](https://github.com/jaon13/MetaPouch/issues) (또는 발행자 공식 연락처)
+- **문의**: [GitHub Issues](https://github.com/jaon13/MetaPouch/issues) (기업 볼륨/전사 라이선스 및 추적 없는 오프라인 직접 스폰서·광고 문의)
 
 ---
 
@@ -71,7 +71,7 @@ The Software incorporates third-party open-source libraries distributed under pe
 ### 5. Disclaimer of Warranty & Limitation of Liability
 The Software is provided **"AS IS"**, without warranty of any kind, express or implied, including but not limited to merchantability, fitness for a particular purpose, and non-infringement. To the maximum extent permitted by applicable law, the copyright holder shall not be liable for any direct, indirect, incidental, special, or consequential damages (including loss of data) arising from the use of or inability to use the Software.
 
-### 6. Commercial Licensing Inquiries
+### 6. Commercial Licensing & Direct Sponsorship Inquiries
 - **Publisher**: 김제언 (`Meta-Pouch`)
 - **Microsoft Store ID**: `9N3NNPJR0C6P`
-- **Contact**: [GitHub Issues](https://github.com/jaon13/MetaPouch/issues)
+- **Contact**: [GitHub Issues](https://github.com/jaon13/MetaPouch/issues) (enterprise/volume licensing and offline, tracking-free direct sponsorship inquiries)

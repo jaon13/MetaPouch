@@ -65,6 +65,7 @@ pub struct MetapyPhysics {
     energy: f32,
     wrong_tint: f32,
     happy_until_s: f32,
+    speaking: bool,
     time_s: f32,
     cur_c1: [f32; 3],
     cur_c2: [f32; 3],
@@ -96,6 +97,7 @@ impl MetapyPhysics {
             energy: 0.08,
             wrong_tint: 0.0,
             happy_until_s: 0.0,
+            speaking: false,
             time_s: 0.0,
             cur_c1: c1,
             cur_c2: c2,
@@ -288,6 +290,18 @@ impl MetapyPhysics {
         self.droplets.retain(|d| d.life > 0.0);
     }
 
+    /// Set whether Metapy is actively speaking (drives animated talking mouth & wave energy).
+    pub fn set_speaking(&mut self, speaking: bool) {
+        self.speaking = speaking;
+    }
+
+    /// Returns `true` while Metapy is actively speaking.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_speaking(&self) -> bool {
+        self.speaking
+    }
+
     /// Returns `true` while any lively continuous animation or transient impulse is active.
     #[must_use]
     pub fn is_animating(&self, state: MetapyVisualState) -> bool {
@@ -303,6 +317,7 @@ impl MetapyPhysics {
             )
             || self.wrong_tint > 0.005
             || self.time_s < self.happy_until_s
+            || self.speaking
             || !self.droplets.is_empty()
             || moving_spring
             || self.blink > 0.01
@@ -1306,6 +1321,23 @@ fn paint_metapy_face(
             [mouth_c + Vec2::new(-w, 0.0), mouth_c + Vec2::new(w, 0.0)],
             mouth_stroke,
         );
+    } else if phys.speaking {
+        let open = ((phys.time_s * 13.0).sin() * 0.5 + 0.5).powf(1.35);
+        let rx = (unit * (0.042 - open * 0.008) * phys.sx).max(1.8);
+        let ry = (unit * (0.014 + open * 0.040) * phys.sy).max(1.5);
+        painter.add(EllipseShape {
+            center: mouth_c,
+            radius: Vec2::new(rx, ry),
+            fill: Color32::from_rgb(0xFF, 0x6E, 0x99),
+            stroke: mouth_stroke,
+        });
+        if open > 0.35 {
+            painter.add(EllipseShape::filled(
+                mouth_c + Vec2::new(0.0, ry * 0.34),
+                Vec2::new(rx * 0.62, ry * 0.40),
+                Color32::from_rgb(0xFF, 0xA8, 0xC2),
+            ));
+        }
     } else {
         let segs = 12usize;
         let r = unit * if is_happy { 0.058 } else { 0.048 };
@@ -1350,6 +1382,349 @@ fn paint_chevron_eye(
         center + Vec2::new(-dir * size * 0.7, size * 0.55),
     ];
     painter.add(Shape::line(pts, stroke));
+}
+
+/// Content and styling for Metapy's floating speech bubble and handheld waving signboard.
+pub struct MetapyAdProps<'a> {
+    pub speech_text: &'a str,
+    pub panel_title: &'a str,
+    pub panel_sub: &'a str,
+    pub dark_mode: bool,
+}
+
+/// Render Metapy's floating frosted speech bubble above its head and a waving wooden-stick
+/// signboard gripped by a squishy jelly paw on its right side.
+///
+/// Uses the parent `ui.painter()` so props float freely outside `metapy_rect`.
+/// Returns `(panel_click_response, dismiss_clicked)`.
+pub fn paint_metapy_ad_props(
+    ui: &mut Ui,
+    metapy_rect: Rect,
+    mood: JellyMood,
+    phys: &MetapyPhysics,
+    props: &MetapyAdProps<'_>,
+) -> (egui::Response, bool) {
+    let unit = metapy_rect.width().min(metapy_rect.height()) / 2.64;
+    let body_cx = metapy_rect.center().x + phys.ox * unit;
+    let body_cy = metapy_rect.center().y - phys.oy * unit;
+    let (accent_a, accent_b, _ring) = mood_accent(mood);
+    let container = ui.max_rect();
+
+    // --- A. Floating Frosted Speech Bubble ABOVE Metapy ---
+    let bob = (phys.time_s * 2.6).sin() * 2.4;
+    let text_color = if props.dark_mode {
+        Color32::from_rgb(0xF8, 0xFA, 0xFC)
+    } else {
+        Color32::from_rgb(0x1E, 0x1B, 0x2E)
+    };
+    let wrap_w = (container.width() - 56.0).clamp(140.0, 290.0);
+    let speech_galley = ui.painter().layout(
+        props.speech_text.to_owned(),
+        FontId::proportional(12.2),
+        text_color,
+        wrap_w,
+    );
+    let bw = (speech_galley.size().x + 42.0).clamp(120.0, (container.width() - 12.0).max(140.0));
+    let bh = (speech_galley.size().y + 16.0).max(34.0);
+    let bubble_bottom = body_cy - unit * 1.12 + bob;
+    let bubble_top = bubble_bottom - bh;
+    let min_cx = container.left() + 6.0 + bw * 0.5;
+    let max_cx = container.right() - 6.0 - bw * 0.5;
+    let bubble_cx = if min_cx <= max_cx {
+        body_cx.clamp(min_cx, max_cx)
+    } else {
+        container.center().x
+    };
+    let bubble_rect = Rect::from_min_max(
+        Pos2::new(bubble_cx - bw * 0.5, bubble_top),
+        Pos2::new(bubble_cx + bw * 0.5, bubble_bottom),
+    );
+
+    // Reserve interaction rects before painting visuals
+    let close_center = Pos2::new(bubble_rect.right() - 13.0, bubble_rect.center().y);
+    let close_rect = Rect::from_center_size(close_center, Vec2::splat(16.0));
+    let close_resp = ui
+        .interact(close_rect, ui.id().with("metapy_ad_close"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("말풍선 · 판넬 숨기기");
+    let mut dismiss_clicked = close_resp.clicked();
+
+    // --- B. Handheld Waving Signboard ("판넬") + Squishy Jelly Paw ---
+    let hand_pos = Pos2::new(
+        body_cx + unit * 1.12 * phys.sx,
+        body_cy + unit * 0.24 * phys.sy,
+    );
+    let wave_angle = if phys.speaking {
+        0.22 + (phys.time_s * 5.2).sin() * 0.09
+    } else {
+        0.18 + (phys.time_s * 1.9).sin() * 0.04
+    };
+    let right_dir = Vec2::new(wave_angle.cos(), wave_angle.sin());
+    let down_dir = Vec2::new(-wave_angle.sin(), wave_angle.cos());
+    let up_dir = -down_dir;
+
+    let stick_bottom = hand_pos - up_dir * (unit * 0.22);
+    let stick_top = hand_pos + up_dir * (unit * 0.26);
+    let board_w = 94.0_f32;
+    let board_h = 54.0_f32;
+    let board_center = stick_top + up_dir * (board_h * 0.44);
+
+    let panel_hit_rect =
+        Rect::from_center_size(board_center, Vec2::new(board_w + 8.0, board_h + 8.0));
+    let panel_resp = ui
+        .interact(
+            panel_hit_rect,
+            ui.id().with("metapy_ad_panel"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("클릭하면 광고 · 제휴 문의 링크가 복사돼요");
+    if panel_resp.secondary_clicked() {
+        dismiss_clicked = true;
+    }
+
+    let painter = ui.painter();
+
+    // Paint speech bubble drop shadow, body, tail, text, and dismiss ×
+    let bubble_bg = if props.dark_mode {
+        Color32::from_rgba_unmultiplied(0x16, 0x18, 0x2E, 236)
+    } else {
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 244)
+    };
+    let bubble_border =
+        Color32::from_rgba_unmultiplied(accent_a.r(), accent_a.g(), accent_a.b(), 155);
+    let cr = CornerRadius::same(16);
+    let shadow_rect = bubble_rect.translate(Vec2::new(0.0, 4.0));
+    painter.rect_filled(
+        shadow_rect,
+        cr,
+        Color32::from_rgba_unmultiplied(0x0A, 0x06, 0x14, if props.dark_mode { 95 } else { 32 }),
+    );
+    painter.rect_filled(bubble_rect, cr, bubble_bg);
+    painter.rect_stroke(
+        bubble_rect,
+        cr,
+        Stroke::new(1.2_f32, bubble_border),
+        egui::StrokeKind::Inside,
+    );
+
+    let tail_x = body_cx.clamp(bubble_rect.left() + 16.0, bubble_rect.right() - 16.0);
+    let tail_l = Pos2::new(tail_x - 6.5, bubble_bottom - 1.2);
+    let tail_r = Pos2::new(tail_x + 6.5, bubble_bottom - 1.2);
+    let tail_tip = Pos2::new(tail_x, bubble_bottom + 8.5);
+    painter.add(Shape::convex_polygon(
+        vec![tail_l, tail_r, tail_tip],
+        bubble_bg,
+        Stroke::NONE,
+    ));
+    painter.line_segment([tail_l, tail_tip], Stroke::new(1.2_f32, bubble_border));
+    painter.line_segment([tail_r, tail_tip], Stroke::new(1.2_f32, bubble_border));
+
+    let text_area_w = bubble_rect.width() - 22.0;
+    let text_pos = Pos2::new(
+        bubble_rect.left() + (text_area_w - speech_galley.size().x) * 0.5 + 3.0,
+        bubble_rect.center().y - speech_galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, speech_galley, text_color);
+
+    if close_resp.hovered() {
+        painter.circle_filled(
+            close_center,
+            7.5,
+            Color32::from_rgba_unmultiplied(accent_a.r(), accent_a.g(), accent_a.b(), 44),
+        );
+    }
+    let close_fg = if close_resp.hovered() {
+        text_color
+    } else if props.dark_mode {
+        Color32::from_rgba_unmultiplied(0xCB, 0xD5, 0xE1, 165)
+    } else {
+        Color32::from_rgba_unmultiplied(0x47, 0x55, 0x69, 175)
+    };
+    let xs = Stroke::new(1.2_f32, close_fg);
+    painter.line_segment(
+        [
+            close_center + Vec2::new(-3.2, -3.2),
+            close_center + Vec2::new(3.2, 3.2),
+        ],
+        xs,
+    );
+    painter.line_segment(
+        [
+            close_center + Vec2::new(-3.2, 3.2),
+            close_center + Vec2::new(3.2, -3.2),
+        ],
+        xs,
+    );
+
+    // Paint wooden picket stick (behind paw)
+    painter.line_segment(
+        [stick_bottom, stick_top],
+        Stroke::new(5.4_f32, Color32::from_rgb(0x8B, 0x5A, 0x3C)),
+    );
+    painter.line_segment(
+        [stick_bottom, stick_top],
+        Stroke::new(2.8_f32, Color32::from_rgb(0xD9, 0xA7, 0x7A)),
+    );
+
+    // Paint tilted rounded-rect signboard + drop shadow + glowing border
+    let board_shadow_pts = rotated_rounded_rect_pts(
+        board_center + Vec2::new(0.0, 3.0),
+        right_dir,
+        down_dir,
+        board_w,
+        board_h,
+        10.0,
+    );
+    painter.add(Shape::convex_polygon(
+        board_shadow_pts,
+        Color32::from_rgba_unmultiplied(0x0A, 0x06, 0x14, if props.dark_mode { 110 } else { 42 }),
+        Stroke::NONE,
+    ));
+
+    let base_board_bg = if props.dark_mode {
+        Color32::from_rgb(0x1B, 0x1E, 0x38)
+    } else {
+        Color32::from_rgb(0xFF, 0xFD, 0xF9)
+    };
+    let board_bg = if panel_resp.hovered() {
+        lerp_color(
+            base_board_bg,
+            accent_a,
+            if props.dark_mode { 0.14 } else { 0.08 },
+        )
+    } else {
+        base_board_bg
+    };
+    let board_border = lerp_color(accent_a, accent_b, 0.45);
+    let board_pts =
+        rotated_rounded_rect_pts(board_center, right_dir, down_dir, board_w, board_h, 10.0);
+    painter.add(Shape::convex_polygon(
+        board_pts,
+        board_bg,
+        Stroke::new(1.8_f32, board_border),
+    ));
+
+    // Thin top accent strip inside the signboard
+    let strip_center = board_center + down_dir * (-board_h * 0.5 + 6.0);
+    let strip_pts =
+        rotated_rounded_rect_pts(strip_center, right_dir, down_dir, board_w - 18.0, 4.0, 2.0);
+    painter.add(Shape::convex_polygon(
+        strip_pts,
+        Color32::from_rgba_unmultiplied(accent_a.r(), accent_a.g(), accent_a.b(), 185),
+        Stroke::NONE,
+    ));
+
+    // Rotated sub-label & main title on the signboard
+    let sub_galley =
+        painter.layout_no_wrap(props.panel_sub.to_owned(), FontId::monospace(8.5), accent_a);
+    let sub_pos = board_center
+        + right_dir * (-sub_galley.size().x * 0.5)
+        + down_dir * (-7.5 - sub_galley.size().y * 0.5);
+    let mut sub_shape = egui::epaint::TextShape::new(sub_pos, sub_galley, accent_a);
+    sub_shape.angle = wave_angle;
+    painter.add(Shape::Text(sub_shape));
+
+    let title_color = if props.dark_mode {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0x22, 0x1A, 0x33)
+    };
+    let title_galley = painter.layout_no_wrap(
+        props.panel_title.to_owned(),
+        FontId::proportional(13.5),
+        title_color,
+    );
+    let title_pos = board_center
+        + right_dir * (-title_galley.size().x * 0.5)
+        + down_dir * (9.5 - title_galley.size().y * 0.5);
+    let mut title_shape = egui::epaint::TextShape::new(title_pos, title_galley, title_color);
+    title_shape.angle = wave_angle;
+    painter.add(Shape::Text(title_shape));
+
+    // Pulsing 4-point sparkles near signboard corners
+    let sp1 = 0.72 + (phys.time_s * 4.0).sin() * 0.28;
+    let sp2 = 0.72 + (phys.time_s * 4.0 + 1.8).sin() * 0.28;
+    let sparkle_r_pos =
+        board_center + right_dir * (board_w * 0.5 + 3.0) + down_dir * (-board_h * 0.5 + 2.0);
+    let sparkle_l_pos =
+        board_center + right_dir * (-board_w * 0.5 - 3.0) + down_dir * (-board_h * 0.5 - 1.0);
+    paint_four_point_sparkle(
+        painter,
+        sparkle_r_pos,
+        6.2 * sp1,
+        Color32::from_rgb(0xFD, 0xE0, 0x47),
+    );
+    paint_four_point_sparkle(painter, sparkle_l_pos, 4.8 * sp2, accent_a);
+
+    // Squishy jelly arm bridge + paw gripping ON TOP of the wooden stick
+    let (c1, c2, _c3, _c4) = phys.colors();
+    let arm_col = rgb_f32_to_color32(lerp_rgb(c1, c2, 0.5), 240);
+    let paw_col = rgb_f32_to_color32(c2, 245);
+    let rim_col = rgb_f32_to_color32(c1, 210);
+    let arm_pos = Pos2::new(
+        body_cx + unit * 0.87 * phys.sx,
+        body_cy + unit * 0.23 * phys.sy,
+    );
+    painter.add(EllipseShape::filled(
+        arm_pos,
+        Vec2::new(unit * 0.29, unit * 0.095),
+        arm_col,
+    ));
+    painter.add(EllipseShape {
+        center: hand_pos,
+        radius: Vec2::new(unit * 0.135, unit * 0.115),
+        fill: paw_col,
+        stroke: Stroke::new(1.2_f32, rim_col),
+    });
+    painter.circle_filled(
+        hand_pos + Vec2::new(-3.0, -3.5),
+        (unit * 0.032).max(1.8),
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 220),
+    );
+
+    (panel_resp, dismiss_clicked)
+}
+
+fn rotated_rounded_rect_pts(
+    center: Pos2,
+    right_dir: Vec2,
+    down_dir: Vec2,
+    w: f32,
+    h: f32,
+    r: f32,
+) -> Vec<Pos2> {
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let r = r.min(hw).min(hh);
+    let corners = [
+        (hw - r, hh - r, 0.0_f32),
+        (-hw + r, hh - r, std::f32::consts::FRAC_PI_2),
+        (-hw + r, -hh + r, std::f32::consts::PI),
+        (hw - r, -hh + r, 3.0 * std::f32::consts::FRAC_PI_2),
+    ];
+    let steps = 6usize;
+    let mut pts = Vec::with_capacity(corners.len() * steps);
+    for (cx, cy, a0) in corners {
+        for i in 0..steps {
+            let a = a0 + (i as f32 / (steps - 1) as f32) * std::f32::consts::FRAC_PI_2;
+            let lx = cx + a.cos() * r;
+            let ly = cy + a.sin() * r;
+            pts.push(center + right_dir * lx + down_dir * ly);
+        }
+    }
+    pts
+}
+
+fn paint_four_point_sparkle(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
+    let inner = radius * 0.28;
+    let mut pts = Vec::with_capacity(8);
+    for i in 0..8 {
+        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let r = if i % 2 == 0 { radius } else { inner };
+        pts.push(center + Vec2::new(a.cos() * r, a.sin() * r));
+    }
+    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -1417,5 +1792,16 @@ mod tests {
         assert!((cur_c1[0] - target_c1[0]).abs() < 0.02);
         assert!((cur_c1[1] - target_c1[1]).abs() < 0.02);
         assert!((cur_c1[2] - target_c1[2]).abs() < 0.02);
+    }
+
+    #[test]
+    fn speaking_keeps_metapy_animating() {
+        let mut phys = MetapyPhysics::new(JellyMood::Blush);
+        assert!(!phys.is_speaking());
+        phys.set_speaking(true);
+        assert!(phys.is_speaking());
+        assert!(phys.is_animating(MetapyVisualState::Idle));
+        phys.set_speaking(false);
+        assert!(!phys.is_speaking());
     }
 }
