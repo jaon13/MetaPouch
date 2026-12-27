@@ -51,37 +51,42 @@ impl ToastHost {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, palette: &CleanroomPalette) {
+    pub fn show_inline(&mut self, ui: &mut egui::Ui, palette: &CleanroomPalette, max_width: f32) {
         let now = Instant::now();
         self.items.retain(|t| t.expires_at > now);
         if self.items.is_empty() {
             return;
         }
-        egui::Area::new(egui::Id::new("toast_host"))
-            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -34.0))
-            .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    for item in &self.items {
-                        let (fg, bg) = match item.kind {
-                            ToastKind::Info => (palette.info, palette.info_bg),
-                            ToastKind::Success => (palette.success, palette.success_bg),
-                            ToastKind::Warning => (palette.warning, palette.warning_bg),
-                            ToastKind::Danger => (palette.danger, palette.danger_bg),
-                        };
-                        egui::Frame::new()
-                            .fill(bg)
-                            .stroke(Stroke::new(1.0_f32, fg))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_max_width(360.0);
-                                ui.label(RichText::new(&item.message).size(12.0).color(fg));
-                            });
-                        ui.add_space(4.0);
-                    }
-                });
-            });
-        ctx.request_repaint_after(Duration::from_millis(200));
+        let width = max_width.clamp(160.0, 340.0);
+        let start = self.items.len().saturating_sub(3);
+        ui.vertical_centered(|ui| {
+            for item in &self.items[start..] {
+                let (fg, bg) = match item.kind {
+                    ToastKind::Info => (palette.info, palette.info_bg),
+                    ToastKind::Success => (palette.success, palette.success_bg),
+                    ToastKind::Warning => (palette.warning, palette.warning_bg),
+                    ToastKind::Danger => (palette.danger, palette.danger_bg),
+                };
+                let pill_bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 218);
+                egui::Frame::new()
+                    .fill(pill_bg)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 155),
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.set_max_width(width);
+                        ui.add(
+                            egui::Label::new(RichText::new(&item.message).size(11.5).color(fg))
+                                .wrap(),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+        });
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
 }
 

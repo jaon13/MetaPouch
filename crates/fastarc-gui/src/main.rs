@@ -4,6 +4,7 @@
 )]
 
 mod app;
+mod assistant;
 mod components;
 mod fonts;
 mod settings;
@@ -31,10 +32,14 @@ fn main() -> ExitCode {
     }
 
     let demo_mode = args.iter().any(|a| a == "--demo");
+    let tray_mode = args.iter().any(|a| a == "--tray" || a == "--assistant");
     let initial_archive = if demo_mode {
         build_demo_archive()
     } else {
-        args.first().map(PathBuf::from).filter(|p| p.exists())
+        args.iter()
+            .find(|a| !a.starts_with("--"))
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
     };
 
     let native_options = eframe::NativeOptions {
@@ -49,7 +54,14 @@ fn main() -> ExitCode {
     let res = eframe::run_native(
         "MetaPouch",
         native_options,
-        Box::new(move |cc| Ok(Box::new(FastArcApp::new(cc, initial_archive, demo_mode)))),
+        Box::new(move |cc| {
+            Ok(Box::new(FastArcApp::new(
+                cc,
+                initial_archive,
+                demo_mode,
+                tray_mode,
+            )))
+        }),
     );
     match res {
         Ok(()) => ExitCode::SUCCESS,

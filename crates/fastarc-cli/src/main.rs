@@ -1,3 +1,6 @@
+mod inbox;
+mod mcp;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -146,6 +149,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Start the stdio JSON-RPC 2.0 MCP server for AI clients
+    Mcp,
+
+    /// Print a ready-to-paste mcpServers.metapouch JSON configuration snippet
+    McpConfig,
 }
 
 fn main() -> ExitCode {
@@ -346,6 +355,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     println!("Codecs      : {}", breakdown.join(", "));
                 }
             }
+        }
+        Commands::Mcp => {
+            mcp::serve_stdio()?;
+        }
+        Commands::McpConfig => {
+            println!("{}", mcp::print_mcp_config());
         }
     }
     Ok(())

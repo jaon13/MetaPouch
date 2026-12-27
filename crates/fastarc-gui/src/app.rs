@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, RichText, ScrollArea, Sense,
     Stroke, Ui, Vec2,
@@ -15,6 +16,8 @@ use fastarc_core::{
 };
 use zeroize::Zeroize;
 
+use crate::assistant::overlay::{OverlayAction, OverlayState};
+use crate::assistant::{AssistantEvent, AssistantHandle, push_mcp_inbox};
 use crate::components::hex_viewer::{EntryPreview, InspectorTab, show_inspector};
 use crate::components::metapy_jelly::{
     MetapyGlRenderer, MetapyPhysics, MetapyVisualState, show_metapy_widget,
@@ -274,6 +277,11 @@ pub struct FastArcApp {
     quick_jump_query: String,
     toasts: ToastHost,
     pending_open: Option<PathBuf>,
+    assistant: AssistantHandle,
+    overlay: OverlayState,
+    overlay_tx: Sender<OverlayAction>,
+    overlay_rx: Receiver<OverlayAction>,
+    tray_minimize_pending: bool,
 }
 
 impl FastArcApp {
@@ -283,8 +291,12 @@ impl FastArcApp {
         cc: &eframe::CreationContext<'_>,
         initial_archive: Option<PathBuf>,
         demo_mode: bool,
+        tray_mode: bool,
     ) -> Self {
-        let settings = MetaPouchSettings::load();
+        let mut settings = MetaPouchSettings::load();
+        if tray_mode {
+            settings.assistant_enabled = true;
+        }
         let theme = if settings.dark_mode {
             ThemeVariant::Dark
         } else {
@@ -312,6 +324,12 @@ impl FastArcApp {
                 "매타피를 클릭하거나 파일을 끌어다 놓아 MetaPouch를 체험해 보세요.",
             );
         }
+        if tray_mode {
+            toasts.push(
+                ToastKind::Info,
+                "트레이 모드로 시작됐어요. 탐색기에서 파일을 선택해 보세요.",
+            );
+        }
 
         let initial_mode = if initial_archive.is_some() {
             AppMode::Archive
@@ -323,6 +341,10 @@ impl FastArcApp {
         } else {
             "압축할 파일을 담아주세요".to_owned()
         };
+
+        let assistant = AssistantHandle::start(cc.egui_ctx.clone(), settings.assistant_enabled);
+        let overlay = OverlayState::new(settings.mood, settings.dark_mode);
+        let (overlay_tx, overlay_rx) = unbounded();
 
         Self {
             metapy_phys: MetapyPhysics::new(settings.mood),
@@ -369,6 +391,11 @@ impl FastArcApp {
             quick_jump_query: String::new(),
             toasts,
             pending_open: initial_archive,
+            assistant,
+            overlay,
+            overlay_tx,
+            overlay_rx,
+            tray_minimize_pending: tray_mode,
         }
     }
 
@@ -617,12 +644,20 @@ impl FastArcApp {
                         && self.compress.inputs[1] == path_b
                     {
                         self.compress.dup_result = Some(DupCheckResult {
-                            path_a,
-                            path_b,
+                            path_a: path_a.clone(),
+                            path_b: path_b.clone(),
                             identical,
                             bytes_a,
                             bytes_b,
                         });
+                    }
+                    if self.overlay.visible
+                        && self.overlay.paths.len() == 2
+                        && self.overlay.paths[0] == path_a
+                        && self.overlay.paths[1] == path_b
+                    {
+                        self.overlay.dup_identical = Some(identical);
+                        self.overlay.sync_shared(&self.settings);
                     }
                 }
                 WorkerEvent::PreviewLoaded {
@@ -1294,9 +1329,16 @@ impl FastArcApp {
                         ui.separator();
                         ui.add_space(4.0);
 
-                        changed |= ui
+                        let assistant_changed = ui
                             .checkbox(&mut self.settings.assistant_enabled, "매타피 도우미 반응")
                             .changed();
+                        changed |= assistant_changed;
+                        if assistant_changed {
+                            self.assistant.set_enabled(self.settings.assistant_enabled);
+                            if !self.settings.assistant_enabled {
+                                self.overlay.hide();
+                            }
+                        }
                         changed |= ui
                             .checkbox(&mut self.settings.normal_file_popup, "일반 파일 팝업")
                             .changed();
@@ -1498,6 +1540,14 @@ impl FastArcApp {
                     .truncate(),
                 );
             }
+        }
+
+        // Sleek inline toast notifications in the open hero space below 매타피
+        let remaining_h = ui.available_height();
+        if remaining_h > 44.0 {
+            ui.add_space((remaining_h * 0.14).clamp(10.0, 28.0));
+            let toast_w = (ui.available_width() - 28.0).clamp(160.0, 320.0);
+            self.toasts.show_inline(ui, palette, toast_w);
         }
     }
 
@@ -2345,14 +2395,295 @@ impl FastArcApp {
                 );
             });
     }
+    fn handle_assistant_events(&mut self, ctx: &egui::Context) {
+        while let Some(evt) = self.assistant.try_recv() {
+            match evt {
+                AssistantEvent::SelectionChanged {
+                    paths,
+                    anchor,
+                    is_fullscreen,
+                } => {
+                    self.overlay.update_selection(
+                        paths.clone(),
+                        anchor,
+                        is_fullscreen,
+                        &self.settings,
+                    );
+                    if self.overlay.visible
+                        && self.settings.dup_check
+                        && paths.len() == 2
+                        && paths[0].is_file()
+                        && paths[1].is_file()
+                    {
+                        self.worker.check_same_files(
+                            paths[0].clone(),
+                            paths[1].clone(),
+                            ctx.clone(),
+                        );
+                    }
+                }
+                AssistantEvent::ContextMenuOpened | AssistantEvent::SelectionCleared => {
+                    self.overlay.hide();
+                }
+                AssistantEvent::TrayOpenMain => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                AssistantEvent::TrayToggleAssistant => {
+                    self.settings.assistant_enabled = !self.settings.assistant_enabled;
+                    self.assistant.set_enabled(self.settings.assistant_enabled);
+                    if !self.settings.assistant_enabled {
+                        self.overlay.hide();
+                    }
+                    self.save_settings();
+                    self.toasts.push(
+                        ToastKind::Info,
+                        if self.settings.assistant_enabled {
+                            "매타피 어시스턴트가 켜졌어요."
+                        } else {
+                            "매타피 어시스턴트가 꺼졌어요."
+                        },
+                    );
+                }
+                AssistantEvent::TrayQuit => {
+                    self.overlay.hide();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn handle_overlay_actions(&mut self, ctx: &egui::Context) {
+        let pending: Vec<OverlayAction> = self.overlay_rx.try_iter().collect();
+        for action in pending {
+            match action {
+                OverlayAction::Dismiss => self.overlay.hide(),
+                OverlayAction::OpenInMain(path) => {
+                    self.overlay.hide();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.open_archive_path(path, None, ctx);
+                }
+                OverlayAction::ExtractFolder(archive) => {
+                    self.overlay.hide();
+                    let parent = archive.parent().map(PathBuf::from).unwrap_or_default();
+                    let stem = archive
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "extracted".to_owned());
+                    self.run_overlay_extract(archive, parent.join(stem), ctx);
+                }
+                OverlayAction::ExtractHere(archive) => {
+                    self.overlay.hide();
+                    let parent = archive.parent().map(PathBuf::from).unwrap_or_default();
+                    self.run_overlay_extract(archive, parent, ctx);
+                }
+                OverlayAction::VerifyArchive(archive) => {
+                    self.overlay.hide();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.pending_archive_action = Some(PendingArchiveAction::Verify);
+                    self.open_archive_path(archive, None, ctx);
+                }
+                OverlayAction::CompressMpch(paths) => {
+                    self.overlay.hide();
+                    self.run_overlay_compress(paths, CompressPreset::MpchZstd, ctx);
+                }
+                OverlayAction::CompressZip(paths) => {
+                    self.overlay.hide();
+                    self.run_overlay_compress(paths, CompressPreset::Zip, ctx);
+                }
+                OverlayAction::EncryptInMain(paths) => {
+                    self.overlay.hide();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.mode = AppMode::Compress;
+                    self.compress.clear_inputs();
+                    for p in paths {
+                        self.compress.push_input(p);
+                    }
+                    self.compress.encrypt_on = true;
+                    if self.compress.preset == CompressPreset::Zip {
+                        self.compress.cipher = CompressCipherChoice::WinZipAes256;
+                        self.compress.keyfile = None;
+                    }
+                    self.status_headline =
+                        format!("{}개 항목 암호화 압축 준비", self.compress.inputs.len());
+                    self.maybe_trigger_dup_check(ctx);
+                }
+                OverlayAction::PocketAdd(paths) => {
+                    let mut added = 0usize;
+                    for p in paths {
+                        if !self.overlay.pocket.contains(&p) {
+                            self.overlay.pocket.push(p);
+                            added += 1;
+                        }
+                    }
+                    self.overlay.sync_shared(&self.settings);
+                    self.toasts.push(
+                        ToastKind::Info,
+                        format!(
+                            "매타피 포켓에 {added}개 추가 (총 {}개)",
+                            self.overlay.pocket.len()
+                        ),
+                    );
+                }
+                OverlayAction::PocketCompress => {
+                    let items = std::mem::take(&mut self.overlay.pocket);
+                    self.overlay.hide();
+                    if !items.is_empty() {
+                        self.run_overlay_compress(items, CompressPreset::MpchZstd, ctx);
+                    }
+                }
+                OverlayAction::SendToMcpInbox(paths) => {
+                    self.overlay.hide();
+                    match push_mcp_inbox(&paths, None) {
+                        Ok(_) => {
+                            let joined = paths
+                                .iter()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ctx.copy_text(joined);
+                            self.toasts.push(
+                                ToastKind::Success,
+                                format!("AI inbox에 {}개 경로를 전달했어요.", paths.len()),
+                            );
+                        }
+                        Err(err) => {
+                            self.toasts
+                                .push(ToastKind::Danger, format!("AI inbox 저장 실패: {err}"));
+                        }
+                    }
+                }
+                OverlayAction::DeletePaths(paths) => {
+                    self.overlay.hide();
+                    self.confirm_and_delete_paths(&paths);
+                }
+            }
+        }
+    }
+
+    fn run_overlay_extract(&mut self, archive: PathBuf, out_dir: PathBuf, ctx: &egui::Context) {
+        if self.active_job.is_some() {
+            self.toasts.push(
+                ToastKind::Warning,
+                "진행 중인 작업이 끝난 뒤 시도해 주세요.",
+            );
+            return;
+        }
+        let cancel = CancelToken::new();
+        self.chart.clear();
+        self.live_mb_s = 0.0;
+        self.status_headline = "압축을 풀고 있어요...".to_owned();
+        self.active_job = Some(ActiveJob {
+            kind: JobKind::Extract,
+            label: "해제".to_owned(),
+            cancel: cancel.clone(),
+            files_done: 0,
+            files_total: None,
+            current_entry: String::new(),
+        });
+        let opts = ExtractOptions::default();
+        self.worker
+            .extract(archive, out_dir, opts, cancel, ctx.clone());
+    }
+
+    fn run_overlay_compress(
+        &mut self,
+        paths: Vec<PathBuf>,
+        preset: CompressPreset,
+        ctx: &egui::Context,
+    ) {
+        if self.active_job.is_some() || paths.is_empty() {
+            return;
+        }
+        let first = &paths[0];
+        let parent = first.parent().map(PathBuf::from).unwrap_or_default();
+        let stem = first
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "archive".to_owned());
+        let output = parent.join(format!("{stem}.{}", preset.extension()));
+        let cancel = CancelToken::new();
+        self.chart.clear();
+        self.live_mb_s = 0.0;
+        self.status_headline = "압축을 진행하고 있어요...".to_owned();
+        self.active_job = Some(ActiveJob {
+            kind: JobKind::Compress,
+            label: "빠른 압축".to_owned(),
+            cancel: cancel.clone(),
+            files_done: 0,
+            files_total: Some(paths.len() as u64),
+            current_entry: String::new(),
+        });
+        let opts = CompressOptions {
+            format: Some(preset.format()),
+            codec: Some(preset.codec()),
+            level: Some(preset.level()),
+            align_4k: preset.align_4k(),
+            skip_incompressible: true,
+            ..CompressOptions::default()
+        };
+        self.worker
+            .compress(paths, output, opts, cancel, ctx.clone());
+    }
+
+    fn confirm_and_delete_paths(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let msg = format!(
+            "선택한 {}개 항목을 삭제할까요?\n(이 작업은 영구 삭제됩니다.)",
+            paths.len()
+        );
+        let choice = rfd::MessageDialog::new()
+            .set_title("MetaPouch 삭제 확인")
+            .set_description(msg)
+            .set_buttons(rfd::MessageButtons::OkCancel)
+            .show();
+        if choice != rfd::MessageDialogResult::Ok {
+            return;
+        }
+        let mut deleted = 0usize;
+        for path in paths {
+            let res = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            match res {
+                Ok(()) => deleted += 1,
+                Err(err) => {
+                    self.toasts.push(
+                        ToastKind::Danger,
+                        format!("삭제 실패 ({}): {err}", file_name_display(path)),
+                    );
+                }
+            }
+        }
+        if deleted > 0 {
+            self.toasts
+                .push(ToastKind::Info, format!("{deleted}개 항목을 삭제했어요."));
+        }
+    }
 }
 
 impl eframe::App for FastArcApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.tray_minimize_pending {
+            self.tray_minimize_pending = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
         if let Some(path) = self.pending_open.take() {
             self.open_archive_path(path, None, ctx);
         }
 
+        self.handle_assistant_events(ctx);
+        self.handle_overlay_actions(ctx);
         self.drain_worker_events(ctx);
         self.handle_shortcuts(ctx);
         self.handle_dropped_files(ctx);
@@ -2376,6 +2707,8 @@ impl eframe::App for FastArcApp {
         self.show_central_body(ctx, &palette);
         self.show_modules_popover(ctx, &palette);
         self.show_drop_overlay(ctx, &palette);
+        self.overlay
+            .show_viewport(ctx, &self.settings, &self.overlay_tx);
 
         if let Some(action) = show_quick_jump(
             ctx,
@@ -2386,7 +2719,6 @@ impl eframe::App for FastArcApp {
         ) {
             self.execute_action(action, ctx);
         }
-        self.toasts.show(ctx, &palette);
 
         // Smooth 60fps during animations/jobs, low-power gentle breathing at idle.
         if self.active_job.is_some()
@@ -2400,6 +2732,7 @@ impl eframe::App for FastArcApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.assistant.shutdown();
         self.clear_unlock_secret();
         self.compress.password.zeroize();
         self.compress.keyfile = None;

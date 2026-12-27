@@ -6,17 +6,24 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use clap::Parser;
+use fastarc_core::crypto::{MpchCryptoParams, derive_mpch_keys};
 use fastarc_core::{
-    CancelToken, CodecId, CompressOptions, ExtractOptions, FastArcEngine, FormatId, NoopProgress,
+    CancelToken, CipherId, CodecId, CompressOptions, DecryptCredentials, EncryptionConfig,
+    ExtractOptions, FastArcEngine, FormatId, NoopProgress,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
+const BENCH_PASSWORD: &str = "BenchPass!2026";
+const ARGON2_MEM_KIB: u32 = 65_536;
+const ARGON2_TIME_COST: u32 = 3;
+const ARGON2_LANES: u32 = 4;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "fastarc-bench",
-    about = "Head-to-head benchmark vs Bandizip (bz.exe)"
+    about = "Head-to-head MetaPouch vs Bandizip (bz.exe) vs Windows tar.exe (libarchive) benchmark"
 )]
 struct Args {
     /// Working directory for generated corpora and archives (defaults to temp dir)
@@ -31,6 +38,9 @@ struct Args {
     /// Path to Bandizip CLI (bz.exe)
     #[arg(long, default_value = r"C:\Program Files\Bandizip\bz.exe")]
     bz_exe: PathBuf,
+    /// Path to Windows built-in tar.exe (bsdtar / libarchive)
+    #[arg(long, default_value = r"C:\Windows\System32\tar.exe")]
+    tar_exe: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,6 +55,26 @@ struct BenchRow {
     archive_mb: f64,
     ratio_pct: f64,
     verified: bool,
+}
+
+#[derive(Debug, Clone)]
+struct EnvInfo {
+    cpu_summary: String,
+    logical_cpus: usize,
+    rustc_version: String,
+    bz_exe: PathBuf,
+    bz_present: bool,
+    bz_version: Option<String>,
+    bz_zip_aes_supported: bool,
+    bz_zipx_aes_supported: bool,
+    tar_exe: PathBuf,
+    tar_present: bool,
+    tar_version: Option<String>,
+    tar_supports_zstd: bool,
+    tar_supports_gz_level: bool,
+    tar_supports_zip_level: bool,
+    tar_supports_zstd_level: bool,
+    argon2_kdf_ms: f64,
 }
 
 type Manifest = BTreeMap<String, String>;
@@ -81,15 +111,39 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let corpora_dir = work_dir.join("corpora");
     let arc_dir = work_dir.join("archives");
     let ext_dir = work_dir.join("extracted");
+    let probe_dir = work_dir.join("probe");
     fs::create_dir_all(&corpora_dir)?;
     fs::create_dir_all(&arc_dir)?;
     fs::create_dir_all(&ext_dir)?;
+    clean_dir(&probe_dir)?;
 
-    let has_bz = args.bz_exe.is_file();
+    let runs = args.runs.max(1);
+    let env = probe_env(&args.bz_exe, &args.tar_exe, &probe_dir, runs)?;
+    clean_dir(&probe_dir)?;
+
+    println!("CPU: {} ({} logical)", env.cpu_summary, env.logical_cpus);
+    println!("rustc: {}", env.rustc_version);
     println!(
-        "Bandizip bz.exe: {} (present={has_bz})",
-        args.bz_exe.display()
+        "Bandizip bz.exe: {} (present={}, zip_aes={}, zipx_aes={})",
+        env.bz_exe.display(),
+        env.bz_present,
+        env.bz_zip_aes_supported,
+        env.bz_zipx_aes_supported
     );
+    println!(
+        "Windows tar.exe: {} (present={}, zstd={}, gz_lvl={}, zip_lvl={}, zstd_lvl={})",
+        env.tar_exe.display(),
+        env.tar_present,
+        env.tar_supports_zstd,
+        env.tar_supports_gz_level,
+        env.tar_supports_zip_level,
+        env.tar_supports_zstd_level
+    );
+    println!(
+        "Argon2id KDF ({ARGON2_MEM_KIB} KiB, t={ARGON2_TIME_COST}, p={ARGON2_LANES}): {:.1} ms median",
+        env.argon2_kdf_ms
+    );
+
     println!("Generating deterministic corpora...");
     let corpora = vec![
         gen_large_text(&corpora_dir)?,
@@ -99,7 +153,54 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut rows: Vec<BenchRow> = Vec::new();
     let mut compat_notes: Vec<String> = Vec::new();
-    let runs = args.runs.max(1);
+    let mut skipped_notes: Vec<String> = Vec::new();
+
+    if env.bz_present && !env.bz_zip_aes_supported {
+        if env.bz_zipx_aes_supported {
+            skipped_notes.push(
+                "- `Bandizip` `ZIP (WinZip AES-256)`: skipped — `bz.exe` CLI `-fmt:zip -p:` emits legacy ZipCrypto (no `0x9901` AES-256 extra field) and exposes no AES-256 switch for `.zip`; `-fmt:zipx -p:` emits WinZip AE-2 AES-256 with XZ-95 instead.".to_owned(),
+            );
+        } else {
+            skipped_notes.push(
+                "- `Bandizip` `ZIP (WinZip AES-256)`: skipped — `bz.exe` CLI did not emit a `0x9901` WinZip AES-256 header when probed with `-p:`.".to_owned(),
+            );
+        }
+    }
+    if env.tar_present && !env.tar_supports_zstd {
+        skipped_notes.push(
+            "- `tar.exe` `TAR.ZST (L3)`: skipped — installed `bsdtar` does not support `--zstd`."
+                .to_owned(),
+        );
+    }
+
+    let zip_aes_cfg = EncryptionConfig {
+        cipher: CipherId::WinZipAes256,
+        password: Some(BENCH_PASSWORD.to_owned()),
+        keyfile: None,
+        argon2_mem_kib: ARGON2_MEM_KIB,
+        argon2_time_cost: ARGON2_TIME_COST,
+        argon2_lanes: ARGON2_LANES,
+    };
+    let mpch_gcm_cfg = EncryptionConfig {
+        cipher: CipherId::Aes256Gcm,
+        password: Some(BENCH_PASSWORD.to_owned()),
+        keyfile: None,
+        argon2_mem_kib: ARGON2_MEM_KIB,
+        argon2_time_cost: ARGON2_TIME_COST,
+        argon2_lanes: ARGON2_LANES,
+    };
+    let mpch_xchacha_cfg = EncryptionConfig {
+        cipher: CipherId::XChaCha20Poly1305,
+        password: Some(BENCH_PASSWORD.to_owned()),
+        keyfile: None,
+        argon2_mem_kib: ARGON2_MEM_KIB,
+        argon2_time_cost: ARGON2_TIME_COST,
+        argon2_lanes: ARGON2_LANES,
+    };
+    let bench_creds = DecryptCredentials {
+        password: Some(BENCH_PASSWORD.to_owned()),
+        keyfile: None,
+    };
 
     for corpus in &corpora {
         println!(
@@ -109,168 +210,413 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             corpus.file_count
         );
 
-        // 1. fastarc ZIP (Deflate L5)
-        let fa_zip = arc_dir.join(format!("{}_fastarc.zip", corpus.name));
-        let row = bench_fastarc(
+        // 1. ZIP (Deflate L5): MetaPouch vs Bandizip vs tar.exe
+        let mp_zip = arc_dir.join(format!("{}_metapouch.zip", corpus.name));
+        rows.push(bench_metapouch(
             corpus,
             "ZIP (Deflate L5)",
-            &fa_zip,
+            &mp_zip,
             &ext_dir,
             FormatId::Zip,
             CodecId::Deflate,
             Some(5),
+            None,
             runs,
-        )?;
-        rows.push(row);
+        )?);
 
-        // 2. Bandizip ZIP (Deflate L5)
-        if has_bz {
+        if env.bz_present {
             let bz_zip = arc_dir.join(format!("{}_bz.zip", corpus.name));
-            let row = bench_bandizip(
-                &args.bz_exe,
+            rows.push(bench_bandizip(
+                &env.bz_exe,
                 corpus,
                 "ZIP (Deflate L5)",
                 &bz_zip,
                 &ext_dir,
                 "zip",
                 Some(5),
+                None,
                 runs,
-            )?;
-            rows.push(row);
+            )?);
 
-            // Cross-compatibility: bz.exe tests fastarc ZIP, fastarc extracts bz ZIP.
-            let bz_test_ok = Command::new(&args.bz_exe)
+            let bz_test_ok = Command::new(&env.bz_exe)
                 .args(["t", "-y"])
-                .arg(&fa_zip)
+                .arg(&mp_zip)
                 .output()?
                 .status
                 .success();
             let cross_dir = ext_dir.join(format!("{}_cross_bz_zip", corpus.name));
             clean_dir(&cross_dir)?;
-            let _ = FastArcEngine::extract(
+            let _stats = FastArcEngine::extract(
                 &bz_zip,
                 &cross_dir,
                 &ExtractOptions::default(),
                 &NoopProgress,
                 &CancelToken::new(),
             )?;
-            let fa_ext_bz_ok = verify_tree(&cross_dir, &corpus.manifest);
+            let mp_ext_bz_ok = verify_tree(&cross_dir, &corpus.manifest);
             clean_dir(&cross_dir)?;
             compat_notes.push(format!(
-                "- `{}` ZIP cross-compat: `bz.exe t fastarc.zip` = {}, `fastarc x bz.zip` SHA-256 = {}",
+                "- `{}` ZIP cross-compat: `bz.exe t metapouch.zip` = {}, `metapouch x bz.zip` SHA-256 = {}",
                 corpus.name,
                 pass_str(bz_test_ok),
-                pass_str(fa_ext_bz_ok)
+                pass_str(mp_ext_bz_ok)
             ));
         }
 
-        // 3. fastarc TAR.GZ (parallel pigz L5) vs Bandizip TGZ (L5)
-        let fa_tgz = arc_dir.join(format!("{}_fastarc.tar.gz", corpus.name));
-        rows.push(bench_fastarc(
+        if env.tar_present {
+            let tar_zip = arc_dir.join(format!("{}_tar.zip", corpus.name));
+            let label = if env.tar_supports_zip_level {
+                "ZIP (Deflate L5)"
+            } else {
+                "ZIP (Deflate)"
+            };
+            rows.push(bench_tar(
+                &env.tar_exe,
+                corpus,
+                label,
+                &tar_zip,
+                &ext_dir,
+                TarMode::Zip {
+                    with_level: env.tar_supports_zip_level,
+                },
+                runs,
+            )?);
+
+            let tar_test_ok = Command::new(&env.tar_exe)
+                .args(["-tf"])
+                .arg(&mp_zip)
+                .output()?
+                .status
+                .success();
+            let cross_dir = ext_dir.join(format!("{}_cross_tar_zip", corpus.name));
+            clean_dir(&cross_dir)?;
+            let _stats = FastArcEngine::extract(
+                &tar_zip,
+                &cross_dir,
+                &ExtractOptions::default(),
+                &NoopProgress,
+                &CancelToken::new(),
+            )?;
+            let mp_ext_tar_ok = verify_tree(&cross_dir, &corpus.manifest);
+            clean_dir(&cross_dir)?;
+            compat_notes.push(format!(
+                "- `{}` ZIP cross-compat (`tar.exe`): `tar.exe -tf metapouch.zip` = {}, `metapouch x tar.zip` SHA-256 = {}",
+                corpus.name,
+                pass_str(tar_test_ok),
+                pass_str(mp_ext_tar_ok)
+            ));
+        }
+
+        // 2. ZIP (WinZip AES-256): MetaPouch vs Bandizip (if supported on -fmt:zip)
+        let mp_zip_aes = arc_dir.join(format!("{}_metapouch_aes.zip", corpus.name));
+        rows.push(bench_metapouch(
+            corpus,
+            "ZIP (WinZip AES-256)",
+            &mp_zip_aes,
+            &ext_dir,
+            FormatId::Zip,
+            CodecId::Deflate,
+            Some(5),
+            Some(&zip_aes_cfg),
+            runs,
+        )?);
+
+        if env.bz_present {
+            if env.bz_zip_aes_supported {
+                let bz_zip_aes = arc_dir.join(format!("{}_bz_aes.zip", corpus.name));
+                rows.push(bench_bandizip(
+                    &env.bz_exe,
+                    corpus,
+                    "ZIP (WinZip AES-256)",
+                    &bz_zip_aes,
+                    &ext_dir,
+                    "zip",
+                    Some(5),
+                    Some(BENCH_PASSWORD),
+                    runs,
+                )?);
+            }
+            let bz_test_aes = Command::new(&env.bz_exe)
+                .args(["t", "-y", &format!("-p:{BENCH_PASSWORD}")])
+                .arg(&mp_zip_aes)
+                .output()?
+                .status
+                .success();
+            compat_notes.push(format!(
+                "- `{}` ZIP (WinZip AES-256) cross-compat: `bz.exe t -p:... metapouch_aes.zip` = {}",
+                corpus.name,
+                pass_str(bz_test_aes)
+            ));
+
+            if env.bz_zipx_aes_supported && corpus.name == "mixed_media" {
+                let bz_zipx = arc_dir.join(format!("{}_bz_aes.zipx", corpus.name));
+                let bz_ok = Command::new(&env.bz_exe)
+                    .args([
+                        "c",
+                        "-fmt:zipx",
+                        "-l:5",
+                        "-r",
+                        "-y",
+                        &format!("-p:{BENCH_PASSWORD}"),
+                    ])
+                    .arg(&bz_zipx)
+                    .arg(&corpus.dir)
+                    .output()?
+                    .status
+                    .success();
+                if bz_ok && bz_zipx.is_file() {
+                    let cross_dir = ext_dir.join(format!("{}_cross_bz_zipx", corpus.name));
+                    clean_dir(&cross_dir)?;
+                    let ext_res = FastArcEngine::extract(
+                        &bz_zipx,
+                        &cross_dir,
+                        &ExtractOptions {
+                            credentials: Some(bench_creds.clone()),
+                            ..ExtractOptions::default()
+                        },
+                        &NoopProgress,
+                        &CancelToken::new(),
+                    );
+                    let mp_ext_zipx_ok =
+                        ext_res.is_ok() && verify_tree(&cross_dir, &corpus.manifest);
+                    clean_dir(&cross_dir)?;
+                    compat_notes.push(format!(
+                        "- `{}` ZIPX (AE-2 AES-256, XZ-95) cross-compat: `metapouch x bz_aes.zipx` SHA-256 = {}",
+                        corpus.name,
+                        pass_str(mp_ext_zipx_ok)
+                    ));
+                }
+            }
+        }
+
+        // 3. TAR.GZ (L5): MetaPouch vs Bandizip vs tar.exe
+        let mp_tgz = arc_dir.join(format!("{}_metapouch.tar.gz", corpus.name));
+        rows.push(bench_metapouch(
             corpus,
             "TAR.GZ (L5)",
-            &fa_tgz,
+            &mp_tgz,
             &ext_dir,
             FormatId::TarGz,
             CodecId::Deflate,
             Some(5),
+            None,
             runs,
         )?);
-        if has_bz {
+        if env.bz_present {
             let bz_tgz = arc_dir.join(format!("{}_bz.tar.gz", corpus.name));
             rows.push(bench_bandizip(
-                &args.bz_exe,
+                &env.bz_exe,
                 corpus,
                 "TAR.GZ (L5)",
                 &bz_tgz,
                 &ext_dir,
                 "tgz",
                 Some(5),
+                None,
                 runs,
             )?);
-            let bz_test_tgz = Command::new(&args.bz_exe)
+            let bz_test_tgz = Command::new(&env.bz_exe)
                 .args(["t", "-y"])
-                .arg(&fa_tgz)
+                .arg(&mp_tgz)
                 .output()?
                 .status
                 .success();
             compat_notes.push(format!(
-                "- `{}` TAR.GZ cross-compat: `bz.exe t fastarc.tar.gz` = {}",
+                "- `{}` TAR.GZ cross-compat: `bz.exe t metapouch.tar.gz` = {}",
                 corpus.name,
                 pass_str(bz_test_tgz)
             ));
         }
+        if env.tar_present {
+            let tar_tgz = arc_dir.join(format!("{}_tar.tar.gz", corpus.name));
+            let label = if env.tar_supports_gz_level {
+                "TAR.GZ (L5)"
+            } else {
+                "TAR.GZ"
+            };
+            rows.push(bench_tar(
+                &env.tar_exe,
+                corpus,
+                label,
+                &tar_tgz,
+                &ext_dir,
+                TarMode::Gz {
+                    with_level: env.tar_supports_gz_level,
+                },
+                runs,
+            )?);
 
-        // 4. fastarc ZIP (Zstd-93 L3)
-        let fa_zzip = arc_dir.join(format!("{}_fastarc_zstd.zip", corpus.name));
-        rows.push(bench_fastarc(
+            let tar_test_tgz = Command::new(&env.tar_exe)
+                .args(["-tzf"])
+                .arg(&mp_tgz)
+                .output()?
+                .status
+                .success();
+            let cross_dir = ext_dir.join(format!("{}_cross_tar_tgz", corpus.name));
+            clean_dir(&cross_dir)?;
+            let _stats = FastArcEngine::extract(
+                &tar_tgz,
+                &cross_dir,
+                &ExtractOptions::default(),
+                &NoopProgress,
+                &CancelToken::new(),
+            )?;
+            let mp_ext_tar_tgz = verify_tree(&cross_dir, &corpus.manifest);
+            clean_dir(&cross_dir)?;
+            compat_notes.push(format!(
+                "- `{}` TAR.GZ cross-compat (`tar.exe`): `tar.exe -tzf metapouch.tar.gz` = {}, `metapouch x tar.tar.gz` SHA-256 = {}",
+                corpus.name,
+                pass_str(tar_test_tgz),
+                pass_str(mp_ext_tar_tgz)
+            ));
+        }
+
+        // 4. ZIP (Zstd-93 L3): MetaPouch
+        let mp_zzip = arc_dir.join(format!("{}_metapouch_zstd.zip", corpus.name));
+        rows.push(bench_metapouch(
             corpus,
             "ZIP (Zstd-93 L3)",
-            &fa_zzip,
+            &mp_zzip,
             &ext_dir,
             FormatId::Zip,
             CodecId::Zstd,
             Some(3),
-            runs,
-        )?);
-
-        // 5. fastarc TAR.ZST (L3)
-        let fa_tzst = arc_dir.join(format!("{}_fastarc.tar.zst", corpus.name));
-        rows.push(bench_fastarc(
-            corpus,
-            "TAR.ZST (L3)",
-            &fa_tzst,
-            &ext_dir,
-            FormatId::TarZst,
-            CodecId::Zstd,
-            Some(3),
-            runs,
-        )?);
-
-        // 6. fastarc MPCH (Zstd L3, 4KB aligned, BLAKE3)
-        let fa_mpch_zstd = arc_dir.join(format!("{}_fastarc_zstd.mpch", corpus.name));
-        rows.push(bench_fastarc(
-            corpus,
-            "MPCH (Zstd L3)",
-            &fa_mpch_zstd,
-            &ext_dir,
-            FormatId::Mpch,
-            CodecId::Zstd,
-            Some(3),
-            runs,
-        )?);
-
-        // 7. fastarc MPCH (LZ4)
-        let fa_mpch_lz4 = arc_dir.join(format!("{}_fastarc_lz4.mpch", corpus.name));
-        rows.push(bench_fastarc(
-            corpus,
-            "MPCH (LZ4)",
-            &fa_mpch_lz4,
-            &ext_dir,
-            FormatId::Mpch,
-            CodecId::Lz4,
             None,
             runs,
         )?);
 
-        // 8. fastarc MPCH (Brotli L5)
-        let fa_mpch_br = arc_dir.join(format!("{}_fastarc_br.mpch", corpus.name));
-        rows.push(bench_fastarc(
+        // 5. TAR.ZST (L3): MetaPouch vs tar.exe (if bsdtar supports --zstd)
+        let mp_tzst = arc_dir.join(format!("{}_metapouch.tar.zst", corpus.name));
+        rows.push(bench_metapouch(
+            corpus,
+            "TAR.ZST (L3)",
+            &mp_tzst,
+            &ext_dir,
+            FormatId::TarZst,
+            CodecId::Zstd,
+            Some(3),
+            None,
+            runs,
+        )?);
+        if env.tar_present && env.tar_supports_zstd {
+            let tar_tzst = arc_dir.join(format!("{}_tar.tar.zst", corpus.name));
+            let label = if env.tar_supports_zstd_level {
+                "TAR.ZST (L3)"
+            } else {
+                "TAR.ZST"
+            };
+            rows.push(bench_tar(
+                &env.tar_exe,
+                corpus,
+                label,
+                &tar_tzst,
+                &ext_dir,
+                TarMode::Zstd {
+                    with_level: env.tar_supports_zstd_level,
+                },
+                runs,
+            )?);
+
+            let tar_test_zst = Command::new(&env.tar_exe)
+                .args(["--zstd", "-tf"])
+                .arg(&mp_tzst)
+                .output()?
+                .status
+                .success();
+            let cross_dir = ext_dir.join(format!("{}_cross_tar_zst", corpus.name));
+            clean_dir(&cross_dir)?;
+            let _stats = FastArcEngine::extract(
+                &tar_tzst,
+                &cross_dir,
+                &ExtractOptions::default(),
+                &NoopProgress,
+                &CancelToken::new(),
+            )?;
+            let mp_ext_tar_zst = verify_tree(&cross_dir, &corpus.manifest);
+            clean_dir(&cross_dir)?;
+            compat_notes.push(format!(
+                "- `{}` TAR.ZST cross-compat (`tar.exe`): `tar.exe --zstd -tf metapouch.tar.zst` = {}, `metapouch x tar.tar.zst` SHA-256 = {}",
+                corpus.name,
+                pass_str(tar_test_zst),
+                pass_str(mp_ext_tar_zst)
+            ));
+        }
+
+        // 6. MPCH (Zstd L3, 4KB aligned, BLAKE3)
+        let mp_mpch_zstd = arc_dir.join(format!("{}_metapouch_zstd.mpch", corpus.name));
+        rows.push(bench_metapouch(
+            corpus,
+            "MPCH (Zstd L3)",
+            &mp_mpch_zstd,
+            &ext_dir,
+            FormatId::Mpch,
+            CodecId::Zstd,
+            Some(3),
+            None,
+            runs,
+        )?);
+
+        // 7. MPCH (LZ4)
+        let mp_mpch_lz4 = arc_dir.join(format!("{}_metapouch_lz4.mpch", corpus.name));
+        rows.push(bench_metapouch(
+            corpus,
+            "MPCH (LZ4)",
+            &mp_mpch_lz4,
+            &ext_dir,
+            FormatId::Mpch,
+            CodecId::Lz4,
+            None,
+            None,
+            runs,
+        )?);
+
+        // 8. MPCH (Brotli L5)
+        let mp_mpch_br = arc_dir.join(format!("{}_metapouch_br.mpch", corpus.name));
+        rows.push(bench_metapouch(
             corpus,
             "MPCH (Brotli L5)",
-            &fa_mpch_br,
+            &mp_mpch_br,
             &ext_dir,
             FormatId::Mpch,
             CodecId::Brotli,
             Some(5),
+            None,
             runs,
         )?);
 
-        // 9. 7z extraction comparison (bz.exe creates .7z, both extract)
-        if has_bz && corpus.name != "large_text" {
+        // 9. MPCH (AES-256-GCM, Zstd L3, Argon2id 64 MiB / t=3 / p=4)
+        let mp_mpch_gcm = arc_dir.join(format!("{}_metapouch_gcm.mpch", corpus.name));
+        rows.push(bench_metapouch(
+            corpus,
+            "MPCH (AES-256-GCM)",
+            &mp_mpch_gcm,
+            &ext_dir,
+            FormatId::Mpch,
+            CodecId::Zstd,
+            Some(3),
+            Some(&mpch_gcm_cfg),
+            runs,
+        )?);
+
+        // 10. MPCH (XChaCha20-Poly1305, Zstd L3, Argon2id 64 MiB / t=3 / p=4)
+        let mp_mpch_xchacha = arc_dir.join(format!("{}_metapouch_xchacha.mpch", corpus.name));
+        rows.push(bench_metapouch(
+            corpus,
+            "MPCH (XChaCha20-Poly1305)",
+            &mp_mpch_xchacha,
+            &ext_dir,
+            FormatId::Mpch,
+            CodecId::Zstd,
+            Some(3),
+            Some(&mpch_xchacha_cfg),
+            runs,
+        )?);
+
+        // 11. 7z extraction comparison (bz.exe creates .7z, both extract)
+        if env.bz_present && corpus.name != "large_text" {
             let bz_7z = arc_dir.join(format!("{}_bz.7z", corpus.name));
             let c_start = Instant::now();
-            let status = Command::new(&args.bz_exe)
+            let status = Command::new(&env.bz_exe)
                 .args(["c", "-fmt:7z", "-l:5", "-r", "-y"])
                 .arg(&bz_7z)
                 .arg(&corpus.dir)
@@ -281,11 +627,11 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 let arc_sz = fs::metadata(&bz_7z)?.len();
                 let mb = corpus.raw_bytes as f64 / 1_048_576.0;
                 let bz_ext_out = ext_dir.join(format!("{}_bz_7z_ext", corpus.name));
-                let fa_ext_out = ext_dir.join(format!("{}_fa_7z_ext", corpus.name));
+                let mp_ext_out = ext_dir.join(format!("{}_mp_7z_ext", corpus.name));
                 let bz_e_ms = median_ms(runs, || {
                     clean_dir(&bz_ext_out)?;
                     let t = Instant::now();
-                    let out = Command::new(&args.bz_exe)
+                    let out = Command::new(&env.bz_exe)
                         .args(["x", "-aoa", "-y"])
                         .arg(format!("-o:{}", bz_ext_out.display()))
                         .arg(&bz_7z)
@@ -295,21 +641,21 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Ok(t.elapsed().as_secs_f64() * 1000.0)
                 })?;
-                let fa_e_ms = median_ms(runs, || {
-                    clean_dir(&fa_ext_out)?;
+                let mp_e_ms = median_ms(runs, || {
+                    clean_dir(&mp_ext_out)?;
                     let t = Instant::now();
-                    FastArcEngine::extract(
+                    let _stats = FastArcEngine::extract(
                         &bz_7z,
-                        &fa_ext_out,
+                        &mp_ext_out,
                         &ExtractOptions::default(),
                         &NoopProgress,
                         &CancelToken::new(),
                     )?;
                     Ok(t.elapsed().as_secs_f64() * 1000.0)
                 })?;
-                let fa_ok = verify_tree(&fa_ext_out, &corpus.manifest);
+                let mp_ok = verify_tree(&mp_ext_out, &corpus.manifest);
                 clean_dir(&bz_ext_out)?;
-                clean_dir(&fa_ext_out)?;
+                clean_dir(&mp_ext_out)?;
 
                 rows.push(BenchRow {
                     corpus: corpus.name.to_owned(),
@@ -326,33 +672,320 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 rows.push(BenchRow {
                     corpus: corpus.name.to_owned(),
                     scenario: "7z (Extract)".to_owned(),
-                    tool: "fastarc".to_owned(),
+                    tool: "MetaPouch".to_owned(),
                     comp_ms: 0.0,
                     comp_mbs: 0.0,
-                    ext_ms: fa_e_ms,
-                    ext_mbs: mb / (fa_e_ms / 1000.0),
+                    ext_ms: mp_e_ms,
+                    ext_mbs: mb / (mp_e_ms / 1000.0),
                     archive_mb: arc_sz as f64 / 1_048_576.0,
                     ratio_pct: (arc_sz as f64 / corpus.raw_bytes as f64) * 100.0,
-                    verified: fa_ok,
+                    verified: mp_ok,
                 });
                 compat_notes.push(format!(
-                    "- `{}` 7z cross-compat: `fastarc x bz.7z` SHA-256 = {}",
+                    "- `{}` 7z cross-compat: `metapouch x bz.7z` SHA-256 = {}",
                     corpus.name,
-                    pass_str(fa_ok)
+                    pass_str(mp_ok)
                 ));
             }
         }
     }
 
-    let md = render_markdown(&rows, &compat_notes, &args.bz_exe, has_bz);
+    let md = render_markdown(&rows, &compat_notes, &skipped_notes, &env);
     fs::write(&args.report, &md)?;
     println!("\nReport written to {}", args.report.display());
     println!("\n{md}");
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum TarMode {
+    Gz { with_level: bool },
+    Zip { with_level: bool },
+    Zstd { with_level: bool },
+}
+
+impl TarMode {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Gz { .. } => "tgz",
+            Self::Zip { .. } => "zip",
+            Self::Zstd { .. } => "tzst",
+        }
+    }
+}
+
+fn probe_env(
+    bz_exe: &Path,
+    tar_exe: &Path,
+    probe_dir: &Path,
+    runs: usize,
+) -> Result<EnvInfo, Box<dyn std::error::Error>> {
+    let logical_cpus = fastarc_core::resolve_threads(None);
+    let cpu_summary = detect_cpu_summary(logical_cpus);
+    let rustc_version =
+        first_output_line("rustc", &["--version"]).unwrap_or_else(|| "unknown".to_owned());
+
+    let bz_present = bz_exe.is_file();
+    let (bz_version, bz_zip_aes_supported, bz_zipx_aes_supported) = if bz_present {
+        probe_bz(bz_exe, probe_dir)
+    } else {
+        (None, false, false)
+    };
+
+    let tar_present = tar_exe.is_file();
+    let (
+        tar_version,
+        tar_supports_zstd,
+        tar_supports_gz_level,
+        tar_supports_zip_level,
+        tar_supports_zstd_level,
+    ) = if tar_present {
+        probe_tar(tar_exe, probe_dir)
+    } else {
+        (None, false, false, false, false)
+    };
+
+    let argon2_kdf_ms = measure_argon2_kdf(runs)?;
+
+    Ok(EnvInfo {
+        cpu_summary,
+        logical_cpus,
+        rustc_version,
+        bz_exe: bz_exe.to_path_buf(),
+        bz_present,
+        bz_version,
+        bz_zip_aes_supported,
+        bz_zipx_aes_supported,
+        tar_exe: tar_exe.to_path_buf(),
+        tar_present,
+        tar_version,
+        tar_supports_zstd,
+        tar_supports_gz_level,
+        tar_supports_zip_level,
+        tar_supports_zstd_level,
+        argon2_kdf_ms,
+    })
+}
+
+fn detect_cpu_summary(logical_cpus: usize) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let cmd = "$c = Get-CimInstance Win32_Processor | Select-Object -First 1; if ($c) { \"$($c.Name.Trim()) ($($c.NumberOfCores)C/$($c.NumberOfLogicalProcessors)T)\" }";
+        if let Some(line) = first_output_line("powershell", &["-NoProfile", "-Command", cmd]) {
+            return line;
+        }
+    }
+    format!("unknown ({logical_cpus} logical threads)")
+}
+
+fn first_output_line(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_owned)
+}
+
+fn probe_bz(bz_exe: &Path, probe_dir: &Path) -> (Option<String>, bool, bool) {
+    let version = Command::new(bz_exe).output().ok().and_then(|out| {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        stdout
+            .lines()
+            .chain(stderr.lines())
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_owned)
+    });
+
+    let sample = probe_dir.join("probe.txt");
+    if fs::write(
+        &sample,
+        b"metapouch probe payload for encryption detection\n",
+    )
+    .is_err()
+    {
+        return (version, false, false);
+    }
+
+    let zip_out = probe_dir.join("probe_enc.zip");
+    let zip_aes = Command::new(bz_exe)
+        .args([
+            "c",
+            "-fmt:zip",
+            "-l:5",
+            "-y",
+            &format!("-p:{BENCH_PASSWORD}"),
+        ])
+        .arg(&zip_out)
+        .arg(&sample)
+        .output()
+        .is_ok_and(|o| o.status.success())
+        && zip_uses_winzip_aes(&zip_out);
+
+    let zipx_out = probe_dir.join("probe_enc.zipx");
+    let zipx_aes = Command::new(bz_exe)
+        .args([
+            "c",
+            "-fmt:zipx",
+            "-l:5",
+            "-y",
+            &format!("-p:{BENCH_PASSWORD}"),
+        ])
+        .arg(&zipx_out)
+        .arg(&sample)
+        .output()
+        .is_ok_and(|o| o.status.success())
+        && zip_uses_winzip_aes(&zipx_out);
+
+    (version, zip_aes, zipx_aes)
+}
+
+fn zip_uses_winzip_aes(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Some(sig) = bytes.get(0..4) else {
+        return false;
+    };
+    if sig != b"PK\x03\x04" {
+        return false;
+    }
+    let (Some(method_bytes), Some(name_len_bytes), Some(extra_len_bytes)) =
+        (bytes.get(8..10), bytes.get(26..28), bytes.get(28..30))
+    else {
+        return false;
+    };
+    let method = u16::from_le_bytes([method_bytes[0], method_bytes[1]]);
+    if method != 99 {
+        return false;
+    }
+    let name_len = usize::from(u16::from_le_bytes([name_len_bytes[0], name_len_bytes[1]]));
+    let extra_len = usize::from(u16::from_le_bytes([extra_len_bytes[0], extra_len_bytes[1]]));
+    let Some(extra_start) = 30usize.checked_add(name_len) else {
+        return false;
+    };
+    let Some(extra_end) = extra_start.checked_add(extra_len) else {
+        return false;
+    };
+    let Some(mut extra) = bytes.get(extra_start..extra_end) else {
+        return false;
+    };
+    while let Some(hdr) = extra.get(0..4) {
+        let tag = u16::from_le_bytes([hdr[0], hdr[1]]);
+        let sz = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
+        let Some(next) = 4usize.checked_add(sz) else {
+            return false;
+        };
+        if tag == 0x9901 && sz == 7 {
+            return extra
+                .get(4..11)
+                .is_some_and(|d| d[2] == b'A' && d[3] == b'E' && d[4] == 3);
+        }
+        let Some(rest) = extra.get(next..) else {
+            return false;
+        };
+        extra = rest;
+    }
+    false
+}
+
+fn probe_tar(tar_exe: &Path, probe_dir: &Path) -> (Option<String>, bool, bool, bool, bool) {
+    let version = Command::new(tar_exe)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|out| {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            stdout
+                .lines()
+                .chain(stderr.lines())
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_owned)
+        });
+
+    let sample = probe_dir.join("probe.txt");
+    if !sample.is_file()
+        && fs::write(
+            &sample,
+            b"metapouch probe payload for tar capability check\n",
+        )
+        .is_err()
+    {
+        return (version, false, false, false, false);
+    }
+
+    let tar_gz_lvl = Command::new(tar_exe)
+        .args(["-czf"])
+        .arg(probe_dir.join("p.tar.gz"))
+        .args(["--options", "gzip:compression-level=5", "-C"])
+        .arg(probe_dir)
+        .arg("probe.txt")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let tar_zip_lvl = Command::new(tar_exe)
+        .args(["-a", "-cf"])
+        .arg(probe_dir.join("p.zip"))
+        .args(["--options", "zip:compression-level=5", "-C"])
+        .arg(probe_dir)
+        .arg("probe.txt")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let tar_zst_lvl = Command::new(tar_exe)
+        .args(["--zstd", "--options", "zstd:compression-level=3", "-cf"])
+        .arg(probe_dir.join("p_opt.tar.zst"))
+        .args(["-C"])
+        .arg(probe_dir)
+        .arg("probe.txt")
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    let tar_zst = tar_zst_lvl
+        || Command::new(tar_exe)
+            .args(["--zstd", "-cf"])
+            .arg(probe_dir.join("p.tar.zst"))
+            .args(["-C"])
+            .arg(probe_dir)
+            .arg("probe.txt")
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+    (version, tar_zst, tar_gz_lvl, tar_zip_lvl, tar_zst_lvl)
+}
+
+fn measure_argon2_kdf(runs: usize) -> Result<f64, Box<dyn std::error::Error>> {
+    let creds = DecryptCredentials {
+        password: Some(BENCH_PASSWORD.to_owned()),
+        keyfile: None,
+    };
+    let params = MpchCryptoParams {
+        cipher: CipherId::Aes256Gcm,
+        mem_kib: ARGON2_MEM_KIB,
+        time_cost: ARGON2_TIME_COST,
+        lanes: ARGON2_LANES,
+        salt: [0x5Au8; 32],
+        nonce_prefix: [0xA5u8; 24],
+        keyfile_used: false,
+    };
+    // Warmup
+    let _keys = derive_mpch_keys(&creds, &params)?;
+    median_ms(runs, || {
+        let t = Instant::now();
+        let _keys = derive_mpch_keys(&creds, &params)?;
+        Ok(t.elapsed().as_secs_f64() * 1000.0)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-fn bench_fastarc(
+fn bench_metapouch(
     corpus: &Corpus,
     scenario: &str,
     archive: &Path,
@@ -360,41 +993,44 @@ fn bench_fastarc(
     format: FormatId,
     codec: CodecId,
     level: Option<i32>,
+    encryption: Option<&EncryptionConfig>,
     runs: usize,
 ) -> Result<BenchRow, Box<dyn std::error::Error>> {
     let opts = CompressOptions {
         format: Some(format),
         codec: Some(codec),
         level,
+        encryption: encryption.cloned(),
         ..CompressOptions::default()
+    };
+    let ext_opts = ExtractOptions {
+        credentials: encryption.map(|enc| DecryptCredentials {
+            password: enc.password.clone(),
+            keyfile: enc.keyfile.clone(),
+        }),
+        ..ExtractOptions::default()
     };
     let cancel = CancelToken::new();
     let inputs = vec![corpus.dir.clone()];
 
     // Warmup
-    let _ = FastArcEngine::compress(&inputs, archive, &opts, &NoopProgress, &cancel)?;
+    let _stats = FastArcEngine::compress(&inputs, archive, &opts, &NoopProgress, &cancel)?;
     let comp_ms = median_ms(runs, || {
         let t = Instant::now();
-        let _ = FastArcEngine::compress(&inputs, archive, &opts, &NoopProgress, &cancel)?;
+        let _stats = FastArcEngine::compress(&inputs, archive, &opts, &NoopProgress, &cancel)?;
         Ok(t.elapsed().as_secs_f64() * 1000.0)
     })?;
     let arc_sz = fs::metadata(archive)?.len();
 
     let out_dir = ext_root.join(format!(
-        "{}_{}",
+        "{}_mp_{}",
         corpus.name,
         scenario.replace([' ', '(', ')', '.', '-'], "_")
     ));
     let ext_ms = median_ms(runs, || {
         clean_dir(&out_dir)?;
         let t = Instant::now();
-        let _ = FastArcEngine::extract(
-            archive,
-            &out_dir,
-            &ExtractOptions::default(),
-            &NoopProgress,
-            &cancel,
-        )?;
+        let _stats = FastArcEngine::extract(archive, &out_dir, &ext_opts, &NoopProgress, &cancel)?;
         Ok(t.elapsed().as_secs_f64() * 1000.0)
     })?;
     let verified = verify_tree(&out_dir, &corpus.manifest);
@@ -404,7 +1040,7 @@ fn bench_fastarc(
     let row = BenchRow {
         corpus: corpus.name.to_owned(),
         scenario: scenario.to_owned(),
-        tool: "fastarc".to_owned(),
+        tool: "MetaPouch".to_owned(),
         comp_ms,
         comp_mbs: mb / (comp_ms / 1000.0),
         ext_ms,
@@ -414,7 +1050,7 @@ fn bench_fastarc(
         verified,
     };
     println!(
-        "  [fastarc ] {:<18} comp {:>7.1} ms ({:>7.1} MB/s) | ext {:>7.1} ms ({:>7.1} MB/s) | {:.1}% | ok={}",
+        "  [MetaPouch] {:<25} comp {:>7.1} ms ({:>7.1} MB/s) | ext {:>7.1} ms ({:>7.1} MB/s) | {:.1}% | ok={}",
         row.scenario,
         row.comp_ms,
         row.comp_mbs,
@@ -435,27 +1071,24 @@ fn bench_bandizip(
     ext_root: &Path,
     fmt: &str,
     level: Option<i32>,
+    password: Option<&str>,
     runs: usize,
 ) -> Result<BenchRow, Box<dyn std::error::Error>> {
     let lvl_arg = format!("-l:{}", level.unwrap_or(5));
     let fmt_arg = format!("-fmt:{fmt}");
-    // Warmup
-    let _ = Command::new(bz_exe)
-        .args(["c", &fmt_arg, &lvl_arg, "-r", "-y"])
-        .arg(archive)
-        .arg(&corpus.dir)
-        .output()?;
+    let pw_arg = password.map(|pw| format!("-p:{pw}"));
 
-    let comp_ms = median_ms(runs, || {
+    let run_compress = || -> Result<f64, Box<dyn std::error::Error>> {
         if archive.exists() {
             fs::remove_file(archive)?;
         }
         let t = Instant::now();
-        let out = Command::new(bz_exe)
-            .args(["c", &fmt_arg, &lvl_arg, "-r", "-y"])
-            .arg(archive)
-            .arg(&corpus.dir)
-            .output()?;
+        let mut cmd = Command::new(bz_exe);
+        cmd.args(["c", &fmt_arg, &lvl_arg, "-r", "-y"]);
+        if let Some(ref p) = pw_arg {
+            cmd.arg(p);
+        }
+        let out = cmd.arg(archive).arg(&corpus.dir).output()?;
         if !out.status.success() {
             return Err(format!(
                 "bz compress failed: {}",
@@ -464,18 +1097,28 @@ fn bench_bandizip(
             .into());
         }
         Ok(t.elapsed().as_secs_f64() * 1000.0)
-    })?;
+    };
+
+    // Warmup
+    let _warmup = run_compress()?;
+    let comp_ms = median_ms(runs, run_compress)?;
     let arc_sz = fs::metadata(archive)?.len();
 
-    let out_dir = ext_root.join(format!("{}_bz_{}", corpus.name, fmt));
+    let out_dir = ext_root.join(format!(
+        "{}_bz_{}",
+        corpus.name,
+        scenario.replace([' ', '(', ')', '.', '-'], "_")
+    ));
     let ext_ms = median_ms(runs, || {
         clean_dir(&out_dir)?;
         let t = Instant::now();
-        let out = Command::new(bz_exe)
-            .args(["x", "-aoa", "-y"])
-            .arg(format!("-o:{}", out_dir.display()))
-            .arg(archive)
-            .output()?;
+        let mut cmd = Command::new(bz_exe);
+        cmd.args(["x", "-aoa", "-y"])
+            .arg(format!("-o:{}", out_dir.display()));
+        if let Some(ref p) = pw_arg {
+            cmd.arg(p);
+        }
+        let out = cmd.arg(archive).output()?;
         if !out.status.success() {
             return Err(format!(
                 "bz extract failed: {}",
@@ -502,7 +1145,125 @@ fn bench_bandizip(
         verified,
     };
     println!(
-        "  [Bandizip] {:<18} comp {:>7.1} ms ({:>7.1} MB/s) | ext {:>7.1} ms ({:>7.1} MB/s) | {:.1}% | ok={}",
+        "  [Bandizip ] {:<25} comp {:>7.1} ms ({:>7.1} MB/s) | ext {:>7.1} ms ({:>7.1} MB/s) | {:.1}% | ok={}",
+        row.scenario,
+        row.comp_ms,
+        row.comp_mbs,
+        row.ext_ms,
+        row.ext_mbs,
+        row.ratio_pct,
+        row.verified
+    );
+    Ok(row)
+}
+
+fn bench_tar(
+    tar_exe: &Path,
+    corpus: &Corpus,
+    scenario: &str,
+    archive: &Path,
+    ext_root: &Path,
+    mode: TarMode,
+    runs: usize,
+) -> Result<BenchRow, Box<dyn std::error::Error>> {
+    let parent = corpus
+        .dir
+        .parent()
+        .ok_or("corpus directory has no parent")?;
+    let name = corpus
+        .dir
+        .file_name()
+        .ok_or("corpus directory has no file name")?;
+
+    let run_compress = || -> Result<f64, Box<dyn std::error::Error>> {
+        if archive.exists() {
+            fs::remove_file(archive)?;
+        }
+        let t = Instant::now();
+        let mut cmd = Command::new(tar_exe);
+        match mode {
+            TarMode::Gz { with_level } => {
+                cmd.args(["-czf"]).arg(archive);
+                if with_level {
+                    cmd.args(["--options", "gzip:compression-level=5"]);
+                }
+            }
+            TarMode::Zip { with_level } => {
+                cmd.args(["-a", "-cf"]).arg(archive);
+                if with_level {
+                    cmd.args(["--options", "zip:compression-level=5"]);
+                }
+            }
+            TarMode::Zstd { with_level } => {
+                cmd.arg("--zstd");
+                if with_level {
+                    cmd.args(["--options", "zstd:compression-level=3"]);
+                }
+                cmd.arg("-cf").arg(archive);
+            }
+        }
+        let out = cmd.arg("-C").arg(parent).arg(name).output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "tar.exe compress failed ({}): {}",
+                mode.tag(),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        Ok(t.elapsed().as_secs_f64() * 1000.0)
+    };
+
+    // Warmup
+    let _warmup = run_compress()?;
+    let comp_ms = median_ms(runs, run_compress)?;
+    let arc_sz = fs::metadata(archive)?.len();
+
+    let out_dir = ext_root.join(format!("{}_tar_{}", corpus.name, mode.tag()));
+    let ext_ms = median_ms(runs, || {
+        clean_dir(&out_dir)?;
+        let t = Instant::now();
+        let mut cmd = Command::new(tar_exe);
+        match mode {
+            TarMode::Gz { .. } => {
+                cmd.arg("-xzf").arg(archive);
+            }
+            TarMode::Zip { .. } => {
+                cmd.arg("-xf").arg(archive);
+            }
+            TarMode::Zstd { .. } => {
+                cmd.args(["--zstd", "-xf"]).arg(archive);
+            }
+        }
+        let out = cmd.arg("-C").arg(&out_dir).output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "tar.exe extract failed ({}): {}",
+                mode.tag(),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        Ok(t.elapsed().as_secs_f64() * 1000.0)
+    })?;
+    let verified = verify_tree(&out_dir, &corpus.manifest);
+    clean_dir(&out_dir)?;
+
+    let mb = corpus.raw_bytes as f64 / 1_048_576.0;
+    let row = BenchRow {
+        corpus: corpus.name.to_owned(),
+        scenario: scenario.to_owned(),
+        tool: "tar.exe".to_owned(),
+        comp_ms,
+        comp_mbs: mb / (comp_ms / 1000.0),
+        ext_ms,
+        ext_mbs: mb / (ext_ms / 1000.0),
+        archive_mb: arc_sz as f64 / 1_048_576.0,
+        ratio_pct: (arc_sz as f64 / corpus.raw_bytes as f64) * 100.0,
+        verified,
+    };
+    println!(
+        "  [tar.exe  ] {:<25} comp {:>7.1} ms ({:>7.1} MB/s) | ext {:>7.1} ms ({:>7.1} MB/s) | {:.1}% | ok={}",
         row.scenario,
         row.comp_ms,
         row.comp_mbs,
@@ -526,18 +1287,38 @@ fn median_ms(
     Ok(times[times.len() / 2])
 }
 
-fn render_markdown(rows: &[BenchRow], compat: &[String], bz_exe: &Path, has_bz: bool) -> String {
+fn render_markdown(
+    rows: &[BenchRow],
+    compat: &[String],
+    skipped: &[String],
+    env: &EnvInfo,
+) -> String {
     let mut md = String::new();
-    md.push_str("# `fastarc` vs Bandizip (`bz.exe`) Benchmark Report\n\n");
+    md.push_str("# MetaPouch vs Bandizip (`bz.exe`) vs Windows `tar.exe` Benchmark Report\n\n");
+    md.push_str("## Environment\n\n");
+    md.push_str(&format!("- CPU: `{}`\n", env.cpu_summary));
+    md.push_str(&format!("- Logical CPUs: {}\n", env.logical_cpus));
+    md.push_str(&format!("- Rust compiler: `{}`\n", env.rustc_version));
     md.push_str(&format!(
-        "- Bandizip CLI: `{}` (detected: {has_bz})\n",
-        bz_exe.display()
+        "- Bandizip CLI: `{}` (detected: {}, version: `{}`)\n",
+        env.bz_exe.display(),
+        env.bz_present,
+        env.bz_version.as_deref().unwrap_or("n/a")
     ));
     md.push_str(&format!(
-        "- Logical CPUs: {}\n",
-        fastarc_core::resolve_threads(None)
+        "- Windows `tar.exe`: `{}` (detected: {}, version: `{}`, `--zstd`: {})\n",
+        env.tar_exe.display(),
+        env.tar_present,
+        env.tar_version.as_deref().unwrap_or("n/a"),
+        env.tar_supports_zstd
     ));
-    md.push_str("- Metric: Median of repeated runs (MiB/s computed on raw input size; higher is faster)\n\n");
+    md.push_str(&format!(
+        "- Standalone Argon2id KDF cost (`mem_kib={ARGON2_MEM_KIB}`, `time_cost={ARGON2_TIME_COST}`, `lanes={ARGON2_LANES}`): **{:.1} ms** median per derive (fixed per-archive overhead on both encrypt and decrypt for `.mpch`)\n",
+        env.argon2_kdf_ms
+    ));
+    md.push_str("- Metric: Median of repeated runs (MiB/s computed on raw input size; higher is faster). CLI binary: `metapouch.exe` (bench harness: `fastarc-bench.exe`).\n\n");
+
+    md.push_str("## Results\n\n");
     md.push_str("| Corpus | Scenario | Tool | Comp ms | Comp MiB/s | Ext ms | Ext MiB/s | Size MiB | Ratio % | SHA-256 |\n");
     md.push_str("|---|---|---|---:|---:|---:|---:|---:|---:|---|\n");
     for r in rows {
@@ -566,33 +1347,13 @@ fn render_markdown(rows: &[BenchRow], compat: &[String], bz_exe: &Path, has_bz: 
         ));
     }
 
-    // Compute head-to-head speedup ratios where both tools ran.
-    let mut speedups = Vec::new();
-    for r in rows.iter().filter(|x| x.tool == "fastarc") {
-        if let Some(bz) = rows
-            .iter()
-            .find(|x| x.tool == "Bandizip" && x.corpus == r.corpus && x.scenario == r.scenario)
-        {
-            let c_ratio = if bz.comp_mbs > 0.0 && r.comp_mbs > 0.0 {
-                format!("{:.2}×", r.comp_mbs / bz.comp_mbs)
-            } else {
-                "-".to_owned()
-            };
-            let e_ratio = if bz.ext_mbs > 0.0 {
-                format!("{:.2}×", r.ext_mbs / bz.ext_mbs)
-            } else {
-                "-".to_owned()
-            };
-            speedups.push(format!(
-                "- `{}` **{}**: Compress **{}**, Extract **{}** vs Bandizip",
-                r.corpus, r.scenario, c_ratio, e_ratio
-            ));
-        }
-    }
-    if !speedups.is_empty() {
-        md.push_str("\n## Head-to-Head Speedup (`fastarc / Bandizip`)\n\n");
-        for s in speedups {
-            md.push_str(&s);
+    append_speedup_section(&mut md, rows, "Bandizip");
+    append_speedup_section(&mut md, rows, "tar.exe");
+
+    if !skipped.is_empty() {
+        md.push_str("\n## Capability Notes & Skipped Scenarios\n\n");
+        for s in skipped {
+            md.push_str(s);
             md.push('\n');
         }
     }
@@ -604,7 +1365,49 @@ fn render_markdown(rows: &[BenchRow], compat: &[String], bz_exe: &Path, has_bz: 
             md.push('\n');
         }
     }
+
+    md.push_str("\n## Methodology Notes\n\n");
+    md.push_str(&format!(
+        "- Encrypted `.mpch` scenarios (`AES-256-GCM`, `XChaCha20-Poly1305`) include a full Argon2id key derivation (`{ARGON2_MEM_KIB} KiB`, `t={ARGON2_TIME_COST}`, `p={ARGON2_LANES}`, ~{:.1} ms) on every compress and extract call. On smaller or very fast corpora (e.g., `many_small`), KDF latency dominates total wall-clock time relative to payload compression.\n",
+        env.argon2_kdf_ms
+    ));
+    md.push_str("- `ZIP (WinZip AES-256)` uses WinZip AE-2 with PBKDF2-HMAC-SHA1 (1,000 rounds) + AES-256-CTR + HMAC-SHA1-80, keeping overhead minimal compared to Argon2id while maintaining broad archiver compatibility.\n");
+    md.push_str("- `MetaPouch` verification uses SHA-256 tree comparison across all extracted files against the source corpus manifest.\n");
     md
+}
+
+fn append_speedup_section(md: &mut String, rows: &[BenchRow], opponent: &str) {
+    let mut speedups = Vec::new();
+    for r in rows.iter().filter(|x| x.tool == "MetaPouch") {
+        if let Some(op) = rows
+            .iter()
+            .find(|x| x.tool == opponent && x.corpus == r.corpus && x.scenario == r.scenario)
+        {
+            let c_ratio = if op.comp_mbs > 0.0 && r.comp_mbs > 0.0 {
+                format!("{:.2}×", r.comp_mbs / op.comp_mbs)
+            } else {
+                "-".to_owned()
+            };
+            let e_ratio = if op.ext_mbs > 0.0 {
+                format!("{:.2}×", r.ext_mbs / op.ext_mbs)
+            } else {
+                "-".to_owned()
+            };
+            speedups.push(format!(
+                "- `{}` **{}**: Compress **{}**, Extract **{}** vs {opponent}",
+                r.corpus, r.scenario, c_ratio, e_ratio
+            ));
+        }
+    }
+    if !speedups.is_empty() {
+        md.push_str(&format!(
+            "\n## Head-to-Head Speedup (`MetaPouch / {opponent}`)\n\n"
+        ));
+        for s in speedups {
+            md.push_str(&s);
+            md.push('\n');
+        }
+    }
 }
 
 fn pass_str(ok: bool) -> &'static str {
@@ -751,7 +1554,6 @@ fn gen_many_small(root: &Path) -> Result<Corpus, Box<dyn std::error::Error>> {
     let dir = root.join("many_small");
     clean_dir(&dir)?;
     let mut rng = Rng(0xBEEF_CAFE_1234_5678);
-    let mut created = 0usize;
     for d in 0..50 {
         let sub = dir.join(format!("pkg_{d:02}")).join("src");
         fs::create_dir_all(&sub)?;
@@ -759,10 +1561,8 @@ fn gen_many_small(root: &Path) -> Result<Corpus, Box<dyn std::error::Error>> {
             let sz = 2048 + ((rng.next_u64() as usize) % 14_336);
             let mut f = File::create(sub.join(format!("module_{f_idx:03}.rs")))?;
             f.write_all(&gen_text_payload(&mut rng, sz))?;
-            created += 1;
         }
     }
-    let _ = created;
     let (raw_bytes, file_count, manifest) = build_manifest(&dir)?;
     Ok(Corpus {
         name: "many_small",
