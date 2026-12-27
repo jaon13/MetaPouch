@@ -9,7 +9,10 @@ use walkdir::WalkDir;
 
 use crate::codec::{seekable_zstd, zstd_codec};
 use crate::error::{FastArcError, Result};
-use crate::format::{mpch, sevenz_format, single_stream, tar_format, zip_format};
+use crate::format::{
+    ar_format, cab_format, iso_format, lzh_format, mpch, rar_format, sevenz_format, single_stream,
+    tar_format, zip_format,
+};
 use crate::types::{
     ArchiveInfo, CancelToken, CipherId, CodecId, CompressOptions, DecryptCredentials, EntryMeta,
     ExtractOptions, FormatId, OperationStats, ProgressSink,
@@ -24,8 +27,13 @@ impl FastArcEngine {
         let mut magic = [0u8; 264];
         let mut f = File::open(path)?;
         let n = f.read(&mut magic)?;
-        FormatId::detect(path, &magic[..n])
-            .ok_or_else(|| FastArcError::UnsupportedFormat(path.display().to_string()))
+        if let Some(fmt) = FormatId::detect(path, &magic[..n]) {
+            return Ok(fmt);
+        }
+        if iso_format::has_iso9660_magic(path) {
+            return Ok(FormatId::Iso);
+        }
+        Err(FastArcError::UnsupportedFormat(path.display().to_string()))
     }
 
     /// Compress one or more files/directories into `output`.
@@ -62,8 +70,17 @@ impl FastArcEngine {
                 }
                 single_stream::compress_single(fmt, &inputs[0], output, opts, progress, cancel)
             }
-            FormatId::SevenZ => Err(FastArcError::UnsupportedFormat(
-                "7z compression (write) is not yet implemented; extraction and testing are supported".to_owned(),
+            FormatId::SevenZ => sevenz_format::compress_7z(inputs, output, opts, progress, cancel),
+            FormatId::Cab => cab_format::compress_cab(inputs, output, opts, progress, cancel),
+            FormatId::Ar => ar_format::compress_ar(inputs, output, progress, cancel),
+            FormatId::Rar => Err(FastArcError::UnsupportedFormat(
+                "RAR compression (write) is proprietary to RARLAB; MetaPouch supports RAR4/RAR5 extraction, listing, testing, and preview".to_owned(),
+            )),
+            FormatId::Iso => Err(FastArcError::UnsupportedFormat(
+                "ISO image creation is not yet enabled; extraction, listing, testing, and preview are supported".to_owned(),
+            )),
+            FormatId::Lzh => Err(FastArcError::UnsupportedFormat(
+                "LZH/LHA compression (write) is not supported; extraction, listing, testing, and preview are supported".to_owned(),
             )),
             _ => Err(FastArcError::UnsupportedFormat(format!("{format:?}"))),
         }
@@ -82,6 +99,11 @@ impl FastArcEngine {
             FormatId::Zip => zip_format::extract_zip(archive, out_dir, opts, progress, cancel),
             FormatId::Mpch => mpch::extract_mpch(archive, out_dir, opts, progress, cancel),
             FormatId::SevenZ => sevenz_format::extract_7z(archive, out_dir, opts, progress, cancel),
+            FormatId::Rar => rar_format::extract_rar(archive, out_dir, opts, progress, cancel),
+            FormatId::Cab => cab_format::extract_cab(archive, out_dir, opts, progress, cancel),
+            FormatId::Iso => iso_format::extract_iso(archive, out_dir, opts, progress, cancel),
+            FormatId::Lzh => lzh_format::extract_lzh(archive, out_dir, opts, progress, cancel),
+            FormatId::Ar => ar_format::extract_ar(archive, out_dir, opts, progress, cancel),
             fmt if fmt.is_tar_family() => {
                 tar_format::extract_tar(fmt, archive, out_dir, opts, progress, cancel)
             }
@@ -106,6 +128,7 @@ impl FastArcEngine {
                 Ok(())
             }
             FormatId::Zip => zip_format::verify_zip_credentials(archive, creds),
+            FormatId::SevenZ => sevenz_format::verify_7z_credentials(archive, creds),
             _ => Ok(()),
         }
     }
@@ -124,7 +147,12 @@ impl FastArcEngine {
         match format {
             FormatId::Zip => zip_format::list_zip(archive),
             FormatId::Mpch => mpch::list_mpch(archive, creds),
-            FormatId::SevenZ => sevenz_format::list_7z(archive),
+            FormatId::SevenZ => sevenz_format::list_7z(archive, creds),
+            FormatId::Rar => rar_format::list_rar(archive),
+            FormatId::Cab => cab_format::list_cab(archive),
+            FormatId::Iso => iso_format::list_iso(archive),
+            FormatId::Lzh => lzh_format::list_lzh(archive),
+            FormatId::Ar => ar_format::list_ar(archive),
             fmt if fmt.is_tar_family() => tar_format::list_tar(fmt, archive),
             fmt if fmt.is_single_stream() => single_stream::list_single(fmt, archive),
             _ => Err(FastArcError::UnsupportedFormat(format!("{format:?}"))),
@@ -154,7 +182,12 @@ impl FastArcEngine {
         match format {
             FormatId::Zip => zip_format::test_zip(archive, n_threads, creds, progress, cancel),
             FormatId::Mpch => mpch::test_mpch(archive, n_threads, creds, progress, cancel),
-            FormatId::SevenZ => sevenz_format::test_7z(archive, progress, cancel),
+            FormatId::SevenZ => sevenz_format::test_7z(archive, creds, progress, cancel),
+            FormatId::Rar => rar_format::test_rar(archive, progress, cancel),
+            FormatId::Cab => cab_format::test_cab(archive, progress, cancel),
+            FormatId::Iso => iso_format::test_iso(archive, progress, cancel),
+            FormatId::Lzh => lzh_format::test_lzh(archive, progress, cancel),
+            FormatId::Ar => ar_format::test_ar(archive, progress, cancel),
             fmt if fmt.is_tar_family() => tar_format::test_tar(fmt, archive, progress, cancel),
             fmt if fmt.is_single_stream() => single_stream::test_single(fmt, archive, cancel),
             _ => Err(FastArcError::UnsupportedFormat(format!("{format:?}"))),
@@ -184,8 +217,13 @@ impl FastArcEngine {
             }
             FormatId::Mpch => mpch::read_mpch_entry_preview(archive, entry_path, max_bytes, creds),
             FormatId::SevenZ => {
-                sevenz_format::read_7z_entry_preview(archive, entry_path, max_bytes)
+                sevenz_format::read_7z_entry_preview(archive, entry_path, max_bytes, creds)
             }
+            FormatId::Rar => rar_format::read_rar_entry_preview(archive, entry_path, max_bytes),
+            FormatId::Cab => cab_format::read_cab_entry_preview(archive, entry_path, max_bytes),
+            FormatId::Iso => iso_format::read_iso_entry_preview(archive, entry_path, max_bytes),
+            FormatId::Lzh => lzh_format::read_lzh_entry_preview(archive, entry_path, max_bytes),
+            FormatId::Ar => ar_format::read_ar_entry_preview(archive, entry_path, max_bytes),
             fmt if fmt.is_tar_family() => {
                 tar_format::read_tar_entry_preview(fmt, archive, entry_path, max_bytes)
             }
@@ -201,6 +239,9 @@ impl FastArcEngine {
         let format = Self::detect_format(archive)?;
         if format == FormatId::Mpch {
             return mpch::info_mpch(archive);
+        }
+        if format == FormatId::SevenZ {
+            return sevenz_format::info_7z(archive);
         }
         let file_size = fs::metadata(archive)?.len();
         let entries = Self::list(archive)?;

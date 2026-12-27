@@ -1,4 +1,9 @@
+pub mod ar_format;
+pub mod cab_format;
+pub mod iso_format;
+pub mod lzh_format;
 pub mod mpch;
+pub mod rar_format;
 pub mod sevenz_format;
 pub mod single_stream;
 pub mod tar_format;

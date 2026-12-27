@@ -231,7 +231,7 @@ impl WorkerBridge {
                     return;
                 }
             };
-            if info.encrypted && info.format == FormatId::Zip {
+            if info.encrypted && matches!(info.format, FormatId::Zip | FormatId::SevenZ) {
                 if creds.is_none() {
                     emit(&tx, WorkerEvent::Locked { req_id, path, info });
                     ctx.request_repaint();
@@ -266,7 +266,7 @@ impl WorkerBridge {
             }
             match FastArcEngine::list_with_credentials(&path, creds.as_ref()) {
                 Ok(entries) => {
-                    if info.format == FormatId::Mpch && info.encrypted {
+                    if matches!(info.format, FormatId::Mpch | FormatId::SevenZ) && info.encrypted {
                         rebuild_info_from_entries(&mut info, &entries);
                     }
                     emit(

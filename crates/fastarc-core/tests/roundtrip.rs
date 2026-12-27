@@ -1336,3 +1336,500 @@ fn roundtrip_mpch_raw_lz4_and_skip_incompressible() {
     assert_file_bytes_and_hashes_match(&small_png, &out.join("media/thumb_96k.png"));
     assert_file_bytes_and_hashes_match(&big_log, &out.join("media/trace_2_5m.log"));
 }
+
+#[test]
+fn roundtrip_7z_compress_and_aes256_password() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    write_sample_tree(&src);
+
+    // 1. Plaintext .7z compress -> info -> test -> list -> preview -> extract.
+    let plain_arc = tmp.path().join("plain.7z");
+    let plain_opts = CompressOptions {
+        format: Some(FormatId::SevenZ),
+        level: Some(3),
+        ..CompressOptions::default()
+    };
+    let stats = FastArcEngine::compress(
+        std::slice::from_ref(&src),
+        &plain_arc,
+        &plain_opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("7z compress plain");
+    assert!(stats.files_processed >= 22);
+
+    let info = FastArcEngine::info(&plain_arc).expect("7z info plain");
+    assert_eq!(info.format, FormatId::SevenZ);
+    assert!(!info.encrypted);
+    assert_eq!(info.cipher, CipherId::None);
+
+    FastArcEngine::test(&plain_arc, None, &NoopProgress, &CancelToken::new()).expect("7z test");
+    let entries = FastArcEngine::list(&plain_arc).expect("7z list");
+    assert!(entries.iter().any(|e| e.path.contains("한글_로그.txt")));
+
+    let preview =
+        FastArcEngine::read_entry_preview(&plain_arc, "src/big.json", 64).expect("7z preview");
+    assert_eq!(preview.len(), 64);
+
+    let plain_out = tmp.path().join("out_plain_7z");
+    FastArcEngine::extract(
+        &plain_arc,
+        &plain_out,
+        &ExtractOptions::default(),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("7z extract plain");
+    assert_file_bytes_and_hashes_match(
+        &src.join("프로젝트/logs/한글_로그.txt"),
+        &plain_out.join("src/프로젝트/logs/한글_로그.txt"),
+    );
+    assert_file_bytes_and_hashes_match(&src.join("big.json"), &plain_out.join("src/big.json"));
+
+    // 2. AES-256 encrypted .7z (header + content encryption).
+    let enc_arc = tmp.path().join("secret.7z");
+    let enc_opts = CompressOptions {
+        format: Some(FormatId::SevenZ),
+        level: Some(3),
+        encryption: Some(EncryptionConfig {
+            cipher: CipherId::SevenZAes256,
+            password: Some("SevenZ!Pass99".to_owned()),
+            keyfile: None,
+            ..EncryptionConfig::default()
+        }),
+        ..CompressOptions::default()
+    };
+    FastArcEngine::compress(
+        std::slice::from_ref(&src),
+        &enc_arc,
+        &enc_opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("7z compress encrypted");
+
+    let enc_info = FastArcEngine::info(&enc_arc).expect("7z info encrypted");
+    assert_eq!(enc_info.format, FormatId::SevenZ);
+    assert!(enc_info.encrypted);
+    assert_eq!(enc_info.cipher, CipherId::SevenZAes256);
+
+    assert!(matches!(
+        FastArcEngine::list_with_credentials(&enc_arc, None),
+        Err(FastArcError::PasswordRequired(_))
+    ));
+    let wrong_creds = DecryptCredentials {
+        password: Some("WrongPass!".to_owned()),
+        keyfile: None,
+    };
+    assert!(matches!(
+        FastArcEngine::verify_credentials(&enc_arc, Some(&wrong_creds)),
+        Err(FastArcError::InvalidPassword(_) | FastArcError::PasswordRequired(_))
+    ));
+
+    let good_creds = DecryptCredentials {
+        password: Some("SevenZ!Pass99".to_owned()),
+        keyfile: None,
+    };
+    FastArcEngine::verify_credentials(&enc_arc, Some(&good_creds)).expect("7z verify good creds");
+    FastArcEngine::test_with_credentials(
+        &enc_arc,
+        None,
+        Some(&good_creds),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("7z test encrypted");
+
+    let enc_out = tmp.path().join("out_enc_7z");
+    FastArcEngine::extract(
+        &enc_arc,
+        &enc_out,
+        &ExtractOptions {
+            credentials: Some(good_creds),
+            ..ExtractOptions::default()
+        },
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("7z extract encrypted");
+    assert_file_bytes_and_hashes_match(
+        &src.join("프로젝트/logs/한글_로그.txt"),
+        &enc_out.join("src/프로젝트/logs/한글_로그.txt"),
+    );
+
+    // Optional Bandizip cross-compat check when installed.
+    let bz = Path::new(r"C:\Program Files\Bandizip\bz.exe");
+    if bz.exists() {
+        let status = Command::new(bz)
+            .args(["t", "-y"])
+            .arg(&plain_arc)
+            .output()
+            .expect("run bz.exe t on plain.7z");
+        assert!(status.status.success(), "bz.exe failed on plain.7z");
+
+        let enc_status = Command::new(bz)
+            .args(["t", "-y", "-p:SevenZ!Pass99"])
+            .arg(&enc_arc)
+            .output()
+            .expect("run bz.exe t on secret.7z");
+        assert!(enc_status.status.success(), "bz.exe failed on secret.7z");
+    }
+}
+
+#[test]
+fn roundtrip_cab_ar_and_iso() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("pkg");
+    fs::create_dir_all(&src).expect("create pkg dir");
+    let alpha = src.join("alpha.txt");
+    let beta = src.join("beta_data.bin");
+    fs::write(&alpha, b"MetaPouch CAB/AR/ISO alpha payload\n".repeat(120)).expect("write alpha");
+    fs::write(&beta, (0u8..=255).cycle().take(12_345).collect::<Vec<_>>()).expect("write beta");
+
+    // 1. CAB (MSZIP) roundtrip.
+    let cab_path = tmp.path().join("bundle.cab");
+    FastArcEngine::compress(
+        std::slice::from_ref(&src),
+        &cab_path,
+        &CompressOptions {
+            format: Some(FormatId::Cab),
+            ..CompressOptions::default()
+        },
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("cab compress");
+    assert_eq!(
+        FastArcEngine::detect_format(&cab_path).expect("detect cab"),
+        FormatId::Cab
+    );
+    FastArcEngine::test(&cab_path, None, &NoopProgress, &CancelToken::new()).expect("cab test");
+    let cab_entries = FastArcEngine::list(&cab_path).expect("cab list");
+    assert_eq!(cab_entries.len(), 2);
+    let cab_preview =
+        FastArcEngine::read_entry_preview(&cab_path, "pkg/alpha.txt", 16).expect("cab preview");
+    assert_eq!(&cab_preview, b"MetaPouch CAB/AR");
+    let cab_out = tmp.path().join("out_cab");
+    FastArcEngine::extract(
+        &cab_path,
+        &cab_out,
+        &ExtractOptions::default(),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("cab extract");
+    assert_file_bytes_and_hashes_match(&alpha, &cab_out.join("pkg/alpha.txt"));
+    assert_file_bytes_and_hashes_match(&beta, &cab_out.join("pkg/beta_data.bin"));
+
+    // 2. AR (GNU variant) roundtrip.
+    let ar_path = tmp.path().join("libsample.ar");
+    FastArcEngine::compress(
+        &[alpha.clone(), beta.clone()],
+        &ar_path,
+        &CompressOptions {
+            format: Some(FormatId::Ar),
+            ..CompressOptions::default()
+        },
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("ar compress");
+    assert_eq!(
+        FastArcEngine::detect_format(&ar_path).expect("detect ar"),
+        FormatId::Ar
+    );
+    FastArcEngine::test(&ar_path, None, &NoopProgress, &CancelToken::new()).expect("ar test");
+    let ar_entries = FastArcEngine::list(&ar_path).expect("ar list");
+    assert_eq!(ar_entries.len(), 2);
+    let ar_preview =
+        FastArcEngine::read_entry_preview(&ar_path, "alpha.txt", 9).expect("ar preview");
+    assert_eq!(&ar_preview, b"MetaPouch");
+    let ar_out = tmp.path().join("out_ar");
+    FastArcEngine::extract(
+        &ar_path,
+        &ar_out,
+        &ExtractOptions::default(),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("ar extract");
+    assert_file_bytes_and_hashes_match(&alpha, &ar_out.join("alpha.txt"));
+    assert_file_bytes_and_hashes_match(&beta, &ar_out.join("beta_data.bin"));
+
+    // 3. ISO 9660 + Joliet image (created via hadris-iso writer).
+    use hadris_iso::joliet::JolietLevel;
+    use hadris_iso::read::PathSeparator;
+    use hadris_iso::write::options::{CreationFeatures, IsoFormatOptions};
+    use hadris_iso::write::{File as IsoFile, InputFiles, IsoImageWriter};
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let iso_path = tmp.path().join("disc.iso");
+    let files = InputFiles {
+        path_separator: PathSeparator::ForwardSlash,
+        files: vec![IsoFile::File {
+            name: Arc::new("readme.txt".to_owned()),
+            contents: fs::read(&alpha).expect("read alpha"),
+        }],
+    };
+    let options = IsoFormatOptions {
+        volume_name: "METAPOUCH".to_owned(),
+        system_id: None,
+        volume_set_id: None,
+        publisher_id: None,
+        preparer_id: None,
+        application_id: None,
+        sector_size: 2048,
+        path_separator: PathSeparator::ForwardSlash,
+        features: CreationFeatures {
+            joliet: Some(JolietLevel::Level3),
+            ..CreationFeatures::default()
+        },
+        strict_charset: false,
+    };
+    let mut iso_buf = Cursor::new(vec![0u8; 2 * 1024 * 1024]);
+    IsoImageWriter::create(&mut iso_buf, files, options).expect("create iso image");
+    fs::write(&iso_path, iso_buf.into_inner()).expect("write iso file");
+
+    assert_eq!(
+        FastArcEngine::detect_format(&iso_path).expect("detect iso"),
+        FormatId::Iso
+    );
+    // Also verify magic CD001 detection without .iso extension.
+    let iso_no_ext = tmp.path().join("disc_blob.dat");
+    fs::copy(&iso_path, &iso_no_ext).expect("copy iso blob");
+    assert_eq!(
+        FastArcEngine::detect_format(&iso_no_ext).expect("detect iso by magic"),
+        FormatId::Iso
+    );
+
+    let iso_entries = FastArcEngine::list(&iso_path).expect("iso list");
+    assert!(
+        iso_entries
+            .iter()
+            .any(|e| e.path.eq_ignore_ascii_case("readme.txt")),
+        "expected readme.txt in ISO entries: {iso_entries:?}"
+    );
+    FastArcEngine::test(&iso_path, None, &NoopProgress, &CancelToken::new()).expect("iso test");
+    let iso_out = tmp.path().join("out_iso");
+    FastArcEngine::extract(
+        &iso_path,
+        &iso_out,
+        &ExtractOptions::default(),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("iso extract");
+    let extracted_readme = iso_entries
+        .iter()
+        .find(|e| e.path.eq_ignore_ascii_case("readme.txt"))
+        .expect("find readme");
+    let iso_preview = FastArcEngine::read_entry_preview(&iso_path, &extracted_readme.path, 9)
+        .expect("iso preview");
+    assert_eq!(&iso_preview, b"MetaPouch");
+    assert_file_bytes_and_hashes_match(&alpha, &iso_out.join(&extracted_readme.path));
+}
+
+fn push_rar5_vint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn build_rar5_block(hdr_type: u64, flags: u64, body: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    push_rar5_vint(&mut payload, hdr_type);
+    push_rar5_vint(&mut payload, flags);
+    if (flags & 0x0002) != 0 {
+        push_rar5_vint(&mut payload, data.len() as u64);
+    }
+    payload.extend_from_slice(body);
+
+    let mut framed = Vec::new();
+    push_rar5_vint(&mut framed, payload.len() as u64);
+    framed.extend_from_slice(&payload);
+    let crc = crc32fast::hash(&framed);
+
+    let mut block = Vec::with_capacity(4 + framed.len() + data.len());
+    block.extend_from_slice(&crc.to_le_bytes());
+    block.extend_from_slice(&framed);
+    block.extend_from_slice(data);
+    block
+}
+
+fn build_stored_rar5(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = b"Rar!\x1A\x07\x01\x00".to_vec();
+    // Main archive header (type 1, flags 0, archive flags 0).
+    out.extend_from_slice(&build_rar5_block(1, 0, &[0x00], &[]));
+
+    // File header (type 2, flags 0x0002 = has data area).
+    let mut body = Vec::new();
+    push_rar5_vint(&mut body, 0x0004); // file flags: data CRC32 present
+    push_rar5_vint(&mut body, data.len() as u64); // unpacked size
+    push_rar5_vint(&mut body, 0x20); // attributes (archive)
+    body.extend_from_slice(&crc32fast::hash(data).to_le_bytes()); // data CRC32
+    push_rar5_vint(&mut body, 0); // compression info: v0, method=store (0)
+    push_rar5_vint(&mut body, 0); // host OS: Windows
+    push_rar5_vint(&mut body, name.len() as u64);
+    body.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&build_rar5_block(2, 0x0002, &body, data));
+
+    // End-of-archive header (type 5, flags 0, end flags 0).
+    out.extend_from_slice(&build_rar5_block(5, 0, &[0x00], &[]));
+    out
+}
+
+fn lzh_crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &b in data {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn build_stored_lzh_lh0(name: &str, data: &[u8]) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let mut hdr = Vec::new();
+    hdr.extend_from_slice(b"-lh0-");
+    hdr.extend_from_slice(&(data.len() as u32).to_le_bytes()); // compressed size
+    hdr.extend_from_slice(&(data.len() as u32).to_le_bytes()); // uncompressed size
+    hdr.extend_from_slice(&0x5821_0000u32.to_le_bytes()); // DOS timestamp
+    hdr.push(0x20); // attribute
+    hdr.push(0x00); // level 0
+    hdr.push(name_bytes.len() as u8);
+    hdr.extend_from_slice(name_bytes);
+    hdr.extend_from_slice(&lzh_crc16(data).to_le_bytes());
+
+    let sum: u8 = hdr.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    let mut out = Vec::with_capacity(2 + hdr.len() + data.len() + 1);
+    out.push(hdr.len() as u8);
+    out.push(sum);
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(data);
+    out.push(0); // archive terminator
+    out
+}
+
+#[test]
+fn rar_and_lzh_extract_and_format_detection() {
+    // 1. Extension and magic detection matrix.
+    let cases = [
+        ("a.rar", FormatId::Rar),
+        ("a.cab", FormatId::Cab),
+        ("a.iso", FormatId::Iso),
+        ("a.lzh", FormatId::Lzh),
+        ("a.lha", FormatId::Lzh),
+        ("a.ar", FormatId::Ar),
+        ("pkg.deb", FormatId::Ar),
+        ("app.jar", FormatId::Zip),
+        ("web.war", FormatId::Zip),
+        ("app.apk", FormatId::Zip),
+        ("book.epub", FormatId::Zip),
+        ("pkg.whl", FormatId::Zip),
+        ("pkg.nupkg", FormatId::Zip),
+    ];
+    for (filename, expected) in cases {
+        assert_eq!(
+            FormatId::from_path(Path::new(filename)),
+            Some(expected),
+            "extension detection mismatch for {filename}"
+        );
+    }
+
+    assert_eq!(
+        FormatId::detect(Path::new("x.bin"), b"Rar!\x1A\x07\x01\x00"),
+        Some(FormatId::Rar)
+    );
+    assert_eq!(
+        FormatId::detect(Path::new("x.bin"), b"Rar!\x1A\x07\x00"),
+        Some(FormatId::Rar)
+    );
+    assert_eq!(
+        FormatId::detect(Path::new("x.bin"), b"MSCF\x00\x00\x00\x00"),
+        Some(FormatId::Cab)
+    );
+    assert_eq!(
+        FormatId::detect(Path::new("x.bin"), b"!<arch>\n"),
+        Some(FormatId::Ar)
+    );
+    assert_eq!(
+        FormatId::detect(Path::new("x.bin"), b"\x1a\x00-lh5-\x00\x00"),
+        Some(FormatId::Lzh)
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let payload = b"Hello MetaPouch RAR5 and LZH payload verification!\n".repeat(40);
+
+    // 2. Stored RAR5 end-to-end (detect, list, test, preview, extract).
+    let rar_path = tmp.path().join("sample.rar");
+    fs::write(&rar_path, build_stored_rar5("hello_rar.txt", &payload)).expect("write rar5");
+    assert_eq!(
+        FastArcEngine::detect_format(&rar_path).expect("detect rar"),
+        FormatId::Rar
+    );
+    let rar_entries = FastArcEngine::list(&rar_path).expect("rar list");
+    assert_eq!(rar_entries.len(), 1);
+    assert_eq!(rar_entries[0].path, "hello_rar.txt");
+    FastArcEngine::test(&rar_path, None, &NoopProgress, &CancelToken::new()).expect("rar test");
+    let rar_preview =
+        FastArcEngine::read_entry_preview(&rar_path, "hello_rar.txt", 15).expect("rar preview");
+    assert_eq!(&rar_preview, b"Hello MetaPouch");
+    let rar_out = tmp.path().join("out_rar");
+    FastArcEngine::extract(
+        &rar_path,
+        &rar_out,
+        &ExtractOptions::default(),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("rar extract");
+    assert_eq!(
+        fs::read(rar_out.join("hello_rar.txt")).expect("read rar extracted"),
+        payload
+    );
+
+    // 3. Stored LZH (-lh0-) end-to-end (detect, list, test, preview, extract).
+    let lzh_path = tmp.path().join("sample.lzh");
+    fs::write(&lzh_path, build_stored_lzh_lh0("hello.txt", &payload)).expect("write lzh");
+    assert_eq!(
+        FastArcEngine::detect_format(&lzh_path).expect("detect lzh"),
+        FormatId::Lzh
+    );
+    let lzh_entries = FastArcEngine::list(&lzh_path).expect("lzh list");
+    assert_eq!(lzh_entries.len(), 1);
+    assert_eq!(lzh_entries[0].path, "hello.txt");
+    FastArcEngine::test(&lzh_path, None, &NoopProgress, &CancelToken::new()).expect("lzh test");
+    let lzh_preview =
+        FastArcEngine::read_entry_preview(&lzh_path, "hello.txt", 15).expect("lzh preview");
+    assert_eq!(&lzh_preview, b"Hello MetaPouch");
+    let lzh_out = tmp.path().join("out_lzh");
+    FastArcEngine::extract(
+        &lzh_path,
+        &lzh_out,
+        &ExtractOptions::default(),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("lzh extract");
+    assert_eq!(
+        fs::read(lzh_out.join("hello.txt")).expect("read lzh extracted"),
+        payload
+    );
+}

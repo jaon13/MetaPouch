@@ -23,6 +23,11 @@ pub enum FormatId {
     TarLz,
     SevenZ,
     Mpch,
+    Rar,
+    Cab,
+    Iso,
+    Lzh,
+    Ar,
     SingleZst,
     SingleSeekableZst,
     SingleGz,
@@ -51,6 +56,11 @@ impl FormatId {
             Self::TarLz => "tar.lz",
             Self::SevenZ => "7z",
             Self::Mpch => "mpch",
+            Self::Rar => "rar",
+            Self::Cab => "cab",
+            Self::Iso => "iso",
+            Self::Lzh => "lzh",
+            Self::Ar => "ar",
             Self::SingleZst | Self::SingleSeekableZst => "zst",
             Self::SingleGz => "gz",
             Self::SingleBz2 => "bz2",
@@ -67,7 +77,7 @@ impl FormatId {
     pub fn from_name(name: &str) -> Option<Self> {
         let lower = name.trim().trim_start_matches('.').to_ascii_lowercase();
         match lower.as_str() {
-            "zip" | "zipx" => Some(Self::Zip),
+            "zip" | "zipx" | "jar" | "war" | "apk" | "epub" | "whl" | "nupkg" => Some(Self::Zip),
             "tar" => Some(Self::Tar),
             "tar.gz" | "tgz" | "targz" => Some(Self::TarGz),
             "tar.bz2" | "tbz2" | "tbz" | "tarbz2" => Some(Self::TarBz2),
@@ -79,6 +89,11 @@ impl FormatId {
             "tar.lz" | "tlz" | "tarlz" => Some(Self::TarLz),
             "7z" | "sevenz" => Some(Self::SevenZ),
             "mpch" | "metapouch" | "pouch" => Some(Self::Mpch),
+            "rar" => Some(Self::Rar),
+            "cab" => Some(Self::Cab),
+            "iso" => Some(Self::Iso),
+            "lzh" | "lha" => Some(Self::Lzh),
+            "ar" | "deb" => Some(Self::Ar),
             "zst" | "zstd" => Some(Self::SingleZst),
             "seekable-zst" | "zst-seekable" | "szst" => Some(Self::SingleSeekableZst),
             "gz" | "gzip" => Some(Self::SingleGz),
@@ -123,9 +138,22 @@ impl FormatId {
         let single = [
             (".zip", Self::Zip),
             (".zipx", Self::Zip),
+            (".jar", Self::Zip),
+            (".war", Self::Zip),
+            (".apk", Self::Zip),
+            (".epub", Self::Zip),
+            (".whl", Self::Zip),
+            (".nupkg", Self::Zip),
             (".tar", Self::Tar),
             (".7z", Self::SevenZ),
             (".mpch", Self::Mpch),
+            (".rar", Self::Rar),
+            (".cab", Self::Cab),
+            (".iso", Self::Iso),
+            (".lzh", Self::Lzh),
+            (".lha", Self::Lzh),
+            (".ar", Self::Ar),
+            (".deb", Self::Ar),
             (".zst", Self::SingleZst),
             (".zstd", Self::SingleZst),
             (".gz", Self::SingleGz),
@@ -151,11 +179,30 @@ impl FormatId {
         if magic.len() >= 8 && &magic[..8] == b"MPCH0001" {
             return Some(Self::Mpch);
         }
+        if magic.len() >= 8 && &magic[..8] == b"Rar!\x1A\x07\x01\x00" {
+            return Some(Self::Rar);
+        }
+        if magic.len() >= 7 && &magic[..7] == b"Rar!\x1A\x07\x00" {
+            return Some(Self::Rar);
+        }
+        if magic.len() >= 8 && &magic[..8] == b"!<arch>\n" {
+            return Some(Self::Ar);
+        }
         if magic.len() >= 6 && &magic[..6] == b"7z\xBC\xAF\x27\x1C" {
             return Some(Self::SevenZ);
         }
+        if magic.len() >= 7
+            && magic[2] == b'-'
+            && (&magic[3..5] == b"lh" || &magic[3..5] == b"lz")
+            && magic[6] == b'-'
+        {
+            return Some(Self::Lzh);
+        }
         if magic.len() >= 4 {
             let m4 = &magic[..4];
+            if m4 == b"MSCF" {
+                return Some(Self::Cab);
+            }
             if m4 == b"PK\x03\x04" || m4 == b"PK\x05\x06" || m4 == b"PK\x07\x08" {
                 return Some(Self::Zip);
             }
@@ -224,6 +271,7 @@ impl FormatId {
             Self::TarBr | Self::SingleBr => CodecId::Brotli,
             Self::TarSz | Self::SingleSz => CodecId::Snappy,
             Self::TarLz | Self::SingleLz => CodecId::Lzip,
+            Self::Rar | Self::Cab | Self::Iso | Self::Lzh | Self::Ar => CodecId::Store,
         }
     }
 
@@ -364,6 +412,7 @@ pub enum CipherId {
     Aes256Gcm,
     XChaCha20Poly1305,
     WinZipAes256,
+    SevenZAes256,
 }
 
 impl CipherId {
@@ -375,6 +424,7 @@ impl CipherId {
             "aes256-gcm" | "aes256" | "aes" | "gcm" => Some(Self::Aes256Gcm),
             "xchacha20" | "xchacha20-poly1305" | "chacha" => Some(Self::XChaCha20Poly1305),
             "winzip-aes256" | "winzip" | "zip-aes" => Some(Self::WinZipAes256),
+            "7z-aes" | "7z-aes256" | "sevenz-aes256" => Some(Self::SevenZAes256),
             _ => None,
         }
     }
@@ -386,6 +436,7 @@ impl CipherId {
             Self::Aes256Gcm => 1,
             Self::XChaCha20Poly1305 => 2,
             Self::WinZipAes256 => 3,
+            Self::SevenZAes256 => 4,
         }
     }
 
@@ -396,6 +447,7 @@ impl CipherId {
             1 => Some(Self::Aes256Gcm),
             2 => Some(Self::XChaCha20Poly1305),
             3 => Some(Self::WinZipAes256),
+            4 => Some(Self::SevenZAes256),
             _ => None,
         }
     }

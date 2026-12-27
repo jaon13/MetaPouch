@@ -64,17 +64,25 @@ enum CompressPreset {
     #[default]
     MpchZstd,
     Zip,
+    SevenZ,
     Brotli,
     Lz4,
 }
 
 impl CompressPreset {
-    const ALL: &[Self] = &[Self::MpchZstd, Self::Zip, Self::Brotli, Self::Lz4];
+    const ALL: &[Self] = &[
+        Self::MpchZstd,
+        Self::Zip,
+        Self::SevenZ,
+        Self::Brotli,
+        Self::Lz4,
+    ];
 
     const fn label(self) -> &'static str {
         match self {
             Self::MpchZstd => "MPCH Zstd",
             Self::Zip => "ZIP",
+            Self::SevenZ => "7Z",
             Self::Brotli => "Brotli",
             Self::Lz4 => "LZ4",
         }
@@ -83,6 +91,7 @@ impl CompressPreset {
     const fn format(self) -> FormatId {
         match self {
             Self::Zip => FormatId::Zip,
+            Self::SevenZ => FormatId::SevenZ,
             Self::MpchZstd | Self::Brotli | Self::Lz4 => FormatId::Mpch,
         }
     }
@@ -91,6 +100,7 @@ impl CompressPreset {
         match self {
             Self::MpchZstd => CodecId::Zstd,
             Self::Zip => CodecId::Deflate,
+            Self::SevenZ => CodecId::Xz,
             Self::Brotli => CodecId::Brotli,
             Self::Lz4 => CodecId::Lz4,
         }
@@ -100,18 +110,20 @@ impl CompressPreset {
         match self {
             Self::MpchZstd => 3,
             Self::Zip => 5,
+            Self::SevenZ => 5,
             Self::Brotli => 6,
             Self::Lz4 => 1,
         }
     }
 
     const fn align_4k(self) -> bool {
-        !matches!(self, Self::Zip)
+        !matches!(self, Self::Zip | Self::SevenZ)
     }
 
     const fn extension(self) -> &'static str {
         match self {
             Self::Zip => "zip",
+            Self::SevenZ => "7z",
             Self::MpchZstd | Self::Brotli | Self::Lz4 => "mpch",
         }
     }
@@ -123,16 +135,23 @@ enum CompressCipherChoice {
     Aes256Gcm,
     XChaCha20Poly1305,
     WinZipAes256,
+    SevenZAes256,
 }
 
 impl CompressCipherChoice {
-    const ALL: &[Self] = &[Self::Aes256Gcm, Self::XChaCha20Poly1305, Self::WinZipAes256];
+    const ALL: &[Self] = &[
+        Self::Aes256Gcm,
+        Self::XChaCha20Poly1305,
+        Self::WinZipAes256,
+        Self::SevenZAes256,
+    ];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Aes256Gcm => "AES-256-GCM + Argon2id (.mpch)",
             Self::XChaCha20Poly1305 => "XChaCha20-Poly1305 + Argon2id (.mpch)",
             Self::WinZipAes256 => "WinZip AES-256 AE-2 (.zip)",
+            Self::SevenZAes256 => "7z AES-256 (.7z)",
         }
     }
 
@@ -141,11 +160,20 @@ impl CompressCipherChoice {
             Self::Aes256Gcm => CipherId::Aes256Gcm,
             Self::XChaCha20Poly1305 => CipherId::XChaCha20Poly1305,
             Self::WinZipAes256 => CipherId::WinZipAes256,
+            Self::SevenZAes256 => CipherId::SevenZAes256,
         }
     }
 
     const fn requires_zip(self) -> bool {
         matches!(self, Self::WinZipAes256)
+    }
+
+    const fn requires_7z(self) -> bool {
+        matches!(self, Self::SevenZAes256)
+    }
+
+    const fn supports_keyfile(self) -> bool {
+        matches!(self, Self::Aes256Gcm | Self::XChaCha20Poly1305)
     }
 }
 
@@ -849,8 +877,9 @@ impl FastArcApp {
             .add_filter(
                 "Archives",
                 &[
-                    "zip", "mpch", "7z", "tar", "gz", "tgz", "zst", "tzst", "lz4", "br", "xz",
-                    "bz2", "sz", "lz",
+                    "zip", "zipx", "jar", "war", "apk", "epub", "whl", "nupkg", "mpch", "7z",
+                    "rar", "cab", "iso", "lzh", "lha", "ar", "deb", "tar", "gz", "tgz", "bz2",
+                    "tbz2", "xz", "txz", "zst", "tzst", "lz4", "tlz4", "br", "sz", "lz",
                 ],
             )
             .pick_file()
@@ -1018,8 +1047,10 @@ impl FastArcApp {
         let encryption = if self.compress.encrypt_on {
             let is_zip =
                 self.compress.preset == CompressPreset::Zip || self.compress.cipher.requires_zip();
+            let is_7z = self.compress.preset == CompressPreset::SevenZ
+                || self.compress.cipher.requires_7z();
             let pw = (!self.compress.password.is_empty()).then(|| self.compress.password.clone());
-            let kf = if is_zip {
+            let kf = if is_zip || is_7z {
                 None
             } else {
                 self.compress.keyfile.clone()
@@ -1028,6 +1059,14 @@ impl FastArcApp {
                 self.toasts.push(
                     ToastKind::Warning,
                     "WinZip AES-256 압축에는 비밀번호가 필요합니다.",
+                );
+                self.metapy_phys.trigger_wrong_password();
+                return;
+            }
+            if is_7z && pw.is_none() {
+                self.toasts.push(
+                    ToastKind::Warning,
+                    "7z AES-256 압축에는 비밀번호가 필요합니다.",
                 );
                 self.metapy_phys.trigger_wrong_password();
                 return;
@@ -2205,14 +2244,20 @@ impl FastArcApp {
                                     palette,
                                 ) {
                                     self.compress.preset = preset;
-                                    if preset == CompressPreset::Zip {
+                                    if matches!(
+                                        preset,
+                                        CompressPreset::Zip | CompressPreset::SevenZ
+                                    ) {
                                         self.compress.keyfile = None;
                                     }
                                     if self.compress.encrypt_on {
                                         if preset == CompressPreset::Zip {
                                             self.compress.cipher =
                                                 CompressCipherChoice::WinZipAes256;
-                                        } else if self.compress.cipher.requires_zip() {
+                                        } else if preset == CompressPreset::SevenZ {
+                                            self.compress.cipher =
+                                                CompressCipherChoice::SevenZAes256;
+                                        } else if !self.compress.cipher.supports_keyfile() {
                                             self.compress.cipher = CompressCipherChoice::Aes256Gcm;
                                         }
                                     }
@@ -2236,7 +2281,10 @@ impl FastArcApp {
                                     if self.compress.preset == CompressPreset::Zip {
                                         self.compress.cipher = CompressCipherChoice::WinZipAes256;
                                         self.compress.keyfile = None;
-                                    } else if self.compress.cipher.requires_zip() {
+                                    } else if self.compress.preset == CompressPreset::SevenZ {
+                                        self.compress.cipher = CompressCipherChoice::SevenZAes256;
+                                        self.compress.keyfile = None;
+                                    } else if !self.compress.cipher.supports_keyfile() {
                                         self.compress.cipher = CompressCipherChoice::Aes256Gcm;
                                     }
                                 } else {
@@ -2305,7 +2353,13 @@ impl FastArcApp {
                             if cipher.requires_zip() {
                                 self.compress.preset = CompressPreset::Zip;
                                 self.compress.keyfile = None;
-                            } else if self.compress.preset == CompressPreset::Zip {
+                            } else if cipher.requires_7z() {
+                                self.compress.preset = CompressPreset::SevenZ;
+                                self.compress.keyfile = None;
+                            } else if matches!(
+                                self.compress.preset,
+                                CompressPreset::Zip | CompressPreset::SevenZ
+                            ) {
                                 self.compress.preset = CompressPreset::MpchZstd;
                             }
                         }
@@ -2327,7 +2381,7 @@ impl FastArcApp {
                     if ui.small_button(eye).clicked() {
                         self.compress.show_pw = !self.compress.show_pw;
                     }
-                    if !self.compress.cipher.requires_zip() {
+                    if self.compress.cipher.supports_keyfile() {
                         if ui.small_button("+ 키파일").clicked()
                             && let Some(kf) = rfd::FileDialog::new().pick_file()
                         {
@@ -2506,6 +2560,9 @@ impl FastArcApp {
                     self.compress.encrypt_on = true;
                     if self.compress.preset == CompressPreset::Zip {
                         self.compress.cipher = CompressCipherChoice::WinZipAes256;
+                        self.compress.keyfile = None;
+                    } else if self.compress.preset == CompressPreset::SevenZ {
+                        self.compress.cipher = CompressCipherChoice::SevenZAes256;
                         self.compress.keyfile = None;
                     }
                     self.status_headline =
@@ -3036,6 +3093,11 @@ const fn format_display_name(fmt: FormatId) -> &'static str {
         FormatId::TarLz => "TAR.LZ",
         FormatId::SevenZ => "7Z",
         FormatId::Mpch => "MPCH",
+        FormatId::Rar => "RAR",
+        FormatId::Cab => "CAB",
+        FormatId::Iso => "ISO",
+        FormatId::Lzh => "LZH",
+        FormatId::Ar => "AR/DEB",
         FormatId::SingleZst | FormatId::SingleSeekableZst => "ZST",
         FormatId::SingleGz => "GZ",
         FormatId::SingleBz2 => "BZ2",
@@ -3068,5 +3130,6 @@ const fn cipher_display_name(cipher: CipherId) -> &'static str {
         CipherId::Aes256Gcm => "AES-256-GCM",
         CipherId::XChaCha20Poly1305 => "XChaCha20-Poly1305",
         CipherId::WinZipAes256 => "WinZip AES-256",
+        CipherId::SevenZAes256 => "7z AES-256",
     }
 }

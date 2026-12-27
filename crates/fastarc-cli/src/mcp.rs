@@ -513,6 +513,7 @@ fn call_compress(args: &Value) -> Value {
         let chosen_cipher = parsed_cipher.unwrap_or(match effective_format {
             FormatId::Mpch => CipherId::Aes256Gcm,
             FormatId::Zip => CipherId::WinZipAes256,
+            FormatId::SevenZ => CipherId::SevenZAes256,
             _ => CipherId::Aes256Gcm,
         });
         if chosen_cipher == CipherId::None {

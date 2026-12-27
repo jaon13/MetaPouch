@@ -186,9 +186,9 @@ impl MpchAead {
                 })?;
                 Ok(Self::XChaCha20Poly1305(Box::new(aead)))
             }
-            CipherId::None | CipherId::WinZipAes256 => Err(FastArcError::CryptoError(format!(
-                "unsupported MPCH AEAD cipher: {cipher:?}"
-            ))),
+            CipherId::None | CipherId::WinZipAes256 | CipherId::SevenZAes256 => Err(
+                FastArcError::CryptoError(format!("unsupported MPCH AEAD cipher: {cipher:?}")),
+            ),
         }
     }
 
