@@ -85,6 +85,12 @@ if ($exportProc.ExitCode -ne 0) {
 
 Copy-Item -Path $GuiExe -Destination (Join-Path $StagingDir "metapouch-gui.exe") -Force
 Copy-Item -Path $CliExe -Destination (Join-Path $StagingDir "metapouch.exe") -Force
+foreach ($legalFile in @("LICENSE-COMMERCIAL.md", "THIRD_PARTY_NOTICES.txt")) {
+    $srcLegal = Join-Path $RepoRoot $legalFile
+    if (Test-Path $srcLegal) {
+        Copy-Item -Path $srcLegal -Destination (Join-Path $StagingDir $legalFile) -Force
+    }
+}
 
 $TemplatePath = Join-Path $PSScriptRoot "AppxManifest.template.xml"
 $Manifest = Get-Content -Path $TemplatePath -Raw -Encoding UTF8

@@ -114,4 +114,8 @@ powershell -ExecutionPolicy Bypass -File packaging/msix/build_msix.ps1 `
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+Proprietary Commercial Software (`Copyright (c) 2026 김제언. All rights reserved.`).
+
+- **Free** for personal/home, student, non-profit, and small business (< 10 employees and < $1M / 10억 KRW annual revenue) use.
+- **Commercial / Enterprise License required** for larger corporations, enterprises, and public institutions.
+- See [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) for full terms and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for open-source attributions.

@@ -55,7 +55,8 @@ msstore publish dist\MetaPouch_0.1.0.0_x64.msix --appId <YOUR_STORE_APP_ID>
   • 폭넓은 포맷 지원: ZIP(WinZip AES-256), 7Z(솔리드·AES-256), TAR(.gz/.bz2/.xz/.zst/.lz4/.br/.sz/.lz), RAR, CAB, ISO, LZH, AR/DEB
   • 강력한 암호화: Argon2id + AES-256-GCM / XChaCha20-Poly1305 및 키파일 지원
   • 매타피(Metapy) 3D 젤리 GUI & Windows 탐색기 미니 오버레이 (압축 파일·다중 선택 시에만 자동 표시, 우클릭 즉시 숨김, 확인 후 휴지통 안전 이동)
-  • 100% 오프라인 동작 (텔레메트리·개인정보 수집 없음)
+  • 100% 오프라인 동작 (텔레메트리·광고·개인정보 수집 없음)
+  • 라이선스: 개인·학생·비영리·소규모(10인 미만 & 연매출 10억 원 미만) 무료 / 기업·공공기관 업무용은 별도 상용 라이선스 필요
 
 ### English
 
@@ -71,7 +72,8 @@ msstore publish dist\MetaPouch_0.1.0.0_x64.msix --appId <YOUR_STORE_APP_ID>
   • Broad format support: ZIP (WinZip AES-256), 7Z (solid + AES-256), TAR (.gz/.bz2/.xz/.zst/.lz4/.br/.sz/.lz), RAR, CAB, ISO, LZH, AR/DEB
   • Strong modern encryption: Argon2id + AES-256-GCM / XChaCha20-Poly1305 with optional keyfile support
   • Interactive Metapy 3D glass-jelly GUI & Windows Explorer overlay assistant (shows only on archives or multi-select, instant right-click dismiss, safe confirmation + Recycle Bin move)
-  • 100% local & private (zero telemetry, zero cloud uploads)
+  • 100% local & private (zero telemetry, zero ads, zero cloud uploads)
+  • Licensing: Free for personal, student, non-profit, and small business (<10 employees & <$1M annual revenue) use; commercial license required for larger businesses and public institutions
 
 ---
 

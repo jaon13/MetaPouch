@@ -2,7 +2,8 @@
 name = "fastarc-core"
 edition.workspace = true
 version.workspace = true
-license.workspace = true
+license-file.workspace = true
+publish.workspace = true
 rust-version.workspace = true
 
 [lints]
