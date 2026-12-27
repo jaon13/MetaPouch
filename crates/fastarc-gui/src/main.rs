@@ -62,6 +62,8 @@ fn main() -> ExitCode {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MetaPouch")
+            .with_decorations(false)
+            .with_resizable(true)
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([840.0, 560.0])
             .with_drag_and_drop(true),

@@ -9,6 +9,10 @@ use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
@@ -226,6 +230,30 @@ pub fn apply_overlay_noactivate(title: &str) -> bool {
     layered_res.is_ok()
 }
 
+/// Apply native Windows 11 rounded corners (`DWMWCP_ROUND`) to the frameless main window.
+pub fn apply_main_window_chrome(title: &str) -> bool {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) }) else {
+        return false;
+    };
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let pref = DWMWCP_ROUND;
+    // SAFETY: `hwnd` is a valid top-level window handle belonging to our process,
+    // and `pref` lives on the stack with exact size `size_of::<DWM_WINDOW_CORNER_PREFERENCE>()`.
+    let _res = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const pref).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    };
+    true
+}
+
 fn run_assistant_loop(
     tx: Sender<AssistantEvent>,
     ctx: egui::Context,
@@ -347,7 +375,7 @@ fn add_tray_icon(hwnd: HWND) -> bool {
         return false;
     };
     let mut tip = [0u16; 128];
-    let text = "MetaPouch — 매타피 어시스턴트";
+    let text = "MetaPouch — 매타피 어시스턴트 (우클릭: 메뉴/종료)";
     for (dst, ch) in tip.iter_mut().zip(text.encode_utf16()) {
         *dst = ch;
     }
@@ -558,7 +586,7 @@ fn show_tray_menu(hwnd: HWND) {
     // SAFETY: Appends menu separator line.
     drop(unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) });
     // SAFETY: Appends quit menu item.
-    drop(unsafe { AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, w!("종료")) });
+    drop(unsafe { AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, w!("MetaPouch 완전 종료")) });
 
     let mut pt = POINT::default();
     // SAFETY: Reads the current cursor screen coordinates into `pt`.

@@ -160,6 +160,19 @@ pub fn configure_overlay_noactivate() -> bool {
     }
 }
 
+/// Apply native rounded window corners (`DWMWCP_ROUND`) to the frameless main window on Windows 11.
+#[must_use]
+pub fn configure_main_window_chrome() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_hook::apply_main_window_chrome("MetaPouch")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
 /// Platform-standard MCP inbox JSON path:
 /// - Windows: `%APPDATA%/MetaPouch/inbox.json`
 /// - Unix: `$XDG_CONFIG_HOME/metapouch/inbox.json` or `~/.config/metapouch/inbox.json`

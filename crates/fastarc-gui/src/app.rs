@@ -310,6 +310,8 @@ pub struct FastArcApp {
     overlay_tx: Sender<OverlayAction>,
     overlay_rx: Receiver<OverlayAction>,
     tray_minimize_pending: bool,
+    allow_exit: bool,
+    main_chrome_applied: bool,
 }
 
 impl FastArcApp {
@@ -424,6 +426,8 @@ impl FastArcApp {
             overlay_tx,
             overlay_rx,
             tray_minimize_pending: tray_mode,
+            allow_exit: false,
+            main_chrome_applied: false,
         }
     }
 
@@ -534,6 +538,42 @@ impl FastArcApp {
                 format!("{}개 항목이 준비됐어요", self.compress.inputs.len())
             };
         }
+    }
+
+    /// Clear currently loaded archive / compress queue and hide the main window to tray
+    /// without terminating the background Explorer assistant.
+    fn close_to_tray_and_clear(&mut self, ctx: &egui::Context) {
+        if let Some(job) = self.active_job.take() {
+            job.cancel.cancel();
+        }
+        let _ = self.next_open_req_id();
+        self.clear_archive_contents();
+        self.clear_unlock_secret();
+        self.archive_path = None;
+        self.archive_info = None;
+        self.locked = false;
+        self.last_verify_ok = None;
+        self.filter_text.clear();
+        self.done_until = None;
+        self.live_mb_s = 0.0;
+        self.modules_popover_open = false;
+        self.quick_jump_open = false;
+        self.compress.clear_inputs();
+        self.compress.password.zeroize();
+        self.compress.keyfile = None;
+        self.compress.encrypt_on = false;
+        self.compress.show_pw = false;
+        self.mode = AppMode::Compress;
+        self.status_headline = "압축할 파일을 담아주세요".to_owned();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// Restore the main window from the system tray and re-apply native rounded corners.
+    fn restore_main_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.main_chrome_applied = false;
     }
 
     /// Force the floating Explorer overlay visible for visual/diagnostic verification.
@@ -1191,26 +1231,62 @@ impl FastArcApp {
     }
 
     fn show_top_bar(&mut self, ctx: &egui::Context, palette: &CleanroomPalette) {
-        let (accent_a, _accent_b, _ring) = mood_accent(self.settings.mood);
+        let (accent_a, accent_b, _ring) = mood_accent(self.settings.mood);
         let glass_bar = if self.theme == ThemeVariant::Dark {
-            Color32::from_rgba_unmultiplied(0x0D, 0x0F, 0x1E, 232)
+            Color32::from_rgba_unmultiplied(0x0D, 0x0F, 0x1E, 240)
         } else {
-            Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFF, 236)
+            Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFF, 244)
         };
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let mut close_clicked = false;
+        let mut toggle_max_clicked = false;
+        let mut minimize_clicked = false;
 
         egui::TopBottomPanel::top("whisper_top_bar")
-            .exact_height(50.0)
+            .exact_height(48.0)
             .frame(
                 egui::Frame::new()
                     .fill(glass_bar)
                     .stroke(Stroke::new(1.0_f32, palette.border))
-                    .inner_margin(egui::Margin::symmetric(14, 7)),
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
+                // Interact with the bar background BEFORE child widgets so empty space drags
+                // the frameless window while buttons cleanly win clicks.
+                let bar_rect = ui.max_rect().expand2(Vec2::new(12.0, 6.0));
+                let drag_resp = ui.interact(
+                    bar_rect,
+                    ui.id().with("custom_titlebar_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag_resp.double_clicked() {
+                    toggle_max_clicked = true;
+                }
+
                 ui.horizontal_centered(|ui| {
-                    // Left: Mood dot + brand + active context + lock status pill
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 4.5, accent_a);
+                    // Left: Mini Metapy emblem + brand + active context + lock status pill
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    let ec = dot_rect.center();
+                    ui.painter().circle_filled(
+                        ec,
+                        7.0,
+                        Color32::from_rgba_unmultiplied(
+                            accent_a.r(),
+                            accent_a.g(),
+                            accent_a.b(),
+                            52,
+                        ),
+                    );
+                    ui.painter()
+                        .circle_filled(ec, 5.2, lerp_color(accent_a, accent_b, 0.35));
+                    ui.painter().circle_filled(
+                        ec + Vec2::new(-1.8, -1.8),
+                        1.5,
+                        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 220),
+                    );
 
                     ui.label(
                         RichText::new("MetaPouch")
@@ -1243,7 +1319,46 @@ impl FastArcApp {
 
                     // Right cluster
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                        // Custom vector window controls (Close-to-tray, Max/Restore, Minimize)
+                        if window_ctrl_button(
+                            ui,
+                            WindowCtrlIcon::Close,
+                            palette,
+                            "창 닫기 (열린 내용 비우고 트레이 유지 · 완전 종료는 트레이 우클릭)",
+                        ) {
+                            close_clicked = true;
+                        }
+                        if window_ctrl_button(
+                            ui,
+                            if is_maximized {
+                                WindowCtrlIcon::Restore
+                            } else {
+                                WindowCtrlIcon::Maximize
+                            },
+                            palette,
+                            if is_maximized {
+                                "이전 크기로"
+                            } else {
+                                "최대화"
+                            },
+                        ) {
+                            toggle_max_clicked = true;
+                        }
+                        if window_ctrl_button(ui, WindowCtrlIcon::Minimize, palette, "최소화") {
+                            minimize_clicked = true;
+                        }
+
+                        // Subtle vertical divider between app actions and window controls
+                        ui.add_space(2.0);
+                        let (div_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [div_rect.center_top(), div_rect.center_bottom()],
+                            Stroke::new(1.0_f32, palette.border),
+                        );
+                        ui.add_space(2.0);
 
                         // Theme toggle
                         if quiet_chip_button(ui, self.theme.label(), false, accent_a, palette) {
@@ -1275,7 +1390,7 @@ impl FastArcApp {
                             self.prompt_open_archive(ctx);
                         }
 
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
 
                         // Context-pure mode tabs
                         match self.mode {
@@ -1302,7 +1417,7 @@ impl FastArcApp {
                             }
                         }
 
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
 
                         // Mood pills (Blush | Azure | Peach | Aurora)
                         egui::Frame::new()
@@ -1324,6 +1439,16 @@ impl FastArcApp {
                     });
                 });
             });
+
+        if minimize_clicked {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if toggle_max_clicked {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+        }
+        if close_clicked {
+            self.close_to_tray_and_clear(ctx);
+        }
     }
 
     fn show_modules_popover(&mut self, ctx: &egui::Context, palette: &CleanroomPalette) {
@@ -1421,6 +1546,24 @@ impl FastArcApp {
 
                         if dup_changed && self.settings.dup_check {
                             self.maybe_trigger_dup_check(ctx);
+                        }
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        let quit_btn = egui::Button::new(
+                            RichText::new("MetaPouch 완전 종료")
+                                .size(11.5)
+                                .color(palette.danger),
+                        )
+                        .fill(palette.danger_bg)
+                        .stroke(Stroke::new(0.8_f32, palette.danger))
+                        .corner_radius(CornerRadius::same(10))
+                        .min_size(Vec2::new(ui.available_width(), 28.0));
+                        if ui.add(quit_btn).clicked() {
+                            self.allow_exit = true;
+                            self.overlay.hide();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     });
             });
@@ -2494,8 +2637,7 @@ impl FastArcApp {
                     self.overlay.hide();
                 }
                 AssistantEvent::TrayOpenMain => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.restore_main_window(ctx);
                 }
                 AssistantEvent::TrayToggleAssistant => {
                     self.settings.assistant_enabled = !self.settings.assistant_enabled;
@@ -2514,6 +2656,7 @@ impl FastArcApp {
                     );
                 }
                 AssistantEvent::TrayQuit => {
+                    self.allow_exit = true;
                     self.overlay.hide();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -2531,8 +2674,7 @@ impl FastArcApp {
                 }
                 OverlayAction::OpenInMain(path) => {
                     self.overlay.hide();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.restore_main_window(ctx);
                     self.open_archive_path(path, None, ctx);
                 }
                 OverlayAction::ExtractFolder(archive) => {
@@ -2552,8 +2694,7 @@ impl FastArcApp {
                 }
                 OverlayAction::VerifyArchive(archive) => {
                     self.overlay.hide();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.restore_main_window(ctx);
                     self.pending_archive_action = Some(PendingArchiveAction::Verify);
                     self.open_archive_path(archive, None, ctx);
                 }
@@ -2567,8 +2708,7 @@ impl FastArcApp {
                 }
                 OverlayAction::EncryptInMain(paths) => {
                     self.overlay.hide();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.restore_main_window(ctx);
                     self.mode = AppMode::Compress;
                     self.compress.clear_inputs();
                     for p in paths {
@@ -2753,7 +2893,14 @@ impl eframe::App for FastArcApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.tray_minimize_pending {
             self.tray_minimize_pending = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else if !self.main_chrome_applied {
+            self.main_chrome_applied = crate::assistant::configure_main_window_chrome();
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_to_tray_and_clear(ctx);
         }
 
         if let Some(path) = self.pending_open.take() {
@@ -2765,6 +2912,7 @@ impl eframe::App for FastArcApp {
         self.drain_worker_events(ctx);
         self.handle_shortcuts(ctx);
         self.handle_dropped_files(ctx);
+        handle_frameless_resize(ctx);
 
         // Advance Metapy spring-damper physics before rendering.
         let now = Instant::now();
@@ -2798,6 +2946,20 @@ impl eframe::App for FastArcApp {
             self.execute_action(action, ctx);
         }
 
+        // Crisp 1px outer frame border around the frameless window when not maximized.
+        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            let fg = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("window_border"),
+            ));
+            fg.rect_stroke(
+                ctx.screen_rect(),
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, palette.border),
+                egui::StrokeKind::Inside,
+            );
+        }
+
         // Smooth 60fps during animations/jobs, low-power gentle breathing at idle.
         if self.active_job.is_some()
             || self.is_hovering_drop
@@ -2817,6 +2979,143 @@ impl eframe::App for FastArcApp {
         if let (Some(gl), Some(renderer)) = (gl, self.gl_renderer.take()) {
             let mut guard = renderer.lock().unwrap_or_else(PoisonError::into_inner);
             guard.destroy(gl);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowCtrlIcon {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn window_ctrl_button(
+    ui: &mut Ui,
+    icon: WindowCtrlIcon,
+    palette: &CleanroomPalette,
+    tooltip: &str,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 26.0), Sense::click());
+    let hovered = resp.hovered();
+    let is_close = icon == WindowCtrlIcon::Close;
+    if hovered {
+        let fill = if is_close {
+            Color32::from_rgb(0xE1, 0x1D, 0x48)
+        } else {
+            palette.neutral_badge_bg
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    }
+    let fg = if hovered && is_close {
+        Color32::WHITE
+    } else if hovered {
+        palette.text_primary
+    } else {
+        palette.text_muted
+    };
+    let s = Stroke::new(1.4_f32, fg);
+    let c = rect.center();
+    match icon {
+        WindowCtrlIcon::Minimize => {
+            ui.painter()
+                .line_segment([c + Vec2::new(-5.0, 0.5), c + Vec2::new(5.0, 0.5)], s);
+        }
+        WindowCtrlIcon::Maximize => {
+            let box_r = Rect::from_center_size(c, Vec2::splat(9.5));
+            ui.painter()
+                .rect_stroke(box_r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+        }
+        WindowCtrlIcon::Restore => {
+            let back = Rect::from_center_size(c + Vec2::new(1.5, -1.5), Vec2::splat(7.5));
+            let front = Rect::from_center_size(c + Vec2::new(-1.5, 1.5), Vec2::splat(7.5));
+            ui.painter()
+                .rect_stroke(back, CornerRadius::same(1), s, egui::StrokeKind::Inside);
+            ui.painter()
+                .rect_filled(front, CornerRadius::same(1), palette.surface_bg);
+            ui.painter()
+                .rect_stroke(front, CornerRadius::same(1), s, egui::StrokeKind::Inside);
+        }
+        WindowCtrlIcon::Close => {
+            let d = 4.6_f32;
+            ui.painter()
+                .line_segment([c + Vec2::new(-d, -d), c + Vec2::new(d, d)], s);
+            ui.painter()
+                .line_segment([c + Vec2::new(-d, d), c + Vec2::new(d, -d)], s);
+        }
+    }
+    resp.on_hover_text(tooltip).clicked()
+}
+
+fn handle_frameless_resize(ctx: &egui::Context) {
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let screen = ctx.screen_rect();
+    let edge = 6.0_f32;
+    let corner = 12.0_f32;
+
+    let near_l = pos.x - screen.left() <= edge;
+    let near_r = screen.right() - pos.x <= edge;
+    let near_t = pos.y - screen.top() <= edge;
+    let near_b = screen.bottom() - pos.y <= edge;
+    let c_l = pos.x - screen.left() <= corner;
+    let c_r = screen.right() - pos.x <= corner;
+    let c_t = pos.y - screen.top() <= corner;
+    let c_b = screen.bottom() - pos.y <= corner;
+
+    let target = if (near_l || near_t) && c_l && c_t {
+        Some((
+            egui::ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNwSe,
+        ))
+    } else if (near_r || near_t) && c_r && c_t {
+        Some((
+            egui::ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNeSw,
+        ))
+    } else if (near_l || near_b) && c_l && c_b {
+        Some((
+            egui::ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeNeSw,
+        ))
+    } else if (near_r || near_b) && c_r && c_b {
+        Some((
+            egui::ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeNwSe,
+        ))
+    } else if near_l {
+        Some((
+            egui::ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+        ))
+    } else if near_r {
+        Some((
+            egui::ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+        ))
+    } else if near_t {
+        Some((
+            egui::ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+        ))
+    } else if near_b {
+        Some((
+            egui::ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+        ))
+    } else {
+        None
+    };
+
+    if let Some((dir, icon)) = target {
+        ctx.set_cursor_icon(icon);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
         }
     }
 }
