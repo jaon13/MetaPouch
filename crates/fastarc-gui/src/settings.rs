@@ -2,9 +2,159 @@
 
 use std::path::{Path, PathBuf};
 
+use fastarc_core::{CodecId, CompressOptions, FormatId};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::LanguagePref;
+
+/// Pre-configured format used by the Explorer overlay Quick Compress button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QuickCompressFormat {
+    #[default]
+    Mpch,
+    Zip,
+    SevenZ,
+}
+
+impl QuickCompressFormat {
+    pub const ALL: &'static [Self] = &[Self::Mpch, Self::Zip, Self::SevenZ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mpch => "MPCH",
+            Self::Zip => "ZIP",
+            Self::SevenZ => "7Z",
+        }
+    }
+
+    #[must_use]
+    pub const fn format_id(self) -> FormatId {
+        match self {
+            Self::Mpch => FormatId::Mpch,
+            Self::Zip => FormatId::Zip,
+            Self::SevenZ => FormatId::SevenZ,
+        }
+    }
+
+    #[must_use]
+    pub const fn codec_id(self) -> CodecId {
+        match self {
+            Self::Mpch => CodecId::Zstd,
+            Self::Zip => CodecId::Deflate,
+            Self::SevenZ => CodecId::Xz,
+        }
+    }
+
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Mpch => "mpch",
+            Self::Zip => "zip",
+            Self::SevenZ => "7z",
+        }
+    }
+}
+
+/// Pre-configured compression strength used by Quick Compress and the overlay options sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QuickCompressLevel {
+    Store,
+    Fast,
+    #[default]
+    Normal,
+    Max,
+}
+
+impl QuickCompressLevel {
+    pub const ALL: &'static [Self] = &[Self::Store, Self::Fast, Self::Normal, Self::Max];
+
+    #[must_use]
+    pub const fn label(self, s: &crate::i18n::Strings) -> &'static str {
+        match self {
+            Self::Store => s.lvl_store,
+            Self::Fast => s.lvl_fast,
+            Self::Normal => s.lvl_normal,
+            Self::Max => s.lvl_max,
+        }
+    }
+
+    #[must_use]
+    pub const fn resolved_codec(self, fmt: QuickCompressFormat) -> CodecId {
+        match self {
+            Self::Store => CodecId::Store,
+            Self::Fast | Self::Normal | Self::Max => fmt.codec_id(),
+        }
+    }
+
+    #[must_use]
+    pub const fn codec_level(self, fmt: QuickCompressFormat) -> i32 {
+        match (self, fmt) {
+            (Self::Store, _) => 0,
+            (Self::Fast, QuickCompressFormat::Mpch) => 1,
+            (Self::Fast, QuickCompressFormat::Zip) => 3,
+            (Self::Fast, QuickCompressFormat::SevenZ) => 2,
+            (Self::Normal, QuickCompressFormat::Mpch) => 9,
+            (Self::Normal, QuickCompressFormat::Zip) => 6,
+            (Self::Normal, QuickCompressFormat::SevenZ) => 5,
+            (Self::Max, QuickCompressFormat::Mpch) => 16,
+            (Self::Max, QuickCompressFormat::Zip) => 9,
+            (Self::Max, QuickCompressFormat::SevenZ) => 7,
+        }
+    }
+
+    #[must_use]
+    pub const fn chunk_size(self) -> usize {
+        match self {
+            Self::Store | Self::Fast => 2 * 1024 * 1024,
+            Self::Normal => 4 * 1024 * 1024,
+            Self::Max => 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// Persisted preset used by the Explorer overlay Quick Compress button and mini options sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickCompressConfig {
+    pub format: QuickCompressFormat,
+    pub level: QuickCompressLevel,
+    pub skip_incompressible: bool,
+    pub align_4k: bool,
+}
+
+impl Default for QuickCompressConfig {
+    fn default() -> Self {
+        Self {
+            format: QuickCompressFormat::Mpch,
+            level: QuickCompressLevel::Normal,
+            skip_incompressible: true,
+            align_4k: false,
+        }
+    }
+}
+
+impl QuickCompressConfig {
+    #[must_use]
+    pub fn to_compress_options(self, threads: Option<usize>) -> CompressOptions {
+        let format = self.format.format_id();
+        CompressOptions {
+            format: Some(format),
+            codec: Some(self.level.resolved_codec(self.format)),
+            level: Some(self.level.codec_level(self.format)),
+            threads,
+            chunk_size: self.level.chunk_size(),
+            align_4k: format == FormatId::Mpch && self.align_4k,
+            skip_incompressible: self.skip_incompressible,
+            ..CompressOptions::default()
+        }
+    }
+
+    #[must_use]
+    pub fn summary_badge(self, s: &crate::i18n::Strings) -> String {
+        format!("{} · {}", self.format.label(), self.level.label(s))
+    }
+}
 
 /// Default cooldown between brief Metapy sponsor appearances (1 hour).
 pub const DEFAULT_AD_COOLDOWN_SECS: u64 = 3600;
@@ -90,6 +240,7 @@ pub struct MetaPouchSettings {
     pub online_feed_enabled: bool,
     pub last_ad_shown_unix_secs: u64,
     pub start_with_windows: bool,
+    pub quick_compress: QuickCompressConfig,
 }
 
 impl Default for MetaPouchSettings {
@@ -110,6 +261,7 @@ impl Default for MetaPouchSettings {
             online_feed_enabled: true,
             last_ad_shown_unix_secs: 0,
             start_with_windows: false,
+            quick_compress: QuickCompressConfig::default(),
         }
     }
 }
@@ -269,6 +421,12 @@ mod tests {
             online_feed_enabled: false,
             last_ad_shown_unix_secs: 1_700_000_000,
             start_with_windows: true,
+            quick_compress: QuickCompressConfig {
+                format: QuickCompressFormat::Zip,
+                level: QuickCompressLevel::Max,
+                skip_incompressible: false,
+                align_4k: false,
+            },
         };
         let save_res = custom.save_to(&path);
         assert!(save_res.is_ok());
@@ -312,5 +470,42 @@ mod tests {
         assert!(!s.is_ad_cooldown_ready(1_000 + 3_599, DEFAULT_AD_COOLDOWN_SECS));
         assert!(s.is_ad_cooldown_ready(1_000 + 3_600, DEFAULT_AD_COOLDOWN_SECS));
         assert!(s.is_ad_cooldown_ready(1_000 + 7_200, DEFAULT_AD_COOLDOWN_SECS));
+    }
+
+    #[test]
+    fn quick_compress_config_defaults_and_options() {
+        let cfg = QuickCompressConfig::default();
+        assert_eq!(cfg.format, QuickCompressFormat::Mpch);
+        assert_eq!(cfg.level, QuickCompressLevel::Normal);
+        assert!(cfg.skip_incompressible);
+        assert!(!cfg.align_4k);
+
+        let opts = cfg.to_compress_options(None);
+        assert_eq!(opts.format, Some(FormatId::Mpch));
+        assert_eq!(opts.codec, Some(CodecId::Zstd));
+        assert_eq!(opts.level, Some(9));
+        assert_eq!(opts.chunk_size, 4 * 1024 * 1024);
+        assert!(!opts.align_4k);
+        assert!(opts.skip_incompressible);
+
+        let store_cfg = QuickCompressConfig {
+            format: QuickCompressFormat::Zip,
+            level: QuickCompressLevel::Store,
+            skip_incompressible: false,
+            align_4k: true,
+        };
+        let store_opts = store_cfg.to_compress_options(Some(4));
+        assert_eq!(store_opts.format, Some(FormatId::Zip));
+        assert_eq!(store_opts.codec, Some(CodecId::Store));
+        assert_eq!(store_opts.level, Some(0));
+        assert_eq!(store_opts.threads, Some(4));
+        assert!(!store_opts.align_4k);
+
+        let partial: QuickCompressConfig =
+            serde_json::from_str(r#"{"format":"Zip"}"#).unwrap_or_default();
+        assert_eq!(partial.format, QuickCompressFormat::Zip);
+        assert_eq!(partial.level, QuickCompressLevel::Normal);
+        assert!(partial.skip_incompressible);
+        assert!(!partial.align_4k);
     }
 }

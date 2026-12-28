@@ -17,7 +17,10 @@ use crate::components::metapy_jelly::{
     rgb_f32_to_color32, rotated_rounded_rect_pts, show_metapy_overlay_widget,
 };
 use crate::i18n::{UiLanguage, tr};
-use crate::settings::{AD_SHOW_DURATION_SECS, JellyMood, MetaPouchSettings};
+use crate::settings::{
+    AD_SHOW_DURATION_SECS, JellyMood, MetaPouchSettings, QuickCompressConfig, QuickCompressFormat,
+    QuickCompressLevel,
+};
 use crate::theme::{CleanroomPalette, ThemeVariant, lerp_color, mood_accent};
 
 use super::{configure_overlay_noactivate, paginate_actions, summarize_selection_in};
@@ -44,8 +47,15 @@ pub enum OverlayAction {
     ExtractFolder(PathBuf),
     ExtractHere(PathBuf),
     VerifyArchive(PathBuf),
-    CompressMpch(Vec<PathBuf>),
-    CompressZip(Vec<PathBuf>),
+    CompressWithConfig {
+        paths: Vec<PathBuf>,
+        config: QuickCompressConfig,
+    },
+    OpenCompressInMain {
+        paths: Vec<PathBuf>,
+        config: QuickCompressConfig,
+    },
+    SaveQuickCompress(QuickCompressConfig),
     EncryptInMain(Vec<PathBuf>),
     DeletePaths(Vec<PathBuf>),
     PocketAdd(Vec<PathBuf>),
@@ -66,8 +76,8 @@ enum RadialKind {
     ExtractHere,
     Preview,
     Verify,
-    CompressMpch,
-    CompressZip,
+    QuickCompress,
+    CompressOptions,
     Encrypt,
     Pocket,
     SendAi,
@@ -84,8 +94,8 @@ impl RadialKind {
             Self::ExtractHere => s.ov_extract_here,
             Self::Preview => s.ov_preview,
             Self::Verify => s.ov_verify,
-            Self::CompressMpch => s.ov_compress_mpch,
-            Self::CompressZip => s.ov_compress_zip,
+            Self::QuickCompress => s.ov_quick_compress,
+            Self::CompressOptions => s.ov_compress_options,
             Self::Encrypt => s.ov_encrypt,
             Self::Pocket => s.ov_pocket,
             Self::SendAi => s.ov_send_ai,
@@ -102,6 +112,9 @@ pub struct OverlayShared {
     pub radial_page: usize,
     pub pocket_count: usize,
     pub pocket_menu_open: bool,
+    pub quick_compress: QuickCompressConfig,
+    pub compress_sheet_open: bool,
+    pub sheet_cfg: QuickCompressConfig,
     pub dup_identical: Option<bool>,
     pub phys: MetapyPhysics,
     pub gl_renderer: Option<Arc<Mutex<MetapyGlRenderer>>>,
@@ -116,6 +129,7 @@ pub struct OverlayShared {
     pub ad_duration_secs: f32,
     pub last_size_is_ad: bool,
     pub last_size_pocket_open: bool,
+    pub last_size_sheet_open: bool,
     pub last_frame: Instant,
     pub style_applied: bool,
 }
@@ -164,6 +178,9 @@ impl OverlayState {
             radial_page: 0,
             pocket_count: 0,
             pocket_menu_open: false,
+            quick_compress: QuickCompressConfig::default(),
+            compress_sheet_open: false,
+            sheet_cfg: QuickCompressConfig::default(),
             dup_identical: None,
             phys: MetapyPhysics::new(mood),
             gl_renderer,
@@ -178,6 +195,7 @@ impl OverlayState {
             ad_duration_secs: AD_SHOW_DURATION_SECS,
             last_size_is_ad: false,
             last_size_pocket_open: false,
+            last_size_sheet_open: false,
             last_frame: Instant::now(),
             style_applied: false,
         };
@@ -219,6 +237,7 @@ impl OverlayState {
             self.dup_identical = None;
             let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             s.radial_page = 0;
+            s.compress_sheet_open = false;
         }
         self.visible = true;
         self.sync_shared(settings);
@@ -258,6 +277,7 @@ impl OverlayState {
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         s.hover_tip = None;
         s.pocket_menu_open = false;
+        s.compress_sheet_open = false;
         s.ad_content = None;
         s.ad_started_at = None;
         s.phys.set_speaking(false);
@@ -267,6 +287,19 @@ impl OverlayState {
     pub fn set_language(&self, language: UiLanguage) {
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         s.language = language;
+    }
+
+    /// Open the inline Mini Compression Options Sheet seeded with the persisted Quick Compress preset.
+    pub fn open_compress_sheet(&mut self, settings: &MetaPouchSettings) {
+        let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        s.quick_compress = settings.quick_compress;
+        s.sheet_cfg = settings.quick_compress;
+        s.compress_sheet_open = true;
+        s.pocket_menu_open = false;
+        s.ad_content = None;
+        s.ad_started_at = None;
+        s.phys.set_speaking(false);
+        self.anchor_dirty = true;
     }
 
     pub fn sync_shared(&self, settings: &MetaPouchSettings) {
@@ -281,6 +314,7 @@ impl OverlayState {
         s.dark_mode = settings.dark_mode;
         s.metapy_pocket_enabled = settings.metapy_pocket;
         s.mcp_ai_enabled = settings.mcp_ai_enabled;
+        s.quick_compress = settings.quick_compress;
     }
 
     /// Spawn/update the deferred borderless transparent always-on-top overlay viewport.
@@ -295,8 +329,8 @@ impl OverlayState {
         }
         self.sync_shared(settings);
 
-        // Choose viewport size cleanly between compact normal overlay, Mini Stage, and Pocket bar.
-        let (ad_mode, pocket_bar_open) = {
+        // Choose viewport size cleanly between compact normal overlay, Mini Stage, Pocket bar, and Compress sheet.
+        let (ad_mode, pocket_bar_open, sheet_open) = {
             let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(started) = s.ad_started_at
                 && started.elapsed().as_secs_f32() >= s.ad_duration_secs
@@ -307,12 +341,17 @@ impl OverlayState {
             }
             let active = s.ad_started_at.is_some();
             let p_open = s.pocket_menu_open && s.pocket_count > 0;
-            if active != s.last_size_is_ad || p_open != s.last_size_pocket_open {
+            let c_open = s.compress_sheet_open;
+            if active != s.last_size_is_ad
+                || p_open != s.last_size_pocket_open
+                || c_open != s.last_size_sheet_open
+            {
                 s.last_size_is_ad = active;
                 s.last_size_pocket_open = p_open;
+                s.last_size_sheet_open = c_open;
                 self.anchor_dirty = true;
             }
-            (active, p_open)
+            (active, p_open, c_open)
         };
         let mut vp_size = if ad_mode {
             OVERLAY_AD_SIZE
@@ -321,6 +360,10 @@ impl OverlayState {
         };
         if pocket_bar_open {
             vp_size[1] += 36.0;
+        }
+        if sheet_open {
+            vp_size[0] = vp_size[0].max(320.0);
+            vp_size[1] += 152.0;
         }
 
         // Convert physical screen coordinates into egui logical points and clamp inside work area.
@@ -387,8 +430,8 @@ fn build_actions(
         // Keep the 3 primary compress actions on page 0 and place Delete on page 1
         // to avoid accidental clicks when selecting multiple items.
         vec![
-            RadialKind::CompressMpch,
-            RadialKind::CompressZip,
+            RadialKind::QuickCompress,
+            RadialKind::CompressOptions,
             RadialKind::Encrypt,
         ]
     };
@@ -589,6 +632,9 @@ fn render_overlay_viewport(
                 );
                 if p_resp.clicked() {
                     state.pocket_menu_open = !state.pocket_menu_open;
+                    if state.pocket_menu_open {
+                        state.compress_sheet_open = false;
+                    }
                     state.phys.poke();
                 } else if p_resp.secondary_clicked() {
                     emit_action(tx, OverlayAction::OpenPocketInMain);
@@ -637,30 +683,39 @@ fn render_overlay_viewport(
                         RadialKind::PrevPage => {
                             format!("{} ({}/{page_count})", s.ov_prev, cur_page + 1)
                         }
+                        RadialKind::QuickCompress => {
+                            format!(
+                                "{} ({})",
+                                s.ov_quick_compress,
+                                state.quick_compress.summary_badge(s)
+                            )
+                        }
                         _ => kind.label(lang).to_owned(),
                     });
                 }
 
                 let is_danger = kind == RadialKind::Delete;
+                let is_active_toggle =
+                    kind == RadialKind::CompressOptions && state.compress_sheet_open;
                 let bg = if dark_mode {
-                    if hovered {
+                    if hovered || is_active_toggle {
                         Color32::from_rgb(0x22, 0x26, 0x4A)
                     } else {
                         Color32::from_rgb(0x16, 0x19, 0x33)
                     }
-                } else if hovered {
-                    Color32::from_rgb(0xEE, 0xF1, 0xFF)
+                } else if hovered || is_active_toggle {
+                    Color32::from_rgb(0xE8, 0xED, 0xFF)
                 } else {
                     Color32::from_rgb(0xFA, 0xFB, 0xFF)
                 };
-                let stroke_col = if hovered {
+                let stroke_col = if hovered || is_active_toggle {
                     if is_danger { palette.danger } else { accent_a }
                 } else {
                     palette.border
                 };
                 let fg = if is_danger {
                     palette.danger
-                } else if hovered {
+                } else if hovered || is_active_toggle {
                     accent_a
                 } else {
                     palette.text_primary
@@ -707,11 +762,26 @@ fn render_overlay_viewport(
                                 emit_action(tx, OverlayAction::VerifyArchive(p.clone()));
                             }
                         }
-                        RadialKind::CompressMpch => {
-                            emit_action(tx, OverlayAction::CompressMpch(state.paths.clone()));
+                        RadialKind::QuickCompress => {
+                            state.compress_sheet_open = false;
+                            emit_action(
+                                tx,
+                                OverlayAction::CompressWithConfig {
+                                    paths: state.paths.clone(),
+                                    config: state.quick_compress,
+                                },
+                            );
                         }
-                        RadialKind::CompressZip => {
-                            emit_action(tx, OverlayAction::CompressZip(state.paths.clone()));
+                        RadialKind::CompressOptions => {
+                            state.compress_sheet_open = !state.compress_sheet_open;
+                            if state.compress_sheet_open {
+                                state.sheet_cfg = state.quick_compress;
+                                state.pocket_menu_open = false;
+                                state.ad_started_at = None;
+                                state.ad_content = None;
+                                state.phys.set_speaking(false);
+                            }
+                            state.phys.poke();
                         }
                         RadialKind::Encrypt => {
                             emit_action(tx, OverlayAction::EncryptInMain(state.paths.clone()));
@@ -792,7 +862,7 @@ fn render_overlay_viewport(
             );
 
             // Compact Pocket Out 4-chip action bar beneath the summary pill
-            if state.pocket_menu_open && state.pocket_count > 0 {
+            if state.pocket_menu_open && state.pocket_count > 0 && !state.compress_sheet_open {
                 let target_dir = state
                     .paths
                     .first()
@@ -877,6 +947,48 @@ fn render_overlay_viewport(
                 }
             }
 
+            // Inline Mini Compression Options Sheet ("질문지") beneath the summary pill
+            if state.compress_sheet_open {
+                let sheet_top = pill_rect.bottom() + 8.0;
+                let mut cfg = state.sheet_cfg;
+                let act = paint_overlay_compress_sheet(
+                    ui,
+                    Pos2::new(center.x, sheet_top),
+                    &mut cfg,
+                    &palette,
+                    accent_a,
+                    dark_mode,
+                    lang,
+                );
+                state.sheet_cfg = cfg;
+                if act.save_default {
+                    state.quick_compress = cfg;
+                    state.phys.poke();
+                    emit_action(tx, OverlayAction::SaveQuickCompress(cfg));
+                }
+                if act.start_compress {
+                    state.compress_sheet_open = false;
+                    emit_action(
+                        tx,
+                        OverlayAction::CompressWithConfig {
+                            paths: state.paths.clone(),
+                            config: cfg,
+                        },
+                    );
+                } else if act.open_advanced {
+                    state.compress_sheet_open = false;
+                    emit_action(
+                        tx,
+                        OverlayAction::OpenCompressInMain {
+                            paths: state.paths.clone(),
+                            config: cfg,
+                        },
+                    );
+                } else if act.close {
+                    state.compress_sheet_open = false;
+                }
+            }
+
             // Overlay speech bubble & waving mini signboard when Mini Stage ad is active
             if let Some((content, stage_scale, _rem_frac, elapsed)) = ad_frame {
                 let s_ui = tr(lang);
@@ -906,6 +1018,310 @@ fn render_overlay_viewport(
     } else {
         32
     }));
+}
+
+#[derive(Default)]
+struct SheetActions {
+    close: bool,
+    save_default: bool,
+    start_compress: bool,
+    open_advanced: bool,
+}
+
+fn draw_sheet_chip(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    active: bool,
+    primary: bool,
+    accent: Color32,
+    palette: &CleanroomPalette,
+    font_size: f32,
+) -> bool {
+    let dark_mode = palette.variant == ThemeVariant::Dark;
+    let resp = ui
+        .allocate_rect(rect, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    let (bg, border, fg, bw) = if primary {
+        let base = if hovered {
+            lerp_color(accent, Color32::WHITE, 0.14)
+        } else {
+            accent
+        };
+        let text_col = if dark_mode {
+            Color32::from_rgb(0x0B, 0x0D, 0x1A)
+        } else {
+            Color32::WHITE
+        };
+        (base, base, text_col, 1.0_f32)
+    } else if active {
+        let fill = if dark_mode {
+            Color32::from_rgb(0x28, 0x2E, 0x5C)
+        } else {
+            Color32::from_rgb(0xDF, 0xE6, 0xFF)
+        };
+        (fill, accent, palette.text_primary, 1.35_f32)
+    } else if hovered {
+        let fill = if dark_mode {
+            Color32::from_rgb(0x23, 0x28, 0x4E)
+        } else {
+            Color32::from_rgb(0xE8, 0xEC, 0xFA)
+        };
+        let bd = if dark_mode {
+            Color32::from_rgb(0x5B, 0x64, 0xA0)
+        } else {
+            Color32::from_rgb(0x88, 0x91, 0xBE)
+        };
+        (fill, bd, palette.text_primary, 1.2_f32)
+    } else {
+        let fill = if dark_mode {
+            Color32::from_rgb(0x1C, 0x20, 0x40)
+        } else {
+            Color32::from_rgb(0xEE, 0xF1, 0xFB)
+        };
+        let bd = if dark_mode {
+            Color32::from_rgb(0x41, 0x49, 0x7D)
+        } else {
+            Color32::from_rgb(0xA4, 0xAC, 0xCE)
+        };
+        (fill, bd, palette.text_muted, 1.1_f32)
+    };
+    let cr = CornerRadius::same(8);
+    ui.painter().rect_filled(rect, cr, bg);
+    ui.painter()
+        .rect_stroke(rect, cr, Stroke::new(bw, border), egui::StrokeKind::Inside);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(font_size),
+        fg,
+    );
+    resp.clicked()
+}
+
+fn paint_overlay_compress_sheet(
+    ui: &mut Ui,
+    top_center: Pos2,
+    cfg: &mut QuickCompressConfig,
+    palette: &CleanroomPalette,
+    accent: Color32,
+    dark_mode: bool,
+    lang: UiLanguage,
+) -> SheetActions {
+    let mut act = SheetActions::default();
+    let s = tr(lang);
+    let sheet_w = 296.0_f32;
+    let sheet_h = 138.0_f32;
+    let sheet_rect = Rect::from_min_size(
+        Pos2::new(top_center.x - sheet_w * 0.5, top_center.y),
+        Vec2::new(sheet_w, sheet_h),
+    );
+    // Fully opaque card fill and border for crisp Windows `LWA_COLORKEY` rendering.
+    let card_bg = if dark_mode {
+        Color32::from_rgb(0x15, 0x18, 0x32)
+    } else {
+        Color32::from_rgb(0xFA, 0xFB, 0xFF)
+    };
+    let card_border = if dark_mode {
+        Color32::from_rgb(0x4A, 0x52, 0x88)
+    } else {
+        Color32::from_rgb(0x92, 0x9A, 0xC2)
+    };
+    let cr = CornerRadius::same(12);
+    ui.painter().rect_filled(sheet_rect, cr, card_bg);
+    ui.painter().rect_stroke(
+        sheet_rect,
+        cr,
+        Stroke::new(1.4_f32, card_border),
+        egui::StrokeKind::Inside,
+    );
+
+    let left = sheet_rect.left() + 10.0;
+    let inner_w = sheet_w - 20.0;
+    let top = sheet_rect.top();
+
+    // Row 0: Header + current preset badge + close ×
+    ui.painter().text(
+        Pos2::new(left + 2.0, top + 14.0),
+        Align2::LEFT_CENTER,
+        s.ov_compress_options,
+        FontId::proportional(11.0),
+        palette.text_primary,
+    );
+    let badge_text = cfg.summary_badge(s);
+    let badge_rect = Rect::from_min_size(Pos2::new(left + 74.0, top + 6.0), Vec2::new(92.0, 16.0));
+    ui.painter().rect_filled(
+        badge_rect,
+        CornerRadius::same(8),
+        if dark_mode {
+            Color32::from_rgb(0x23, 0x28, 0x50)
+        } else {
+            Color32::from_rgb(0xE3, 0xE8, 0xFB)
+        },
+    );
+    ui.painter().text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        badge_text,
+        FontId::proportional(9.5),
+        accent,
+    );
+    let close_rect = Rect::from_center_size(
+        Pos2::new(sheet_rect.right() - 16.0, top + 14.0),
+        Vec2::splat(18.0),
+    );
+    let close_resp = ui
+        .allocate_rect(close_rect, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.painter().text(
+        close_rect.center(),
+        Align2::CENTER_CENTER,
+        "×",
+        FontId::proportional(13.0),
+        if close_resp.hovered() {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        },
+    );
+    if close_resp.clicked() {
+        act.close = true;
+    }
+
+    // Row 1: Format selector (MPCH / ZIP / 7Z)
+    let gap = 6.0_f32;
+    let fmt_w = (inner_w - gap * 2.0) / 3.0;
+    for (i, &fmt) in QuickCompressFormat::ALL.iter().enumerate() {
+        let r = Rect::from_min_size(
+            Pos2::new(left + i as f32 * (fmt_w + gap), top + 28.0),
+            Vec2::new(fmt_w, 22.0),
+        );
+        if draw_sheet_chip(
+            ui,
+            r,
+            fmt.label(),
+            cfg.format == fmt,
+            false,
+            accent,
+            palette,
+            10.2,
+        ) {
+            cfg.format = fmt;
+        }
+    }
+
+    // Row 2: Compression level selector (저장 / 빠름 / 표준 / 최대)
+    let lvl_w = (inner_w - gap * 3.0) / 4.0;
+    for (i, &lvl) in QuickCompressLevel::ALL.iter().enumerate() {
+        let r = Rect::from_min_size(
+            Pos2::new(left + i as f32 * (lvl_w + gap), top + 54.0),
+            Vec2::new(lvl_w, 22.0),
+        );
+        if draw_sheet_chip(
+            ui,
+            r,
+            lvl.label(s),
+            cfg.level == lvl,
+            false,
+            accent,
+            palette,
+            10.0,
+        ) {
+            cfg.level = lvl;
+        }
+    }
+
+    // Row 3: Toggles + Save Default button
+    let skip_label = if cfg.skip_incompressible {
+        format!("✓ {}", s.opt_skip_incomp)
+    } else {
+        s.opt_skip_incomp.to_owned()
+    };
+    let skip_rect = Rect::from_min_size(Pos2::new(left, top + 81.0), Vec2::new(108.0, 21.0));
+    if draw_sheet_chip(
+        ui,
+        skip_rect,
+        &skip_label,
+        cfg.skip_incompressible,
+        false,
+        accent,
+        palette,
+        9.4,
+    ) {
+        cfg.skip_incompressible = !cfg.skip_incompressible;
+    }
+
+    if cfg.format == QuickCompressFormat::Mpch {
+        let align_label = if cfg.align_4k { "✓ 4KB" } else { "4KB" };
+        let align_rect = Rect::from_min_size(
+            Pos2::new(skip_rect.right() + 5.0, top + 81.0),
+            Vec2::new(56.0, 21.0),
+        );
+        if draw_sheet_chip(
+            ui,
+            align_rect,
+            align_label,
+            cfg.align_4k,
+            false,
+            accent,
+            palette,
+            9.4,
+        ) {
+            cfg.align_4k = !cfg.align_4k;
+        }
+    }
+
+    let save_rect = Rect::from_min_size(
+        Pos2::new(sheet_rect.right() - 10.0 - 74.0, top + 81.0),
+        Vec2::new(74.0, 21.0),
+    );
+    if draw_sheet_chip(
+        ui,
+        save_rect,
+        s.ov_sheet_save_default,
+        false,
+        false,
+        accent,
+        palette,
+        9.4,
+    ) {
+        act.save_default = true;
+    }
+
+    // Row 4: Primary action (압축 시작) + Secondary (상세·암호)
+    let start_rect = Rect::from_min_size(Pos2::new(left, top + 107.0), Vec2::new(154.0, 24.0));
+    if draw_sheet_chip(
+        ui,
+        start_rect,
+        s.ov_sheet_start,
+        true,
+        true,
+        accent,
+        palette,
+        10.6,
+    ) {
+        act.start_compress = true;
+    }
+    let adv_rect = Rect::from_min_size(
+        Pos2::new(start_rect.right() + 6.0, top + 107.0),
+        Vec2::new(inner_w - 160.0, 24.0),
+    );
+    if draw_sheet_chip(
+        ui,
+        adv_rect,
+        s.ov_sheet_advanced,
+        false,
+        false,
+        accent,
+        palette,
+        10.0,
+    ) {
+        act.open_advanced = true;
+    }
+
+    act
 }
 
 fn paint_mini_stage(
@@ -1273,14 +1689,27 @@ fn paint_radial_vector_icon(painter: &Painter, c: Pos2, kind: RadialKind, col: C
             painter.line_segment([c + Vec2::new(-2.5, 0.5), c + Vec2::new(-0.5, 2.5)], s);
             painter.line_segment([c + Vec2::new(-0.5, 2.5), c + Vec2::new(3.0, -2.0)], s);
         }
-        RadialKind::CompressMpch => {
-            let box_r = Rect::from_center_size(c, Vec2::new(13.0, 12.0));
-            painter.rect_stroke(box_r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
-            painter.line_segment([c + Vec2::new(-6.5, -2.0), c + Vec2::new(6.5, -2.0)], s);
-            painter.line_segment([c + Vec2::new(0.0, -2.0), c + Vec2::new(0.0, 4.0)], s);
+        RadialKind::QuickCompress => {
+            // Crisp lightning bolt indicating instant pre-configured Quick Compress
+            let pts = vec![
+                c + Vec2::new(1.5, -7.5),
+                c + Vec2::new(-5.0, 0.8),
+                c + Vec2::new(-0.2, 0.8),
+                c + Vec2::new(-1.5, 7.5),
+                c + Vec2::new(5.0, -0.8),
+                c + Vec2::new(0.2, -0.8),
+                c + Vec2::new(1.5, -7.5),
+            ];
+            painter.add(egui::Shape::line(pts, s));
         }
-        RadialKind::CompressZip => {
-            painter.text(c, Align2::CENTER_CENTER, "ZIP", FontId::monospace(9.5), col);
+        RadialKind::CompressOptions => {
+            // Archive box + mini slider bars for options sheet
+            let box_r = Rect::from_center_size(c + Vec2::new(-1.5, -1.0), Vec2::new(11.0, 10.0));
+            painter.rect_stroke(box_r, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+            painter.line_segment([c + Vec2::new(-7.0, -2.5), c + Vec2::new(4.0, -2.5)], s);
+            painter.line_segment([c + Vec2::new(-1.5, -2.5), c + Vec2::new(-1.5, 2.5)], s);
+            painter.line_segment([c + Vec2::new(2.5, 5.5), c + Vec2::new(8.0, 5.5)], s);
+            painter.circle_filled(c + Vec2::new(5.2, 5.5), 1.6, col);
         }
         RadialKind::Encrypt => {
             let body = Rect::from_center_size(c + Vec2::new(0.0, 2.5), Vec2::new(11.0, 8.0));
@@ -1403,8 +1832,48 @@ mod tests {
         );
         let pages = paginate_actions(&actions);
         assert!(pages.len() >= 2);
+        assert!(pages[0].contains(&RadialKind::QuickCompress));
+        assert!(pages[0].contains(&RadialKind::CompressOptions));
         assert!(!pages[0].contains(&RadialKind::Delete));
         assert!(pages[1].contains(&RadialKind::Delete));
+    }
+
+    #[test]
+    fn compress_sheet_opens_and_resets_on_selection_change() {
+        let mut settings = MetaPouchSettings::default();
+        settings.quick_compress.format = QuickCompressFormat::Zip;
+        settings.quick_compress.level = QuickCompressLevel::Max;
+        let mut ov = OverlayState::new(settings.mood, settings.dark_mode, UiLanguage::Ko, None);
+
+        ov.update_selection(
+            vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")],
+            (100.0, 100.0),
+            (0.0, 0.0, 1920.0, 1080.0),
+            false,
+            &settings,
+        );
+        ov.open_compress_sheet(&settings);
+        {
+            let s = ov.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.compress_sheet_open);
+            assert_eq!(s.sheet_cfg.format, QuickCompressFormat::Zip);
+            assert_eq!(s.sheet_cfg.level, QuickCompressLevel::Max);
+        }
+
+        // Changing selection folds the sheet cleanly
+        ov.update_selection(
+            vec![PathBuf::from("c.txt"), PathBuf::from("d.txt")],
+            (100.0, 100.0),
+            (0.0, 0.0, 1920.0, 1080.0),
+            false,
+            &settings,
+        );
+        assert!(
+            !ov.shared
+                .lock()
+                .map(|s| s.compress_sheet_open)
+                .unwrap_or(true)
+        );
     }
 
     #[test]

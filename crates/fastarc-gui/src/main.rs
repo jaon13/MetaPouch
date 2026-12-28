@@ -146,7 +146,8 @@ fn main() -> ExitCode {
     let tray_mode = args.iter().any(|a| a == "--tray" || a == "--assistant");
     let test_overlay = args.iter().any(|a| a == "--test-overlay");
     let test_overlay_ad = args.iter().any(|a| a == "--test-overlay-ad");
-    let any_overlay_test = test_overlay || test_overlay_ad;
+    let test_overlay_compress = args.iter().any(|a| a == "--test-overlay-compress");
+    let any_overlay_test = test_overlay || test_overlay_ad || test_overlay_compress;
     let cli_lang = args
         .iter()
         .position(|a| a == "--lang")
@@ -227,7 +228,10 @@ fn main() -> ExitCode {
                 cli_lang,
             );
             if let Some(sample) = overlay_sample {
-                if test_overlay_ad {
+                if test_overlay_compress {
+                    let samples = build_demo_compress_samples();
+                    app.show_test_overlay_compress(samples);
+                } else if test_overlay_ad {
                     app.show_test_overlay_ad(sample);
                 } else {
                     app.show_test_overlay(sample);
@@ -243,6 +247,26 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Create two deterministic sample files in temp storage for `--test-overlay-compress`.
+fn build_demo_compress_samples() -> Vec<PathBuf> {
+    let root = std::env::temp_dir().join("metapouch_demo_compress");
+    if let Err(err) = fs::create_dir_all(&root) {
+        eprintln!("MetaPouch: failed to create demo compress dir: {err}");
+    }
+    let report = root.join("sample_report.txt");
+    let data = root.join("sample_data.json");
+    if let Err(err) = fs::write(
+        &report,
+        "Meta-Pouch compression sample report.\n".repeat(120),
+    ) {
+        eprintln!("MetaPouch: failed to write demo report: {err}");
+    }
+    if let Err(err) = fs::write(&data, "{\"ok\":true,\"item\":\"sample\"}\n".repeat(120)) {
+        eprintln!("MetaPouch: failed to write demo data: {err}");
+    }
+    vec![report, data]
 }
 
 /// Create a deterministic showcase `.mpch` archive in temp storage containing Korean logs,

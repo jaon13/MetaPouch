@@ -47,6 +47,7 @@ use crate::i18n::{
 };
 use crate::settings::{
     AD_SHOW_DURATION_SECS, DEFAULT_AD_COOLDOWN_SECS, JellyMood, MetaPouchSettings,
+    QuickCompressConfig, QuickCompressFormat, QuickCompressLevel,
 };
 use crate::theme::{
     CleanroomPalette, ThemeVariant, apply_cleanroom_visuals, lerp_color, mood_accent,
@@ -894,6 +895,20 @@ impl FastArcApp {
         let content = self.build_sponsor_ad_content();
         self.overlay
             .trigger_ad_stage(content, AD_SHOW_DURATION_SECS);
+    }
+
+    /// Force the floating Explorer overlay visible WITH the inline compression options sheet open.
+    pub fn show_test_overlay_compress(&mut self, sample_paths: Vec<PathBuf>) {
+        self.main_ad_started_at = None;
+        self.settings.assistant_enabled = true;
+        self.overlay.update_selection(
+            sample_paths,
+            (960.0, 500.0),
+            (0.0, 0.0, 1920.0, 1040.0),
+            false,
+            &self.settings,
+        );
+        self.overlay.open_compress_sheet(&self.settings);
     }
 
     fn build_sponsor_ad_content(&self) -> OverlayAdContent {
@@ -1904,216 +1919,303 @@ impl FastArcApp {
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(4.0);
+                        ScrollArea::vertical()
+                            .id_salt("modules_popover_scroll")
+                            .max_height(560.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                // Language selector (Auto OS detection + 5 languages)
+                                ui.label(
+                                    RichText::new(s.lang_section_label)
+                                        .size(11.0)
+                                        .color(palette.text_muted),
+                                );
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for pref in
+                                        [LanguagePref::Auto, LanguagePref::Ko, LanguagePref::En]
+                                    {
+                                        let label = match pref {
+                                            LanguagePref::Auto => s.lang_auto_label,
+                                            LanguagePref::Ko => UiLanguage::Ko.chip_label(),
+                                            _ => UiLanguage::En.chip_label(),
+                                        };
+                                        if quiet_chip_button(
+                                            ui,
+                                            label,
+                                            self.settings.language == pref,
+                                            accent_a,
+                                            palette,
+                                        ) {
+                                            pending_lang_pref = Some(pref);
+                                        }
+                                    }
+                                });
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for pref in
+                                        [LanguagePref::Zh, LanguagePref::Ja, LanguagePref::Es]
+                                    {
+                                        let label = match pref {
+                                            LanguagePref::Zh => UiLanguage::Zh.chip_label(),
+                                            LanguagePref::Ja => UiLanguage::Ja.chip_label(),
+                                            _ => UiLanguage::Es.chip_label(),
+                                        };
+                                        if quiet_chip_button(
+                                            ui,
+                                            label,
+                                            self.settings.language == pref,
+                                            accent_a,
+                                            palette,
+                                        ) {
+                                            pending_lang_pref = Some(pref);
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(4.0);
 
-                        // Language selector (Auto OS detection + 5 languages)
-                        ui.label(
-                            RichText::new(s.lang_section_label)
-                                .size(11.0)
-                                .color(palette.text_muted),
-                        );
-                        ui.add_space(3.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for pref in [LanguagePref::Auto, LanguagePref::Ko, LanguagePref::En] {
-                                let label = match pref {
-                                    LanguagePref::Auto => s.lang_auto_label,
-                                    LanguagePref::Ko => UiLanguage::Ko.chip_label(),
-                                    _ => UiLanguage::En.chip_label(),
-                                };
-                                if quiet_chip_button(
-                                    ui,
-                                    label,
-                                    self.settings.language == pref,
-                                    accent_a,
-                                    palette,
-                                ) {
-                                    pending_lang_pref = Some(pref);
+                                // Quick Compress default preset (shared with Explorer overlay Quick Compress button)
+                                ui.label(
+                                    RichText::new(s.quick_compress_section)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(palette.text_muted),
+                                );
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for &fmt in QuickCompressFormat::ALL {
+                                        if quiet_chip_button(
+                                            ui,
+                                            fmt.label(),
+                                            self.settings.quick_compress.format == fmt,
+                                            accent_a,
+                                            palette,
+                                        ) {
+                                            self.settings.quick_compress.format = fmt;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for &lvl in QuickCompressLevel::ALL {
+                                        if quiet_chip_button(
+                                            ui,
+                                            lvl.label(s),
+                                            self.settings.quick_compress.level == lvl,
+                                            accent_a,
+                                            palette,
+                                        ) {
+                                            self.settings.quick_compress.level = lvl;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.settings.quick_compress.skip_incompressible,
+                                        s.opt_skip_incomp,
+                                    )
+                                    .changed();
+                                if self.settings.quick_compress.format == QuickCompressFormat::Mpch
+                                {
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut self.settings.quick_compress.align_4k,
+                                            s.opt_align_4k,
+                                        )
+                                        .changed();
                                 }
-                            }
-                        });
-                        ui.add_space(3.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for pref in [LanguagePref::Zh, LanguagePref::Ja, LanguagePref::Es] {
-                                let label = match pref {
-                                    LanguagePref::Zh => UiLanguage::Zh.chip_label(),
-                                    LanguagePref::Ja => UiLanguage::Ja.chip_label(),
-                                    _ => UiLanguage::Es.chip_label(),
-                                };
-                                if quiet_chip_button(
-                                    ui,
-                                    label,
-                                    self.settings.language == pref,
-                                    accent_a,
-                                    palette,
-                                ) {
-                                    pending_lang_pref = Some(pref);
-                                }
-                            }
-                        });
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(4.0);
 
-                        let assistant_changed = ui
-                            .checkbox(&mut self.settings.assistant_enabled, s.opt_assistant)
-                            .changed();
-                        changed |= assistant_changed;
-                        if assistant_changed {
-                            self.assistant.set_enabled(self.settings.assistant_enabled);
-                            if !self.settings.assistant_enabled {
-                                self.overlay.hide();
-                            }
-                        }
-                        changed |= ui
-                            .checkbox(&mut self.settings.normal_file_popup, s.opt_normal_popup)
-                            .changed();
-                        let assoc_changed = ui
-                            .checkbox(&mut self.settings.mpch_file_assoc, s.opt_mpch_assoc)
-                            .changed();
-                        changed |= assoc_changed;
-                        if assoc_changed {
-                            let res = if self.settings.mpch_file_assoc {
-                                crate::assistant::register_mpch_association()
-                            } else {
-                                crate::assistant::unregister_mpch_association()
-                            };
-                            match res {
-                                Ok(()) => self.toasts.push(
-                                    ToastKind::Success,
-                                    if self.settings.mpch_file_assoc {
-                                        s.assoc_registered
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(4.0);
+
+                                let assistant_changed = ui
+                                    .checkbox(&mut self.settings.assistant_enabled, s.opt_assistant)
+                                    .changed();
+                                changed |= assistant_changed;
+                                if assistant_changed {
+                                    self.assistant.set_enabled(self.settings.assistant_enabled);
+                                    if !self.settings.assistant_enabled {
+                                        self.overlay.hide();
+                                    }
+                                }
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.settings.normal_file_popup,
+                                        s.opt_normal_popup,
+                                    )
+                                    .changed();
+                                let assoc_changed = ui
+                                    .checkbox(&mut self.settings.mpch_file_assoc, s.opt_mpch_assoc)
+                                    .changed();
+                                changed |= assoc_changed;
+                                if assoc_changed {
+                                    let res = if self.settings.mpch_file_assoc {
+                                        crate::assistant::register_mpch_association()
                                     } else {
-                                        s.assoc_removed
-                                    },
-                                ),
-                                Err(err) => self
-                                    .toasts
-                                    .push(ToastKind::Danger, format!("{}: {err}", s.assoc_failed)),
-                            }
-                        }
-                        if !is_packaged_msix() {
-                            let autostart_changed = ui
-                                .checkbox(&mut self.settings.start_with_windows, s.opt_autostart)
-                                .changed();
-                            if autostart_changed {
-                                match crate::assistant::set_autostart(
-                                    self.settings.start_with_windows,
-                                ) {
-                                    Ok(()) => {
-                                        changed = true;
-                                        self.toasts.push(
+                                        crate::assistant::unregister_mpch_association()
+                                    };
+                                    match res {
+                                        Ok(()) => self.toasts.push(
                                             ToastKind::Success,
-                                            if self.settings.start_with_windows {
-                                                s.autostart_enabled
+                                            if self.settings.mpch_file_assoc {
+                                                s.assoc_registered
                                             } else {
-                                                s.autostart_disabled
+                                                s.assoc_removed
                                             },
-                                        );
-                                    }
-                                    Err(err) => {
-                                        self.settings.start_with_windows =
-                                            !self.settings.start_with_windows;
-                                        self.toasts.push(
+                                        ),
+                                        Err(err) => self.toasts.push(
                                             ToastKind::Danger,
-                                            format!("{}: {err}", s.autostart_failed),
-                                        );
+                                            format!("{}: {err}", s.assoc_failed),
+                                        ),
                                     }
                                 }
-                            }
-                        }
-                        let dup_changed = ui
-                            .checkbox(&mut self.settings.dup_check, s.opt_dup_check)
-                            .changed();
-                        changed |= dup_changed;
-                        changed |= ui
-                            .checkbox(&mut self.settings.metapy_pocket, s.opt_pocket)
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut self.settings.clean_compress, s.opt_clean_compress)
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut self.settings.img_tools, s.opt_img_tools)
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut self.settings.online_feed_enabled, s.opt_online_feed)
-                            .changed();
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(2.0);
-                        changed |= ui
-                            .checkbox(&mut self.settings.mcp_ai_enabled, s.opt_mcp_ai)
-                            .changed();
+                                if !is_packaged_msix() {
+                                    let autostart_changed = ui
+                                        .checkbox(
+                                            &mut self.settings.start_with_windows,
+                                            s.opt_autostart,
+                                        )
+                                        .changed();
+                                    if autostart_changed {
+                                        match crate::assistant::set_autostart(
+                                            self.settings.start_with_windows,
+                                        ) {
+                                            Ok(()) => {
+                                                changed = true;
+                                                self.toasts.push(
+                                                    ToastKind::Success,
+                                                    if self.settings.start_with_windows {
+                                                        s.autostart_enabled
+                                                    } else {
+                                                        s.autostart_disabled
+                                                    },
+                                                );
+                                            }
+                                            Err(err) => {
+                                                self.settings.start_with_windows =
+                                                    !self.settings.start_with_windows;
+                                                self.toasts.push(
+                                                    ToastKind::Danger,
+                                                    format!("{}: {err}", s.autostart_failed),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                let dup_changed = ui
+                                    .checkbox(&mut self.settings.dup_check, s.opt_dup_check)
+                                    .changed();
+                                changed |= dup_changed;
+                                changed |= ui
+                                    .checkbox(&mut self.settings.metapy_pocket, s.opt_pocket)
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.settings.clean_compress,
+                                        s.opt_clean_compress,
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut self.settings.img_tools, s.opt_img_tools)
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.settings.online_feed_enabled,
+                                        s.opt_online_feed,
+                                    )
+                                    .changed();
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(2.0);
+                                changed |= ui
+                                    .checkbox(&mut self.settings.mcp_ai_enabled, s.opt_mcp_ai)
+                                    .changed();
 
-                        if dup_changed && self.settings.dup_check {
-                            self.maybe_trigger_dup_check(ctx);
-                        }
+                                if dup_changed && self.settings.dup_check {
+                                    self.maybe_trigger_dup_check(ctx);
+                                }
 
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(4.0);
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(4.0);
 
-                        let update_label = if let Some(ver) = &self.available_update_ver {
-                            format!("{} (v{ver})", s.btn_check_update)
-                        } else if self.feed_checking {
-                            s.btn_checking_update.to_owned()
-                        } else {
-                            format!("{} (v{})", s.btn_check_update, env!("CARGO_PKG_VERSION"))
-                        };
-                        let update_btn =
-                            egui::Button::new(RichText::new(update_label).size(11.5).color(
-                                if self.available_update_ver.is_some() {
-                                    palette.success
+                                let update_label = if let Some(ver) = &self.available_update_ver {
+                                    format!("{} (v{ver})", s.btn_check_update)
+                                } else if self.feed_checking {
+                                    s.btn_checking_update.to_owned()
                                 } else {
-                                    palette.text_primary
-                                },
-                            ))
-                            .fill(palette.neutral_badge_bg)
-                            .stroke(Stroke::new(
-                                0.8_f32,
-                                if self.available_update_ver.is_some() {
-                                    palette.success
-                                } else {
-                                    palette.border
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(10))
-                            .min_size(Vec2::new(ui.available_width(), 28.0));
-                        if ui.add(update_btn).clicked() {
-                            if self.available_update_ver.is_some() {
-                                open_update_now = true;
-                            } else if !self.feed_checking {
-                                trigger_update_check = true;
-                            }
-                        }
-                        ui.add_space(4.0);
-                        let sponsor_btn = egui::Button::new(
-                            RichText::new(s.btn_sponsor_inquiry)
-                                .size(11.5)
-                                .color(accent_a),
-                        )
-                        .fill(palette.neutral_badge_bg)
-                        .stroke(Stroke::new(0.8_f32, palette.border))
-                        .corner_radius(CornerRadius::same(10))
-                        .min_size(Vec2::new(ui.available_width(), 28.0));
-                        if ui.add(sponsor_btn).clicked() {
-                            let _opened = open_external_url(SPONSOR_INQUIRY_URL);
-                            ctx.copy_text(SPONSOR_INQUIRY_URL.to_owned());
-                            self.toasts.push(ToastKind::Info, s.sponsor_link_copied);
-                        }
-                        ui.add_space(4.0);
-                        let quit_btn = egui::Button::new(
-                            RichText::new(s.btn_quit_app)
-                                .size(11.5)
-                                .color(palette.danger),
-                        )
-                        .fill(palette.danger_bg)
-                        .stroke(Stroke::new(0.8_f32, palette.danger))
-                        .corner_radius(CornerRadius::same(10))
-                        .min_size(Vec2::new(ui.available_width(), 28.0));
-                        if ui.add(quit_btn).clicked() {
-                            self.request_full_exit(ctx);
-                        }
+                                    format!(
+                                        "{} (v{})",
+                                        s.btn_check_update,
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                };
+                                let update_btn = egui::Button::new(
+                                    RichText::new(update_label).size(11.5).color(
+                                        if self.available_update_ver.is_some() {
+                                            palette.success
+                                        } else {
+                                            palette.text_primary
+                                        },
+                                    ),
+                                )
+                                .fill(palette.neutral_badge_bg)
+                                .stroke(Stroke::new(
+                                    0.8_f32,
+                                    if self.available_update_ver.is_some() {
+                                        palette.success
+                                    } else {
+                                        palette.border
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(10))
+                                .min_size(Vec2::new(ui.available_width(), 28.0));
+                                if ui.add(update_btn).clicked() {
+                                    if self.available_update_ver.is_some() {
+                                        open_update_now = true;
+                                    } else if !self.feed_checking {
+                                        trigger_update_check = true;
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                let sponsor_btn = egui::Button::new(
+                                    RichText::new(s.btn_sponsor_inquiry)
+                                        .size(11.5)
+                                        .color(accent_a),
+                                )
+                                .fill(palette.neutral_badge_bg)
+                                .stroke(Stroke::new(0.8_f32, palette.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .min_size(Vec2::new(ui.available_width(), 28.0));
+                                if ui.add(sponsor_btn).clicked() {
+                                    let _opened = open_external_url(SPONSOR_INQUIRY_URL);
+                                    ctx.copy_text(SPONSOR_INQUIRY_URL.to_owned());
+                                    self.toasts.push(ToastKind::Info, s.sponsor_link_copied);
+                                }
+                                ui.add_space(4.0);
+                                let quit_btn = egui::Button::new(
+                                    RichText::new(s.btn_quit_app)
+                                        .size(11.5)
+                                        .color(palette.danger),
+                                )
+                                .fill(palette.danger_bg)
+                                .stroke(Stroke::new(0.8_f32, palette.danger))
+                                .corner_radius(CornerRadius::same(10))
+                                .min_size(Vec2::new(ui.available_width(), 28.0));
+                                if ui.add(quit_btn).clicked() {
+                                    self.request_full_exit(ctx);
+                                }
+                            });
                     });
             });
 
@@ -2132,6 +2234,7 @@ impl FastArcApp {
         }
         if changed {
             self.save_settings();
+            self.overlay.sync_shared(&self.settings);
         }
         if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.modules_popover_open = false;
@@ -3946,13 +4049,44 @@ impl FastArcApp {
                     self.pending_archive_action = Some(PendingArchiveAction::Verify);
                     self.open_archive_path(archive, None, ctx);
                 }
-                OverlayAction::CompressMpch(paths) => {
+                OverlayAction::CompressWithConfig { paths, config } => {
                     self.overlay.hide();
-                    self.run_overlay_compress(paths, CompressPreset::MpchZstd, ctx);
+                    self.run_overlay_compress_cfg(paths, config, ctx);
                 }
-                OverlayAction::CompressZip(paths) => {
+                OverlayAction::OpenCompressInMain { paths, config } => {
                     self.overlay.hide();
-                    self.run_overlay_compress(paths, CompressPreset::Zip, ctx);
+                    self.restore_main_window(ctx);
+                    self.mode = AppMode::Compress;
+                    self.compress.clear_inputs();
+                    for p in paths {
+                        self.compress.push_input(p);
+                    }
+                    self.compress.preset = match config.format {
+                        QuickCompressFormat::Mpch => CompressPreset::MpchZstd,
+                        QuickCompressFormat::Zip => CompressPreset::Zip,
+                        QuickCompressFormat::SevenZ => CompressPreset::SevenZ,
+                    };
+                    self.compress.level = match config.level {
+                        QuickCompressLevel::Store => CompressLevel::Store,
+                        QuickCompressLevel::Fast => CompressLevel::Fast,
+                        QuickCompressLevel::Normal => CompressLevel::Normal,
+                        QuickCompressLevel::Max => CompressLevel::Max,
+                    };
+                    self.compress.skip_incompressible = config.skip_incompressible;
+                    self.compress.align_4k = config.align_4k;
+                    self.compress.encrypt_on = false;
+                    self.status_headline =
+                        fmt_items_ready(self.active_lang, self.compress.inputs.len());
+                    self.maybe_trigger_dup_check(ctx);
+                }
+                OverlayAction::SaveQuickCompress(config) => {
+                    self.settings.quick_compress = config;
+                    self.save_settings();
+                    self.overlay.sync_shared(&self.settings);
+                    self.toasts.push(
+                        ToastKind::Success,
+                        tr(self.active_lang).toast_quick_preset_saved,
+                    );
                 }
                 OverlayAction::EncryptInMain(paths) => {
                     self.overlay.hide();
@@ -4065,6 +4199,43 @@ impl FastArcApp {
         let opts = ExtractOptions::default();
         self.worker
             .extract(archive, out_dir, opts, cancel, ctx.clone());
+    }
+
+    fn run_overlay_compress_cfg(
+        &mut self,
+        paths: Vec<PathBuf>,
+        config: QuickCompressConfig,
+        ctx: &egui::Context,
+    ) {
+        if self.active_job.is_some() || paths.is_empty() {
+            return;
+        }
+        let first = &paths[0];
+        let parent = first.parent().map(PathBuf::from).unwrap_or_default();
+        let stem = first
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "archive".to_owned());
+        let file_name = format!("{stem}.{}", config.format.extension());
+        let output = unique_dest_path(&parent, std::ffi::OsStr::new(&file_name));
+        let cancel = CancelToken::new();
+        let s = tr(self.active_lang);
+        self.chart.clear();
+        self.live_mb_s = 0.0;
+        self.status_headline = s.headline_compressing.to_owned();
+        self.active_job = Some(ActiveJob {
+            kind: JobKind::Compress,
+            label: s.job_quick_compress.to_owned(),
+            cancel: cancel.clone(),
+            files_done: 0,
+            files_total: Some(paths.len() as u64),
+            current_entry: String::new(),
+        });
+        let threads = (self.compress.threads_pref > 0).then_some(self.compress.threads_pref);
+        let opts = config.to_compress_options(threads);
+        self.worker
+            .compress(paths, output, opts, cancel, ctx.clone());
     }
 
     fn run_overlay_compress(
