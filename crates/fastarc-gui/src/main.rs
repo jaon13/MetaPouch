@@ -71,6 +71,32 @@ fn main() -> ExitCode {
         };
     }
 
+    if args.iter().any(|a| a == "--enable-autostart") {
+        return match assistant::set_autostart(true) {
+            Ok(()) => {
+                println!("enabled autostart in tray");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("enable-autostart failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if args.iter().any(|a| a == "--disable-autostart") {
+        return match assistant::set_autostart(false) {
+            Ok(()) => {
+                println!("disabled autostart");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("disable-autostart failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--export-icon-previews")
         && let Some(dir) = args.get(pos + 1)
     {

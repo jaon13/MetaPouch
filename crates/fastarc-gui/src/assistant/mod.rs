@@ -328,6 +328,94 @@ pub fn unpark_main_window_from_tray(saved: Option<(i32, i32, i32, i32)>) -> bool
     }
 }
 
+/// Hint the OS to reclaim unused working-set pages when idling in the tray.
+pub fn trim_working_set() {
+    #[cfg(target_os = "windows")]
+    {
+        win_hook::trim_working_set();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_file() -> Result<PathBuf, String> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg)
+            .join("autostart")
+            .join("io.github.jaon13.MetaPouch.desktop"));
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".config")
+                .join("autostart")
+                .join("io.github.jaon13.MetaPouch.desktop")
+        })
+        .ok_or_else(|| "HOME/XDG_CONFIG_HOME is not set".to_owned())
+}
+
+/// Check whether OS sign-in autostart is currently enabled.
+#[must_use]
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_hook::is_autostart_enabled()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_autostart_file().is_ok_and(|p| p.is_file())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Enable or disable OS sign-in autostart (Windows `HKCU\...\Run` / Linux XDG autostart).
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_hook::set_autostart(enabled)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let file = linux_autostart_file()?;
+        if enabled {
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("failed to resolve current executable: {e}"))?;
+            let exec_cmd = format_desktop_exec_path(&exe);
+            let content = format!(
+                "[Desktop Entry]\n\
+                 Type=Application\n\
+                 Name=Meta-Pouch\n\
+                 Exec={exec_cmd} --tray\n\
+                 Icon=io.github.jaon13.MetaPouch\n\
+                 Terminal=false\n\
+                 X-GNOME-Autostart-enabled=true\n"
+            );
+            std::fs::write(&file, content)
+                .map_err(|e| format!("failed to write {}: {e}", file.display()))
+        } else {
+            match std::fs::remove_file(&file) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("failed to remove {}: {e}", file.display())),
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_data_dir() -> Result<PathBuf, String> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")

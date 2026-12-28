@@ -403,6 +403,9 @@ impl FastArcApp {
         if settings.mpch_file_assoc {
             let _reg = crate::assistant::register_mpch_association();
         }
+        if !is_packaged_msix() {
+            settings.start_with_windows = crate::assistant::is_autostart_enabled();
+        }
 
         let assistant =
             AssistantHandle::start(cc.egui_ctx.clone(), settings.assistant_enabled, active_lang);
@@ -715,6 +718,7 @@ impl FastArcApp {
         self.done_until = None;
         self.live_mb_s = 0.0;
         self.modules_popover_open = false;
+        self.pocket_popover_open = false;
         self.quick_jump_open = false;
         self.compress.clear_inputs();
         self.compress.password.zeroize();
@@ -727,6 +731,8 @@ impl FastArcApp {
             self.saved_window_rect = Some(rect);
         }
         self.parked_in_tray = true;
+        self.main_ad_started_at = None;
+        crate::assistant::trim_working_set();
     }
 
     /// Restore the main window from the system tray and re-apply native rounded corners.
@@ -1868,6 +1874,36 @@ impl FastArcApp {
                                 Err(err) => self
                                     .toasts
                                     .push(ToastKind::Danger, format!("{}: {err}", s.assoc_failed)),
+                            }
+                        }
+                        if !is_packaged_msix() {
+                            let autostart_changed = ui
+                                .checkbox(&mut self.settings.start_with_windows, s.opt_autostart)
+                                .changed();
+                            if autostart_changed {
+                                match crate::assistant::set_autostart(
+                                    self.settings.start_with_windows,
+                                ) {
+                                    Ok(()) => {
+                                        changed = true;
+                                        self.toasts.push(
+                                            ToastKind::Success,
+                                            if self.settings.start_with_windows {
+                                                s.autostart_enabled
+                                            } else {
+                                                s.autostart_disabled
+                                            },
+                                        );
+                                    }
+                                    Err(err) => {
+                                        self.settings.start_with_windows =
+                                            !self.settings.start_with_windows;
+                                        self.toasts.push(
+                                            ToastKind::Danger,
+                                            format!("{}: {err}", s.autostart_failed),
+                                        );
+                                    }
+                                }
                             }
                         }
                         let dup_changed = ui
@@ -3869,6 +3905,8 @@ impl eframe::App for FastArcApp {
                     self.saved_window_rect = Some(rect);
                     self.parked_in_tray = true;
                     self.tray_minimize_pending = false;
+                    self.main_ad_started_at = None;
+                    crate::assistant::trim_working_set();
                 } else {
                     ctx.request_repaint();
                 }
@@ -3900,6 +3938,20 @@ impl eframe::App for FastArcApp {
         self.handle_overlay_actions(ctx);
         self.drain_feed_results();
         self.drain_worker_events(ctx);
+
+        // Zero-CPU tray sleep: when parked with no overlay/job pending, skip all physics,
+        // hidden OpenGL UI painting, and repaint timers. The assistant thread calls
+        // `ctx.request_repaint()` immediately on Explorer selection, tray click, or IPC.
+        if self.parked_in_tray
+            && !self.overlay.visible
+            && self.active_job.is_none()
+            && self.pending_open.is_none()
+            && self.pending_ctx_cmd.is_none()
+            && !self.tray_minimize_pending
+        {
+            return;
+        }
+
         self.handle_shortcuts(ctx);
         self.handle_dropped_files(ctx);
         handle_frameless_resize(ctx);

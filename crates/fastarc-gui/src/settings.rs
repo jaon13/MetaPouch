@@ -89,6 +89,7 @@ pub struct MetaPouchSettings {
     pub language: LanguagePref,
     pub online_feed_enabled: bool,
     pub last_ad_shown_unix_secs: u64,
+    pub start_with_windows: bool,
 }
 
 impl Default for MetaPouchSettings {
@@ -108,6 +109,7 @@ impl Default for MetaPouchSettings {
             language: LanguagePref::Auto,
             online_feed_enabled: true,
             last_ad_shown_unix_secs: 0,
+            start_with_windows: false,
         }
     }
 }
@@ -266,6 +268,7 @@ mod tests {
             language: LanguagePref::Ja,
             online_feed_enabled: false,
             last_ad_shown_unix_secs: 1_700_000_000,
+            start_with_windows: true,
         };
         let save_res = custom.save_to(&path);
         assert!(save_res.is_ok());

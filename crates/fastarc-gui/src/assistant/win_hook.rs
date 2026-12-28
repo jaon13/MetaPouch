@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{
-    APPMODEL_ERROR_NO_PACKAGE, COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
-    HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    APPMODEL_ERROR_NO_PACKAGE, COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+    GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -27,10 +27,14 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RegCreateKeyW, RegDeleteTreeW, RegSetValueExW,
+use windows::Win32::System::Memory::{
+    SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteTreeW,
+    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, IFolderView, IShellBrowser, IShellItemArray,
@@ -76,7 +80,7 @@ const TRAY_ICON_ID: u32 = 1;
 const TIMER_DEBOUNCE_ID: usize = 7;
 const TIMER_POLL_ID: usize = 8;
 const DEBOUNCE_MS: u32 = 80;
-const FALLBACK_POLL_MS: u32 = 200;
+const FALLBACK_POLL_MS: u32 = 350;
 
 const ID_TRAY_OPEN: usize = 1001;
 const ID_TRAY_TOGGLE: usize = 1002;
@@ -758,6 +762,115 @@ fn reg_set_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "Meta-Pouch";
+
+/// Ask Windows to trim unused pages from this process working set when parked in tray.
+pub fn trim_working_set() {
+    // SAFETY: Passing `usize::MAX` for both min and max instructs Windows to trim the current
+    // process working set without releasing valid committed memory.
+    let _trimmed = unsafe {
+        SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        )
+    };
+}
+
+/// Returns `true` if Windows per-user startup Run entry for Meta-Pouch is present.
+pub fn is_autostart_enabled() -> bool {
+    if is_packaged_msix() {
+        return false;
+    }
+    let subkey_w: Vec<u16> = RUN_SUBKEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_w: Vec<u16> = RUN_VALUE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey = Default::default();
+    // SAFETY: Opens `HKCU\...\Run` read-only with NUL-terminated UTF-16 subkey.
+    let open_res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_res.is_err() {
+        return false;
+    }
+    let mut size: u32 = 0;
+    // SAFETY: Queries presence/size of value `Meta-Pouch` before closing `hkey`.
+    let q_res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    // SAFETY: Closes key returned by `RegOpenKeyExW`.
+    let _close = unsafe { RegCloseKey(hkey) };
+    q_res.is_ok() && size > 0
+}
+
+/// Enable or disable starting Meta-Pouch minimized to the system tray on Windows sign-in.
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    if is_packaged_msix() {
+        return Err(
+            "Microsoft Store 앱은 Windows 설정 > 앱 > 시작프로그램에서 변경해 주세요.".to_owned(),
+        );
+    }
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("실행 경로 조회 실패: {e}"))?;
+        let cmd = format!("\"{}\" --tray", exe.display());
+        reg_set_sz(RUN_SUBKEY, Some(RUN_VALUE_NAME), &cmd)
+    } else {
+        let subkey_w: Vec<u16> = RUN_SUBKEY
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let val_w: Vec<u16> = RUN_VALUE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey = Default::default();
+        // SAFETY: Opens `HKCU\...\Run` with `KEY_SET_VALUE` permission.
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if open_res == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if open_res.is_err() {
+            return Err(format!("자동 실행 레지스트리 열기 실패 ({open_res:?})"));
+        }
+        // SAFETY: Deletes app-owned value `"Meta-Pouch"` and closes `hkey`.
+        let del_res = unsafe { RegDeleteValueW(hkey, PCWSTR(val_w.as_ptr())) };
+        // SAFETY: Closes key returned by `RegOpenKeyExW`.
+        let _close = unsafe { RegCloseKey(hkey) };
+        if del_res.is_err() && del_res != ERROR_FILE_NOT_FOUND {
+            return Err(format!("자동 실행 해제 실패 ({del_res:?})"));
+        }
+        Ok(())
+    }
 }
 
 fn reg_delete_tree(subkey: &str) {

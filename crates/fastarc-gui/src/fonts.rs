@@ -10,13 +10,6 @@ use egui::{FontData, FontDefinitions, FontFamily};
 
 use crate::i18n::UiLanguage;
 
-struct LoadedFonts {
-    pretendard: Option<Arc<FontData>>,
-    pretendard_jp: Option<Arc<FontData>>,
-    noto_sc: Option<Arc<FontData>>,
-    jetbrains_mono: Option<Arc<FontData>>,
-}
-
 fn bundled_candidates(file_name: &str) -> Vec<PathBuf> {
     let mut paths = Vec::with_capacity(9);
     if let Ok(exe) = std::env::current_exe()
@@ -78,97 +71,104 @@ fn load_bundled_or_system(bundled_name: &str, system_fallbacks: &[&str]) -> Opti
     None
 }
 
-fn cached_fonts() -> &'static LoadedFonts {
-    static CACHE: OnceLock<LoadedFonts> = OnceLock::new();
-    CACHE.get_or_init(|| LoadedFonts {
-        pretendard: load_bundled_or_system(
-            "Pretendard-Medium.ttf",
-            &[
-                r"C:\Windows\Fonts\malgun.ttf",
-                r"C:\Windows\Fonts\gulim.ttc",
-                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-                "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
-                "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            ],
-        ),
-        pretendard_jp: load_bundled_or_system(
-            "PretendardJP-Medium.ttf",
-            &[
-                r"C:\Windows\Fonts\YuGothR.ttc",
-                r"C:\Windows\Fonts\meiryo.ttc",
-                r"C:\Windows\Fonts\msgothic.ttc",
-                "/System/Library/Fonts/Hiragino Sans GB.ttc",
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            ],
-        ),
-        noto_sc: load_bundled_or_system(
-            "NotoSansSC-Medium.ttf",
-            &[
-                r"C:\Windows\Fonts\msyh.ttc",
-                r"C:\Windows\Fonts\simsun.ttc",
-                "/System/Library/Fonts/PingFang.ttc",
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            ],
-        ),
-        jetbrains_mono: load_bundled_or_system("JetBrainsMono-Regular.ttf", &[]),
-    })
+fn primary_font_key_for_language(lang: UiLanguage) -> &'static str {
+    match lang {
+        UiLanguage::Ko | UiLanguage::En | UiLanguage::Es => "pretendard",
+        UiLanguage::Ja => "pretendard_jp",
+        UiLanguage::Zh => "noto_sc",
+    }
 }
 
-/// Install the unified OFL-1.1 fonts prioritized for `lang`, keeping egui's built-in
-/// symbol/emoji fonts as trailing fallback.
+fn load_font_slot(key: &str) -> Option<Arc<FontData>> {
+    match key {
+        "pretendard" => {
+            static SLOT: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+            SLOT.get_or_init(|| {
+                load_bundled_or_system(
+                    "Pretendard-Medium.ttf",
+                    &[
+                        r"C:\Windows\Fonts\malgun.ttf",
+                        r"C:\Windows\Fonts\gulim.ttc",
+                        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+                        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+                        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                    ],
+                )
+            })
+            .clone()
+        }
+        "pretendard_jp" => {
+            static SLOT: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+            SLOT.get_or_init(|| {
+                load_bundled_or_system(
+                    "PretendardJP-Medium.ttf",
+                    &[
+                        r"C:\Windows\Fonts\YuGothR.ttc",
+                        r"C:\Windows\Fonts\meiryo.ttc",
+                        r"C:\Windows\Fonts\msgothic.ttc",
+                        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                    ],
+                )
+            })
+            .clone()
+        }
+        "noto_sc" => {
+            static SLOT: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+            SLOT.get_or_init(|| {
+                load_bundled_or_system(
+                    "NotoSansSC-Medium.ttf",
+                    &[
+                        r"C:\Windows\Fonts\msyh.ttc",
+                        r"C:\Windows\Fonts\simsun.ttc",
+                        "/System/Library/Fonts/PingFang.ttc",
+                        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                    ],
+                )
+            })
+            .clone()
+        }
+        "jetbrains_mono" => {
+            static SLOT: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+            SLOT.get_or_init(|| load_bundled_or_system("JetBrainsMono-Regular.ttf", &[]))
+                .clone()
+        }
+        _ => None,
+    }
+}
+
+/// Install the unified OFL-1.1 fonts lazily for `lang` (loading ONLY the active
+/// language's primary font plus JetBrains Mono to keep tray RAM footprint low).
 ///
 /// - **Proportional**: Pretendard (Ko/En/Es), Pretendard JP (Ja), Noto Sans SC (Zh).
-/// - **Monospace**: JetBrains Mono first, followed by the same language-prioritized CJK order.
+/// - **Monospace**: JetBrains Mono first, followed by the active language font.
 ///
 /// Returns the number of custom font faces successfully attached.
 pub fn install_fonts_for_language(ctx: &egui::Context, lang: UiLanguage) -> usize {
-    let cache = cached_fonts();
     let mut fonts = FontDefinitions::default();
-
-    let cjk_order: [&str; 3] = match lang {
-        UiLanguage::Ko | UiLanguage::En | UiLanguage::Es => {
-            ["pretendard", "pretendard_jp", "noto_sc"]
-        }
-        UiLanguage::Ja => ["pretendard_jp", "pretendard", "noto_sc"],
-        UiLanguage::Zh => ["noto_sc", "pretendard", "pretendard_jp"],
-    };
+    let primary_key = primary_font_key_for_language(lang);
 
     let mut loaded_count = 0usize;
     let prop_family = fonts.families.entry(FontFamily::Proportional).or_default();
-    let mut prop_insert_idx = 0usize;
-    for key in cjk_order {
-        let maybe_data = match key {
-            "pretendard" => cache.pretendard.as_ref(),
-            "pretendard_jp" => cache.pretendard_jp.as_ref(),
-            "noto_sc" => cache.noto_sc.as_ref(),
-            _ => None,
-        };
-        if let Some(data) = maybe_data {
-            fonts.font_data.insert(key.to_owned(), Arc::clone(data));
-            prop_family.insert(prop_insert_idx, key.to_owned());
-            prop_insert_idx += 1;
-            loaded_count += 1;
-        }
+    if let Some(data) = load_font_slot(primary_key) {
+        fonts.font_data.insert(primary_key.to_owned(), data);
+        prop_family.insert(0, primary_key.to_owned());
+        loaded_count += 1;
     }
 
     let mono_family = fonts.families.entry(FontFamily::Monospace).or_default();
     let mut mono_insert_idx = 0usize;
-    if let Some(jb) = cache.jetbrains_mono.as_ref() {
-        fonts
-            .font_data
-            .insert("jetbrains_mono".to_owned(), Arc::clone(jb));
+    if let Some(jb) = load_font_slot("jetbrains_mono") {
+        fonts.font_data.insert("jetbrains_mono".to_owned(), jb);
         mono_family.insert(mono_insert_idx, "jetbrains_mono".to_owned());
         mono_insert_idx += 1;
         loaded_count += 1;
     }
-    for key in cjk_order {
-        if fonts.font_data.contains_key(key) {
-            mono_family.insert(mono_insert_idx, key.to_owned());
-            mono_insert_idx += 1;
-        }
+    if fonts.font_data.contains_key(primary_key) {
+        mono_family.insert(mono_insert_idx, primary_key.to_owned());
     }
 
     if loaded_count > 0 {
@@ -190,5 +190,17 @@ mod tests {
         assert!(candidates.contains(&PathBuf::from(
             "/app/share/metapouch/fonts/Pretendard-Medium.ttf"
         )));
+    }
+
+    #[test]
+    fn primary_font_key_maps_all_five_languages() {
+        assert_eq!(primary_font_key_for_language(UiLanguage::Ko), "pretendard");
+        assert_eq!(primary_font_key_for_language(UiLanguage::En), "pretendard");
+        assert_eq!(primary_font_key_for_language(UiLanguage::Es), "pretendard");
+        assert_eq!(
+            primary_font_key_for_language(UiLanguage::Ja),
+            "pretendard_jp"
+        );
+        assert_eq!(primary_font_key_for_language(UiLanguage::Zh), "noto_sc");
     }
 }
