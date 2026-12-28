@@ -26,7 +26,7 @@ use crate::assistant::{
 use crate::components::hex_viewer::{EntryPreview, InspectorTab, show_inspector};
 use crate::components::metapy_jelly::{
     MetapyAdProps, MetapyGlRenderer, MetapyPhysics, MetapyVisualState, paint_metapy_ad_props,
-    show_metapy_widget,
+    paint_metapy_speech_bubble, show_metapy_widget,
 };
 use crate::components::quick_jump::{PaletteAction, ToastHost, ToastKind, show_quick_jump};
 use crate::components::throughput_chart::ThroughputChart;
@@ -43,7 +43,7 @@ use crate::i18n::{
     fmt_cipher_plain, fmt_compress_stats, fmt_count_short, fmt_delete_confirm, fmt_encrypt_ready,
     fmt_finished_headline, fmt_finished_toast, fmt_items_ready, fmt_moved_to_trash,
     fmt_opened_headline, fmt_opened_toast, fmt_password_strength, fmt_pocket_added,
-    fmt_pocket_badge, fmt_pocket_out_done, fmt_update_badge, tr,
+    fmt_pocket_badge, fmt_pocket_out_done, fmt_quip_compress_done, fmt_update_badge, tr,
 };
 use crate::settings::{
     AD_SHOW_DURATION_SECS, DEFAULT_AD_COOLDOWN_SECS, JellyMood, MetaPouchSettings,
@@ -125,20 +125,6 @@ impl CompressPreset {
         }
     }
 
-    const fn level(self) -> i32 {
-        match self {
-            Self::MpchZstd => 3,
-            Self::Zip => 5,
-            Self::SevenZ => 5,
-            Self::Brotli => 6,
-            Self::Lz4 => 1,
-        }
-    }
-
-    const fn align_4k(self) -> bool {
-        !matches!(self, Self::Zip | Self::SevenZ)
-    }
-
     const fn extension(self) -> &'static str {
         match self {
             Self::Zip => "zip",
@@ -147,6 +133,66 @@ impl CompressPreset {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CompressLevel {
+    Store,
+    Fast,
+    #[default]
+    Normal,
+    Max,
+}
+
+impl CompressLevel {
+    const ALL: &[Self] = &[Self::Store, Self::Fast, Self::Normal, Self::Max];
+
+    const fn label(self, s: &crate::i18n::Strings) -> &'static str {
+        match self {
+            Self::Store => s.lvl_store,
+            Self::Fast => s.lvl_fast,
+            Self::Normal => s.lvl_normal,
+            Self::Max => s.lvl_max,
+        }
+    }
+
+    const fn resolved_codec(self, preset: CompressPreset) -> CodecId {
+        match self {
+            Self::Store => CodecId::Store,
+            Self::Fast | Self::Normal | Self::Max => preset.codec(),
+        }
+    }
+
+    const fn codec_level(self, preset: CompressPreset) -> i32 {
+        match (self, preset) {
+            (Self::Store, _) => 0,
+            (Self::Fast, CompressPreset::MpchZstd) => 1,
+            (Self::Fast, CompressPreset::Zip) => 3,
+            (Self::Fast, CompressPreset::SevenZ) => 2,
+            (Self::Fast, CompressPreset::Brotli) => 2,
+            (Self::Fast, CompressPreset::Lz4) => 1,
+            (Self::Normal, CompressPreset::MpchZstd) => 9,
+            (Self::Normal, CompressPreset::Zip) => 6,
+            (Self::Normal, CompressPreset::SevenZ) => 5,
+            (Self::Normal, CompressPreset::Brotli) => 6,
+            (Self::Normal, CompressPreset::Lz4) => 1,
+            (Self::Max, CompressPreset::MpchZstd) => 16,
+            (Self::Max, CompressPreset::Zip) => 9,
+            (Self::Max, CompressPreset::SevenZ) => 7,
+            (Self::Max, CompressPreset::Brotli) => 9,
+            (Self::Max, CompressPreset::Lz4) => 1,
+        }
+    }
+
+    const fn chunk_size(self) -> usize {
+        match self {
+            Self::Store | Self::Fast => 2 * 1024 * 1024,
+            Self::Normal => 4 * 1024 * 1024,
+            Self::Max => 8 * 1024 * 1024,
+        }
+    }
+}
+
+const THREAD_CHOICES: &[usize] = &[0, 2, 4, 8];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum CompressCipherChoice {
@@ -226,12 +272,15 @@ struct DupCheckResult {
     bytes_b: u64,
 }
 
-#[derive(Default)]
 struct CompressState {
     inputs: Vec<PathBuf>,
     cached_meta: HashMap<PathBuf, (bool, Option<u64>)>,
     total_cached_bytes: u64,
     preset: CompressPreset,
+    level: CompressLevel,
+    align_4k: bool,
+    skip_incompressible: bool,
+    threads_pref: usize,
     encrypt_on: bool,
     cipher: CompressCipherChoice,
     password: String,
@@ -240,7 +289,47 @@ struct CompressState {
     dup_result: Option<DupCheckResult>,
 }
 
+impl Default for CompressState {
+    fn default() -> Self {
+        Self {
+            inputs: Vec::new(),
+            cached_meta: HashMap::new(),
+            total_cached_bytes: 0,
+            preset: CompressPreset::default(),
+            level: CompressLevel::Normal,
+            align_4k: false,
+            skip_incompressible: true,
+            threads_pref: 0,
+            encrypt_on: false,
+            cipher: CompressCipherChoice::default(),
+            password: String::new(),
+            keyfile: None,
+            show_pw: false,
+            dup_result: None,
+        }
+    }
+}
+
 impl CompressState {
+    fn build_options(
+        &self,
+        preset: CompressPreset,
+        encryption: Option<EncryptionConfig>,
+    ) -> CompressOptions {
+        let format = preset.format();
+        CompressOptions {
+            format: Some(format),
+            codec: Some(self.level.resolved_codec(preset)),
+            level: Some(self.level.codec_level(preset)),
+            threads: (self.threads_pref > 0).then_some(self.threads_pref),
+            chunk_size: self.level.chunk_size(),
+            align_4k: format == FormatId::Mpch && self.align_4k,
+            skip_incompressible: self.skip_incompressible,
+            encryption,
+            ..CompressOptions::default()
+        }
+    }
+
     fn push_input(&mut self, path: PathBuf) {
         if self.inputs.contains(&path) {
             return;
@@ -339,6 +428,11 @@ pub struct FastArcApp {
     demo_mode: bool,
     main_ad_started_at: Option<Instant>,
     demo_ad_stage: usize,
+    metapy_quip: Option<(String, Instant)>,
+    metapy_poke_combo: usize,
+    metapy_last_poke: Option<Instant>,
+    metapy_pet_accum: f32,
+    was_hovering_drop: bool,
     active_lang: UiLanguage,
     remote_feed: Option<RemoteFeed>,
     available_update_ver: Option<String>,
@@ -503,6 +597,11 @@ impl FastArcApp {
             demo_mode,
             main_ad_started_at,
             demo_ad_stage: 0,
+            metapy_quip: None,
+            metapy_poke_combo: 0,
+            metapy_last_poke: None,
+            metapy_pet_accum: 0.0,
+            was_hovering_drop: false,
             active_lang,
             remote_feed,
             available_update_ver,
@@ -1026,6 +1125,11 @@ impl FastArcApp {
                     self.active_job = None;
                     if finished_kind == Some(JobKind::Compress) {
                         self.compress.password.zeroize();
+                        let saved_pct = (100.0 - stats.ratio_pct).clamp(0.0, 99.9);
+                        self.set_metapy_quip(
+                            fmt_quip_compress_done(self.active_lang, saved_pct),
+                            3.2,
+                        );
                     }
                     self.live_mb_s = stats.throughput_mb_s;
                     self.chart.push(stats.throughput_mb_s);
@@ -1072,8 +1176,20 @@ impl FastArcApp {
         }
     }
 
+    fn set_metapy_quip(&mut self, text: String, secs: f32) {
+        let dur = Duration::from_secs_f32(secs.clamp(0.5, 8.0));
+        self.metapy_quip = Some((text, Instant::now() + dur));
+    }
+
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         self.is_hovering_drop = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if self.is_hovering_drop && !self.was_hovering_drop {
+            self.metapy_phys
+                .spawn_droplets(6, false, self.settings.mood);
+            let text = tr(self.active_lang).quip_drop_ready.to_owned();
+            self.set_metapy_quip(text, 2.2);
+        }
+        self.was_hovering_drop = self.is_hovering_drop;
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -1421,15 +1537,9 @@ impl FastArcApp {
             current_entry: String::new(),
         });
 
-        let opts = CompressOptions {
-            format: Some(self.compress.preset.format()),
-            codec: Some(self.compress.preset.codec()),
-            level: Some(self.compress.preset.level()),
-            align_4k: self.compress.preset.align_4k(),
-            skip_incompressible: true,
-            encryption,
-            ..CompressOptions::default()
-        };
+        let opts = self
+            .compress
+            .build_options(self.compress.preset, encryption);
         self.worker.compress(
             self.compress.inputs.clone(),
             output_path,
@@ -1747,13 +1857,19 @@ impl FastArcApp {
             Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 248)
         };
 
+        let popover_border = if self.theme == ThemeVariant::Dark {
+            Color32::from_rgb(0x3E, 0x45, 0x78)
+        } else {
+            Color32::from_rgb(0x9E, 0xA6, 0xCC)
+        };
+
         egui::Area::new(egui::Id::new("modules_popover"))
             .anchor(Align2::RIGHT_TOP, egui::vec2(-16.0, 56.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(card_bg)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .stroke(Stroke::new(1.25_f32, popover_border))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
@@ -2137,7 +2253,19 @@ impl FastArcApp {
         }
         let show_ad_props = (self.demo_mode && !busy_or_locked) || timed_ad_state.is_some();
 
-        let bubble_overhang = if show_ad_props { 26.0 } else { 0.0 };
+        // Clear expired interaction speech bubble.
+        if let Some((_, expires_at)) = &self.metapy_quip
+            && Instant::now() >= *expires_at
+        {
+            self.metapy_quip = None;
+        }
+        let show_quip = !show_ad_props && self.metapy_quip.is_some();
+
+        let bubble_overhang = if show_ad_props || show_quip {
+            26.0
+        } else {
+            0.0
+        };
         let mut core_below_top = METAPY_SIZE + 76.0;
         if self.mode == AppMode::Archive && self.locked {
             core_below_top += 110.0;
@@ -2146,7 +2274,11 @@ impl FastArcApp {
             core_below_top += 64.0;
         }
         let total_visual_h = bubble_overhang + core_below_top;
-        let min_visual_top = if show_ad_props { 20.0 } else { 12.0 };
+        let min_visual_top = if show_ad_props || show_quip {
+            20.0
+        } else {
+            12.0
+        };
         let avail_h = ui.available_height();
         let ideal_visual_top = ((avail_h - total_visual_h) * 0.44).max(min_visual_top);
         let top_pad = ideal_visual_top + bubble_overhang;
@@ -2156,7 +2288,7 @@ impl FastArcApp {
         let (rect, _resp) = ui.allocate_exact_size(Vec2::splat(METAPY_SIZE), Sense::hover());
         self.metapy_rect = Some(rect);
         let dark_mode = self.theme == ThemeVariant::Dark;
-        let _ = show_metapy_widget(
+        let metapy_resp = show_metapy_widget(
             ui,
             rect,
             self.settings.mood,
@@ -2165,6 +2297,54 @@ impl FastArcApp {
             self.gl_renderer.as_ref(),
             dark_mode,
         );
+        if metapy_resp.double_clicked() {
+            let next_mood = match self.settings.mood {
+                JellyMood::Blush => JellyMood::Azure,
+                JellyMood::Azure => JellyMood::Peach,
+                JellyMood::Peach => JellyMood::Aurora,
+                JellyMood::Aurora => JellyMood::Blush,
+            };
+            self.settings.mood = next_mood;
+            self.save_settings();
+            self.overlay.sync_shared(&self.settings);
+            self.metapy_phys.celebrate_jump(next_mood);
+            self.set_metapy_quip(s.quip_mood_jump.to_owned(), 2.4);
+        } else if metapy_resp.dragged() {
+            let delta = metapy_resp.drag_delta();
+            self.metapy_phys.pet(delta.x, delta.y, self.settings.mood);
+            self.metapy_pet_accum += delta.length();
+            if self.metapy_pet_accum >= 28.0 {
+                self.metapy_pet_accum = 0.0;
+                self.set_metapy_quip(s.quip_pet.to_owned(), 2.0);
+            }
+        } else if metapy_resp.clicked() {
+            let now = Instant::now();
+            if self
+                .metapy_last_poke
+                .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(1800))
+            {
+                self.metapy_poke_combo = self.metapy_poke_combo.wrapping_add(1);
+            } else {
+                self.metapy_poke_combo = 0;
+            }
+            self.metapy_last_poke = Some(now);
+            let idx = self.metapy_poke_combo % s.quip_pokes.len();
+            self.set_metapy_quip(s.quip_pokes[idx].to_owned(), 2.0);
+        }
+        if !metapy_resp.dragged() {
+            self.metapy_pet_accum = (self.metapy_pet_accum * 0.85).max(0.0);
+        }
+
+        if show_quip && let Some((quip_text, _)) = &self.metapy_quip {
+            paint_metapy_speech_bubble(
+                ui,
+                rect,
+                self.settings.mood,
+                &self.metapy_phys,
+                quip_text,
+                dark_mode,
+            );
+        }
 
         if show_ad_props {
             let remote_ad = if self.settings.online_feed_enabled && !self.demo_mode {
@@ -2726,6 +2906,8 @@ impl FastArcApp {
         });
 
         ui.add_space(6.0);
+        self.show_compress_settings_bar(ui, palette, accent_a);
+        ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
 
@@ -2852,6 +3034,93 @@ impl FastArcApp {
             };
             self.maybe_trigger_dup_check(ctx);
         }
+    }
+
+    fn show_compress_settings_bar(
+        &mut self,
+        ui: &mut Ui,
+        palette: &CleanroomPalette,
+        accent_a: Color32,
+    ) {
+        let s = tr(self.active_lang);
+        let is_mpch = self.compress.preset.format() == FormatId::Mpch;
+        let card_border = if self.theme == ThemeVariant::Dark {
+            Color32::from_rgb(0x36, 0x3C, 0x6A)
+        } else {
+            Color32::from_rgb(0xA6, 0xAE, 0xD4)
+        };
+        egui::Frame::new()
+            .fill(palette.card_bg)
+            .stroke(Stroke::new(1.0_f32, card_border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    ui.label(
+                        RichText::new(s.compress_level_label)
+                            .size(11.0)
+                            .strong()
+                            .color(palette.text_muted),
+                    );
+                    let lvl_items = [
+                        (
+                            self.compress.level == CompressLevel::Store,
+                            CompressLevel::Store.label(s),
+                        ),
+                        (
+                            self.compress.level == CompressLevel::Fast,
+                            CompressLevel::Fast.label(s),
+                        ),
+                        (
+                            self.compress.level == CompressLevel::Normal,
+                            CompressLevel::Normal.label(s),
+                        ),
+                        (
+                            self.compress.level == CompressLevel::Max,
+                            CompressLevel::Max.label(s),
+                        ),
+                    ];
+                    segmented_pill(ui, palette, accent_a, &lvl_items, |idx| {
+                        self.compress.level = CompressLevel::ALL[idx];
+                    });
+
+                    ui.separator();
+
+                    ui.label(
+                        RichText::new(s.opt_threads)
+                            .size(11.0)
+                            .strong()
+                            .color(palette.text_muted),
+                    );
+                    for &t in THREAD_CHOICES {
+                        let lbl_buf;
+                        let lbl = if t == 0 {
+                            s.threads_auto
+                        } else {
+                            lbl_buf = format!("{t}");
+                            lbl_buf.as_str()
+                        };
+                        if quiet_chip_button(
+                            ui,
+                            lbl,
+                            self.compress.threads_pref == t,
+                            accent_a,
+                            palette,
+                        ) {
+                            self.compress.threads_pref = t;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(14.0, 4.0);
+                    ui.checkbox(&mut self.compress.skip_incompressible, s.opt_skip_incomp);
+                    if is_mpch {
+                        ui.checkbox(&mut self.compress.align_4k, s.opt_align_4k);
+                    }
+                });
+            });
     }
 
     fn show_action_capsule(&mut self, ctx: &egui::Context, palette: &CleanroomPalette) {
@@ -3430,6 +3699,12 @@ impl FastArcApp {
         let mut compress_all = false;
         let mut close = false;
 
+        let popover_border = if self.theme == ThemeVariant::Dark {
+            Color32::from_rgb(0x3E, 0x45, 0x78)
+        } else {
+            Color32::from_rgb(0x9E, 0xA6, 0xCC)
+        };
+
         egui::Window::new("pocket_popover")
             .title_bar(false)
             .resizable(false)
@@ -3440,7 +3715,7 @@ impl FastArcApp {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(card_bg)
-                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .stroke(Stroke::new(1.25_f32, popover_border))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
@@ -3835,14 +4110,7 @@ impl FastArcApp {
             files_total: Some(paths.len() as u64),
             current_entry: String::new(),
         });
-        let opts = CompressOptions {
-            format: Some(preset.format()),
-            codec: Some(preset.codec()),
-            level: Some(preset.level()),
-            align_4k: preset.align_4k(),
-            skip_incompressible: true,
-            ..CompressOptions::default()
-        };
+        let opts = self.compress.build_options(preset, None);
         self.worker
             .compress(paths, output, opts, cancel, ctx.clone());
     }
@@ -4009,6 +4277,7 @@ impl eframe::App for FastArcApp {
             || self.is_hovering_drop
             || self.demo_mode
             || self.main_ad_started_at.is_some()
+            || self.metapy_quip.is_some()
             || self.metapy_phys.is_animating(state)
         {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -4314,19 +4583,25 @@ fn quiet_chip_button(
     palette: &CleanroomPalette,
 ) -> bool {
     let fill = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38)
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 48)
+    } else if palette.variant == ThemeVariant::Dark {
+        Color32::from_rgb(0x1E, 0x22, 0x42)
     } else {
-        palette.neutral_badge_bg
+        Color32::from_rgb(0xE8, 0xEC, 0xFA)
     };
     let fg = if active {
         palette.text_primary
+    } else if palette.variant == ThemeVariant::Dark {
+        Color32::from_rgb(0xC2, 0xC8, 0xE6)
     } else {
-        palette.text_muted
+        Color32::from_rgb(0x32, 0x37, 0x58)
     };
     let stroke = if active {
-        Stroke::new(1.0_f32, accent)
+        Stroke::new(1.25_f32, accent)
+    } else if palette.variant == ThemeVariant::Dark {
+        Stroke::new(1.0_f32, Color32::from_rgb(0x40, 0x47, 0x7A))
     } else {
-        Stroke::new(0.8_f32, palette.border)
+        Stroke::new(1.0_f32, Color32::from_rgb(0x9A, 0xA2, 0xC9))
     };
     let btn = egui::Button::new(RichText::new(label).size(11.5).color(fg))
         .fill(fill)

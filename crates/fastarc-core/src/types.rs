@@ -600,7 +600,7 @@ impl Default for CompressOptions {
             skip_incompressible: true,
             chunk_size: DEFAULT_CHUNK_SIZE,
             zstd_dict: None,
-            align_4k: true,
+            align_4k: false,
             seekable: false,
             encryption: None,
         }

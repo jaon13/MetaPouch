@@ -126,7 +126,7 @@ impl CleanroomPalette {
         surface_bg: Color32::from_rgb(0xFA, 0xF9, 0xFF),
         card_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         input_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        border: Color32::from_rgb(0xD5, 0xD8, 0xEE),
+        border: Color32::from_rgb(0xBD, 0xC3, 0xE0),
         grid_line: Color32::from_rgb(0xE0, 0xE2, 0xF2),
         header_bg: Color32::from_rgb(0xEC, 0xEE, 0xF9),
         header_border: Color32::from_rgb(0xC8, 0xCC, 0xE8),
@@ -135,7 +135,7 @@ impl CleanroomPalette {
         row_hover: Color32::from_rgb(0xE4, 0xE7, 0xF8),
         row_selected: Color32::from_rgb(0xE0, 0xE4, 0xFF),
         text_primary: Color32::from_rgb(0x13, 0x14, 0x2B),
-        text_muted: Color32::from_rgb(0x55, 0x5A, 0x80),
+        text_muted: Color32::from_rgb(0x43, 0x48, 0x6B),
         header_text: Color32::from_rgb(0x28, 0x2C, 0x52),
         accent: Color32::from_rgb(0x63, 0x66, 0xF1),
         accent_secondary: Color32::from_rgb(0x0E, 0xA5, 0xE9),
@@ -149,7 +149,7 @@ impl CleanroomPalette {
         warning_bg: Color32::from_rgb(0xFE, 0xF3, 0xC7),
         danger: Color32::from_rgb(0xE1, 0x1D, 0x48),
         danger_bg: Color32::from_rgb(0xFF, 0xE4, 0xE6),
-        neutral_badge_bg: Color32::from_rgb(0xE6, 0xE8, 0xF4),
+        neutral_badge_bg: Color32::from_rgb(0xE2, 0xE5, 0xF5),
         scroll_track: Color32::from_rgb(0xEB, 0xED, 0xF7),
         scroll_thumb: Color32::from_rgb(0xA3, 0xA9, 0xCC),
         overlay_backdrop: Color32::from_rgba_premultiplied(0x0C, 0x0D, 0x22, 0x8C),
@@ -277,11 +277,14 @@ pub fn apply_cleanroom_visuals(ctx: &egui::Context, variant: ThemeVariant) {
 
     visuals.panel_fill = p.surface_bg;
     visuals.window_fill = p.card_bg;
-    visuals.extreme_bg_color = p.input_bg;
+    visuals.extreme_bg_color = match variant {
+        ThemeVariant::Dark => p.input_bg,
+        ThemeVariant::Light => Color32::from_rgb(0xF5, 0xF6, 0xFC),
+    };
     visuals.faint_bg_color = p.row_stripe;
     visuals.override_text_color = Some(p.text_primary);
     visuals.selection.bg_fill = p.row_selected;
-    visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.selection.stroke = Stroke::new(1.2_f32, p.accent);
     visuals.window_stroke = Stroke::new(1.0_f32, p.border);
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.menu_corner_radius = CornerRadius::same(8);
@@ -291,22 +294,37 @@ pub fn apply_cleanroom_visuals(ctx: &egui::Context, variant: ThemeVariant) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.inactive.bg_fill = p.card_bg;
+    let (inactive_bg, inactive_border, hovered_bg, active_bg) = match variant {
+        ThemeVariant::Dark => (
+            Color32::from_rgb(0x23, 0x27, 0x4A),
+            Color32::from_rgb(0x54, 0x5C, 0x96),
+            Color32::from_rgb(0x2D, 0x32, 0x60),
+            Color32::from_rgb(0x37, 0x3E, 0x76),
+        ),
+        ThemeVariant::Light => (
+            Color32::from_rgb(0xE2, 0xE6, 0xF6),
+            Color32::from_rgb(0x7B, 0x83, 0xAD),
+            Color32::from_rgb(0xD4, 0xDB, 0xF5),
+            Color32::from_rgb(0xC2, 0xCC, 0xF0),
+        ),
+    };
+
+    visuals.widgets.inactive.bg_fill = inactive_bg;
     visuals.widgets.inactive.weak_bg_fill = p.neutral_badge_bg;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.25_f32, inactive_border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.6_f32, p.text_primary);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.hovered.bg_fill = p.row_hover;
-    visuals.widgets.hovered.weak_bg_fill = p.row_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, p.accent);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.hovered.bg_fill = hovered_bg;
+    visuals.widgets.hovered.weak_bg_fill = hovered_bg;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.4_f32, p.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.8_f32, p.text_primary);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.active.bg_fill = p.row_selected;
-    visuals.widgets.active.weak_bg_fill = p.row_selected;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, p.accent_secondary);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.active.bg_fill = active_bg;
+    visuals.widgets.active.weak_bg_fill = active_bg;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.4_f32, p.accent_secondary);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.8_f32, p.text_primary);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
     let mut style = (*ctx.style()).clone();

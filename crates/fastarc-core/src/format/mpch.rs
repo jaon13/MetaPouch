@@ -230,6 +230,7 @@ pub fn compress_mpch(
     let items = collect_inputs(inputs)?;
     let requested_codec = opts.codec.unwrap_or(CodecId::Zstd);
     let chunk_size = opts.resolved_chunk_size();
+    let solid_threshold = (chunk_size as u64 / 2).max(SOLID_FILE_THRESHOLD);
     let align_4k = opts.align_4k;
     let mut flags = if align_4k { FLAG_ALIGN_4K } else { 0 };
     if requested_codec == CodecId::Lz4 {
@@ -309,7 +310,7 @@ pub fn compress_mpch(
             continue;
         }
 
-        if item.size >= SOLID_FILE_THRESHOLD {
+        if item.size >= solid_threshold {
             flush_solid(&mut current_solid, &mut current_solid_idx, &mut batch);
             if batch.len() >= batch_limit {
                 flush_compress_batch(
@@ -410,7 +411,7 @@ pub fn compress_mpch(
             && file_len >= SMALL_INCOMPRESSIBLE_THRESHOLD
             && is_likely_incompressible(&item.abs_path, &data);
 
-        if file_len < SOLID_FILE_THRESHOLD && !skip_small {
+        if file_len < solid_threshold && !skip_small {
             // Solid-packed tiny files skip per-file hashing on the main thread;
             // the enclosing block's BLAKE3 digest protects all bundled slices.
             if current_solid_idx.is_some() && current_solid.len() + data.len() > chunk_size {
@@ -486,7 +487,7 @@ pub fn compress_mpch(
                 )?;
             }
         } else {
-            // Defensive fallback if a file grew past SOLID_FILE_THRESHOLD after collect_inputs.
+            // Defensive fallback if a file grew past solid_threshold after collect_inputs.
             flush_solid(&mut current_solid, &mut current_solid_idx, &mut batch);
             let file_skip =
                 opts.skip_incompressible && is_likely_incompressible(&item.abs_path, &data);

@@ -116,6 +116,29 @@ impl MetapyPhysics {
         self.happy_until_s = self.happy_until_s.max(self.time_s + 0.45);
     }
 
+    /// Gently wobble and show happy eyes while the user pets (drags across) Metapy.
+    pub fn pet(&mut self, dx: f32, dy: f32, mood: JellyMood) {
+        let nx = dx.clamp(-24.0, 24.0) * 0.065;
+        let ny = dy.clamp(-24.0, 24.0) * 0.045;
+        self.vox = (self.vox + nx).clamp(-4.2, 4.2);
+        self.voy = (self.voy - ny).clamp(-2.2, 2.2);
+        self.vx = (self.vx + nx.abs() * 0.45).clamp(-5.0, 5.0);
+        self.vy = (self.vy - nx.abs() * 0.35).clamp(-5.0, 5.0);
+        self.happy_until_s = self.happy_until_s.max(self.time_s + 1.2);
+        if self.droplets.len() < 12 && (dx.abs() + dy.abs()) > 3.5 {
+            self.spawn_droplets(1, true, mood);
+        }
+    }
+
+    /// Energetic celebratory jump and droplet burst (e.g., on double-click mood switch).
+    pub fn celebrate_jump(&mut self, mood: JellyMood) {
+        self.voy = (self.voy + 2.35).clamp(-3.0, 3.8);
+        self.vy = (self.vy + 3.4).clamp(-6.0, 6.0);
+        self.vx = (self.vx - 2.6).clamp(-6.0, 6.0);
+        self.happy_until_s = self.happy_until_s.max(self.time_s + 1.8);
+        self.spawn_droplets(10, true, mood);
+    }
+
     /// Trigger a horizontal head-shake recoil and brief rosy tint for a wrong password.
     pub fn trigger_wrong_password(&mut self) {
         self.vox = 5.4;
@@ -805,7 +828,9 @@ pub fn show_metapy_widget(
     gl_renderer: Option<&Arc<Mutex<MetapyGlRenderer>>>,
     dark_mode: bool,
 ) -> egui::Response {
-    let response = ui.allocate_rect(rect, Sense::click());
+    let response = ui
+        .allocate_rect(rect, Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() {
         phys.poke();
         phys.spawn_droplets(4, true, mood);
@@ -878,7 +903,9 @@ pub fn show_metapy_overlay_widget(
     gl_renderer: Option<&Arc<Mutex<MetapyGlRenderer>>>,
     dark_mode: bool,
 ) -> egui::Response {
-    let response = ui.allocate_rect(rect, Sense::click());
+    let response = ui
+        .allocate_rect(rect, Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() {
         phys.poke();
         phys.spawn_droplets(4, true, mood);
@@ -1397,6 +1424,92 @@ pub struct MetapyAdProps<'a> {
 }
 
 /// Render Metapy's floating frosted speech bubble above its head and a waving wooden-stick
+/// Render a minimal frosted speech bubble above Metapy for playful interaction quips
+/// (no close button, countdown bar, or signboard).
+pub fn paint_metapy_speech_bubble(
+    ui: &Ui,
+    metapy_rect: Rect,
+    mood: JellyMood,
+    phys: &MetapyPhysics,
+    text: &str,
+    dark_mode: bool,
+) {
+    let unit = metapy_rect.width().min(metapy_rect.height()) / 2.64;
+    let body_cx = metapy_rect.center().x + phys.ox * unit;
+    let body_cy = metapy_rect.center().y - phys.oy * unit;
+    let (accent_a, _accent_b, _ring) = mood_accent(mood);
+    let container = ui.max_rect();
+
+    let bob = (phys.time_s * 3.0).sin() * 2.0;
+    let text_color = if dark_mode {
+        Color32::from_rgb(0xF8, 0xFA, 0xFC)
+    } else {
+        Color32::from_rgb(0x1E, 0x1B, 0x2E)
+    };
+    let wrap_w = (container.width() - 48.0).clamp(130.0, 260.0);
+    let painter = ui.painter();
+    let galley = painter.layout(
+        text.to_owned(),
+        FontId::proportional(12.2),
+        text_color,
+        wrap_w,
+    );
+    let bw = (galley.size().x + 28.0).clamp(84.0, (container.width() - 12.0).max(120.0));
+    let bh = (galley.size().y + 16.0).max(32.0);
+    let bubble_bottom = body_cy - unit * 1.12 + bob;
+    let bubble_top = bubble_bottom - bh;
+    let min_cx = container.left() + 6.0 + bw * 0.5;
+    let max_cx = container.right() - 6.0 - bw * 0.5;
+    let bubble_cx = if min_cx <= max_cx {
+        body_cx.clamp(min_cx, max_cx)
+    } else {
+        container.center().x
+    };
+    let bubble_rect = Rect::from_min_max(
+        Pos2::new(bubble_cx - bw * 0.5, bubble_top),
+        Pos2::new(bubble_cx + bw * 0.5, bubble_bottom),
+    );
+
+    let bubble_bg = if dark_mode {
+        Color32::from_rgba_unmultiplied(0x16, 0x18, 0x2E, 238)
+    } else {
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 246)
+    };
+    let bubble_border =
+        Color32::from_rgba_unmultiplied(accent_a.r(), accent_a.g(), accent_a.b(), 165);
+    let cr = CornerRadius::same(15);
+    painter.rect_filled(
+        bubble_rect.translate(Vec2::new(0.0, 3.0)),
+        cr,
+        Color32::from_rgba_unmultiplied(0x0A, 0x06, 0x14, if dark_mode { 84 } else { 28 }),
+    );
+    painter.rect_filled(bubble_rect, cr, bubble_bg);
+    painter.rect_stroke(
+        bubble_rect,
+        cr,
+        Stroke::new(1.2_f32, bubble_border),
+        egui::StrokeKind::Inside,
+    );
+
+    let tail_x = body_cx.clamp(bubble_rect.left() + 14.0, bubble_rect.right() - 14.0);
+    let tail_l = Pos2::new(tail_x - 6.0, bubble_bottom - 1.2);
+    let tail_r = Pos2::new(tail_x + 6.0, bubble_bottom - 1.2);
+    let tail_tip = Pos2::new(tail_x, bubble_bottom + 7.5);
+    painter.add(Shape::convex_polygon(
+        vec![tail_l, tail_r, tail_tip],
+        bubble_bg,
+        Stroke::NONE,
+    ));
+    painter.line_segment([tail_l, tail_tip], Stroke::new(1.2_f32, bubble_border));
+    painter.line_segment([tail_r, tail_tip], Stroke::new(1.2_f32, bubble_border));
+
+    let text_pos = Pos2::new(
+        bubble_rect.center().x - galley.size().x * 0.5,
+        bubble_rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, text_color);
+}
+
 /// signboard gripped by a squishy jelly paw on its right side.
 ///
 /// Uses the parent `ui.painter()` so props float freely outside `metapy_rect`.
@@ -1880,5 +1993,30 @@ mod tests {
         assert!(phys.is_animating(MetapyVisualState::Idle));
         phys.set_speaking(false);
         assert!(!phys.is_speaking());
+    }
+
+    #[test]
+    fn pet_and_celebrate_jump_stay_bounded() {
+        let mut phys = MetapyPhysics::new(JellyMood::Peach);
+        for _ in 0..10 {
+            phys.pet(18.0, -12.0, JellyMood::Peach);
+            phys.step(
+                0.016,
+                MetapyVisualState::Hover,
+                JellyMood::Peach,
+                (0.0, 0.0),
+            );
+        }
+        assert!(phys.is_happy());
+        assert!(phys.sx() >= 0.74 && phys.sx() <= 1.32);
+        assert!(phys.sy() >= 0.72 && phys.sy() <= 1.34);
+        assert!(phys.ox().abs() <= 0.32);
+
+        phys.celebrate_jump(JellyMood::Aurora);
+        assert!(phys.is_happy());
+        assert!(phys.droplet_count() >= 10);
+        phys.step(0.02, MetapyVisualState::Idle, JellyMood::Aurora, (0.0, 0.0));
+        assert!(phys.sx() >= 0.74 && phys.sx() <= 1.32);
+        assert!(phys.sy() >= 0.72 && phys.sy() <= 1.34);
     }
 }

@@ -2247,3 +2247,93 @@ fn roundtrip_cab_multifolder_and_skip() {
         );
     }
 }
+
+#[test]
+fn mpch_zstd_lv9_beats_zip_deflate_lv6_on_mixed_corpus() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("corpus");
+    fs::create_dir_all(src.join("nested")).expect("create corpus dir");
+
+    for i in 0..16 {
+        let json = format!(
+            "{{\"id\":{i},\"module\":\"fastarc_core\",\"kind\":\"telemetry\",\"payload\":\"{}\"}}\n",
+            "alpha_beta_gamma_delta_".repeat(12)
+        )
+        .repeat(80);
+        fs::write(src.join(format!("nested/rec_{i:02}.json")), json).expect("write json");
+    }
+    let log = (0..1800)
+        .map(|i| {
+            format!(
+                "2026-12-28T01:02:03Z INFO worker={} event=compress bytes={} status=ok\n",
+                i % 8,
+                1024 + (i * 13) % 4096
+            )
+        })
+        .collect::<String>();
+    fs::write(src.join("service.log"), &log).expect("write log");
+    let md = "# Meta-Pouch Notes\nSolid Zstd compression across similar source and log files.\n"
+        .repeat(400);
+    fs::write(src.join("README.md"), &md).expect("write md");
+
+    let mpch_out = tmp.path().join("corpus.mpch");
+    let zip_out = tmp.path().join("corpus.zip");
+
+    let mpch_opts = CompressOptions {
+        format: Some(FormatId::Mpch),
+        codec: Some(CodecId::Zstd),
+        level: Some(9),
+        chunk_size: 4 * 1024 * 1024,
+        align_4k: false,
+        ..CompressOptions::default()
+    };
+    let zip_opts = CompressOptions {
+        format: Some(FormatId::Zip),
+        codec: Some(CodecId::Deflate),
+        level: Some(6),
+        ..CompressOptions::default()
+    };
+
+    assert!(!CompressOptions::default().align_4k);
+    FastArcEngine::compress(
+        std::slice::from_ref(&src),
+        &mpch_out,
+        &mpch_opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("mpch compress");
+    FastArcEngine::compress(
+        std::slice::from_ref(&src),
+        &zip_out,
+        &zip_opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("zip compress");
+
+    let mpch_size = fs::metadata(&mpch_out).expect("mpch stat").len();
+    let zip_size = fs::metadata(&zip_out).expect("zip stat").len();
+    assert!(
+        mpch_size < zip_size,
+        "expected .mpch ({mpch_size} B) < .zip ({zip_size} B)"
+    );
+
+    let extracted = tmp.path().join("out_mpch");
+    FastArcEngine::extract(
+        &mpch_out,
+        &extracted,
+        &ExtractOptions::default(),
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .expect("mpch extract");
+    assert_file_bytes_and_hashes_match(
+        &src.join("service.log"),
+        &extracted.join("corpus/service.log"),
+    );
+    assert_file_bytes_and_hashes_match(
+        &src.join("nested/rec_07.json"),
+        &extracted.join("corpus/nested/rec_07.json"),
+    );
+}

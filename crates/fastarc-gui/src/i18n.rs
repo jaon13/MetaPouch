@@ -315,6 +315,23 @@ pub struct Strings {
     pub qj_cmd_train_dict: &'static str,
     pub qj_cmd_toggle_theme: &'static str,
 
+    // Compress settings bar
+    pub compress_level_label: &'static str,
+    pub lvl_store: &'static str,
+    pub lvl_fast: &'static str,
+    pub lvl_normal: &'static str,
+    pub lvl_max: &'static str,
+    pub opt_align_4k: &'static str,
+    pub opt_skip_incomp: &'static str,
+    pub opt_threads: &'static str,
+    pub threads_auto: &'static str,
+
+    // Interactive Metapy quips
+    pub quip_pokes: [&'static str; 5],
+    pub quip_pet: &'static str,
+    pub quip_mood_jump: &'static str,
+    pub quip_drop_ready: &'static str,
+
     // Metapy ad props (built-in offline fallback)
     pub ad_close_tooltip: &'static str,
     pub ad_panel_tooltip: &'static str,
@@ -530,6 +547,27 @@ const KO: Strings = Strings {
     qj_cmd_train_dict: "Zstd 사전 학습 (Train Dictionary)",
     qj_cmd_toggle_theme: "다크/라이트 전환 (Toggle Theme)",
 
+    compress_level_label: "압축 강도",
+    lvl_store: "저장",
+    lvl_fast: "빠름",
+    lvl_normal: "표준",
+    lvl_max: "최대",
+    opt_align_4k: "4KB 정렬 (.mpch)",
+    opt_skip_incomp: "비압축 스킵",
+    opt_threads: "스레드",
+    threads_auto: "자동",
+
+    quip_pokes: [
+        "말랑~!",
+        "어, 간지러워!",
+        "포켓 챙길까요?",
+        "또 찔렀네?",
+        "콩콩! 기분 좋다~",
+    ],
+    quip_pet: "쓰담쓰담 기분 좋아요~",
+    quip_mood_jump: "변신 완료! 어때요?",
+    quip_drop_ready: "여기에 쏙 넣어주세요!",
+
     ad_close_tooltip: "말풍선 · 판넬 숨기기",
     ad_panel_tooltip: "클릭하면 광고 · 제휴 문의 링크를 열고 복사해요",
     ad_stages: [
@@ -741,6 +779,27 @@ const EN: Strings = Strings {
     qj_cmd_verify: "Test Integrity",
     qj_cmd_train_dict: "Train Zstd Dictionary",
     qj_cmd_toggle_theme: "Toggle Theme",
+
+    compress_level_label: "Level",
+    lvl_store: "Store",
+    lvl_fast: "Fast",
+    lvl_normal: "Normal",
+    lvl_max: "Max",
+    opt_align_4k: "4KB align (.mpch)",
+    opt_skip_incomp: "Skip incomp.",
+    opt_threads: "Threads",
+    threads_auto: "Auto",
+
+    quip_pokes: [
+        "Squish~!",
+        "Hey, that tickles!",
+        "Need a pocket?",
+        "Poke me again?",
+        "Boing! Feels nice~",
+    ],
+    quip_pet: "Aww, nice pets~",
+    quip_mood_jump: "New look! Like it?",
+    quip_drop_ready: "Drop it right here!",
 
     ad_close_tooltip: "Hide bubble & signboard",
     ad_panel_tooltip: "Click to open & copy sponsor inquiry link",
@@ -958,6 +1017,27 @@ const ZH: Strings = Strings {
     qj_cmd_train_dict: "训练 Zstd 字典",
     qj_cmd_toggle_theme: "切换深浅主题",
 
+    compress_level_label: "压缩级别",
+    lvl_store: "仅存储",
+    lvl_fast: "快速",
+    lvl_normal: "标准",
+    lvl_max: "最大",
+    opt_align_4k: "4KB 对齐 (.mpch)",
+    opt_skip_incomp: "跳过不可压缩",
+    opt_threads: "线程",
+    threads_auto: "自动",
+
+    quip_pokes: [
+        "软乎乎~!",
+        "哎呀，好痒!",
+        "要放进口袋吗?",
+        "又戳我啦?",
+        "蹦蹦! 真开心~",
+    ],
+    quip_pet: "摸头好舒服呀~",
+    quip_mood_jump: "换装完成! 好看吗?",
+    quip_drop_ready: "拖到这里交给我吧!",
+
     ad_close_tooltip: "隐藏气泡与展板",
     ad_panel_tooltip: "点击打开并复制合作咨询链接",
     ad_stages: [
@@ -1165,6 +1245,27 @@ const JA: Strings = Strings {
     qj_cmd_verify: "整合性検証",
     qj_cmd_train_dict: "Zstd 辞書学習",
     qj_cmd_toggle_theme: "テーマ切替",
+
+    compress_level_label: "圧縮レベル",
+    lvl_store: "無圧縮",
+    lvl_fast: "高速",
+    lvl_normal: "標準",
+    lvl_max: "最大",
+    opt_align_4k: "4KB 整列 (.mpch)",
+    opt_skip_incomp: "非圧縮スキップ",
+    opt_threads: "スレッド",
+    threads_auto: "自動",
+
+    quip_pokes: [
+        "ぷにっ〜!",
+        "くすぐったいよ!",
+        "ポケット使う?",
+        "またつついた?",
+        "ぴょん! ごきげん〜",
+    ],
+    quip_pet: "なでなで気持ちいい〜",
+    quip_mood_jump: "変身完了! どう?",
+    quip_drop_ready: "ここにドロップしてね!",
 
     ad_close_tooltip: "吹き出し・パネルを隠す",
     ad_panel_tooltip: "クリックしてお問い合わせリンクを開きコピー",
@@ -1377,6 +1478,27 @@ const ES: Strings = Strings {
     qj_cmd_verify: "Verificar integridad",
     qj_cmd_train_dict: "Entrenar dicc. Zstd",
     qj_cmd_toggle_theme: "Cambiar tema",
+
+    compress_level_label: "Nivel",
+    lvl_store: "Guardar",
+    lvl_fast: "Rápido",
+    lvl_normal: "Normal",
+    lvl_max: "Máx.",
+    opt_align_4k: "Alinear 4KB (.mpch)",
+    opt_skip_incomp: "Saltar no compr.",
+    opt_threads: "Hilos",
+    threads_auto: "Auto",
+
+    quip_pokes: [
+        "¡Blandito~!",
+        "¡Oye, qué cosquillas!",
+        "¿Usamos el bolsillo?",
+        "¿Otra vez me tocas?",
+        "¡Boing! Qué gusto~",
+    ],
+    quip_pet: "¡Qué mimos tan ricos~!",
+    quip_mood_jump: "¡Nuevo look! ¿Te gusta?",
+    quip_drop_ready: "¡Suéltalo aquí mismo!",
 
     ad_close_tooltip: "Ocultar globo y cartel",
     ad_panel_tooltip: "Clic para abrir y copiar enlace de contacto",
@@ -1787,6 +1909,48 @@ pub const fn fmt_password_strength(lang: UiLanguage, level: u8) -> &'static str 
         2 => s.pw_fair,
         3 => s.pw_strong,
         _ => s.pw_very_strong,
+    }
+}
+
+#[must_use]
+pub fn fmt_quip_compress_done(lang: UiLanguage, saved_pct: f64) -> String {
+    let pct = saved_pct.clamp(0.0, 99.9);
+    match lang {
+        UiLanguage::Ko => {
+            if pct >= 1.0 {
+                format!("휴~ {pct:.0}%나 줄였어요!")
+            } else {
+                "깔끔하게 담았어요!".to_owned()
+            }
+        }
+        UiLanguage::En => {
+            if pct >= 1.0 {
+                format!("Phew! Saved {pct:.0}%!")
+            } else {
+                "All packed neatly!".to_owned()
+            }
+        }
+        UiLanguage::Zh => {
+            if pct >= 1.0 {
+                format!("呼~ 节省了 {pct:.0}%!")
+            } else {
+                "已经打包好啦!".to_owned()
+            }
+        }
+        UiLanguage::Ja => {
+            if pct >= 1.0 {
+                format!("ふぅ〜 {pct:.0}% 節約したよ!")
+            } else {
+                "きれいにまとめたよ!".to_owned()
+            }
+        }
+        UiLanguage::Es => {
+            if pct >= 1.0 {
+                format!("¡Uf! ¡Ahorré {pct:.0}%!")
+            } else {
+                "¡Todo bien empacado!".to_owned()
+            }
+        }
     }
 }
 
