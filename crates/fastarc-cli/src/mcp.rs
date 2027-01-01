@@ -446,6 +446,7 @@ fn call_extract(args: &Value) -> Value {
         overwrite: true,
         filter_entries,
         verify_checksums: true,
+        smart_extract: false,
         credentials: build_credentials(args),
     };
     let cancel = CancelToken::new();

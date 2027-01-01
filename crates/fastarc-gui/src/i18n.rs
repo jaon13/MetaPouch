@@ -172,6 +172,7 @@ pub struct Strings {
     pub tab_verify: &'static str,
     pub tab_extract: &'static str,
     pub tab_compress: &'static str,
+    pub tab_diff: &'static str,
 
     // Modules popover
     pub modules_title: &'static str,
@@ -188,6 +189,19 @@ pub struct Strings {
     pub opt_dup_check: &'static str,
     pub opt_pocket: &'static str,
     pub opt_clean_compress: &'static str,
+    pub opt_respect_gitignore: &'static str,
+    pub custom_excludes_label: &'static str,
+    pub custom_excludes_hint: &'static str,
+    pub exclude_profile_label: &'static str,
+    pub exclude_profile_photo: &'static str,
+    pub opt_smart_extract: &'static str,
+    pub opt_trash_after_extract: &'static str,
+    pub clean_preset_label: &'static str,
+    pub clean_none: &'static str,
+    pub clean_os_junk: &'static str,
+    pub clean_dev_clean: &'static str,
+    pub clean_os_short: &'static str,
+    pub clean_dev_short: &'static str,
     pub opt_img_tools: &'static str,
     pub opt_mcp_ai: &'static str,
     pub opt_online_feed: &'static str,
@@ -343,6 +357,8 @@ pub struct Strings {
     pub ov_extract_here: &'static str,
     pub ov_preview: &'static str,
     pub ov_verify: &'static str,
+    pub ov_archive_diff: &'static str,
+    pub ov_image_diet: &'static str,
     pub quick_compress_section: &'static str,
     pub ov_quick_compress: &'static str,
     pub ov_compress_options: &'static str,
@@ -366,6 +382,46 @@ pub struct Strings {
     pub ov_delete: &'static str,
     pub ov_prev: &'static str,
     pub ov_more: &'static str,
+    pub diff_title: &'static str,
+    pub diff_open_pair: &'static str,
+    pub diff_back: &'static str,
+    pub diff_added: &'static str,
+    pub diff_removed: &'static str,
+    pub diff_modified: &'static str,
+    pub diff_unchanged: &'static str,
+    pub diff_empty: &'static str,
+    pub diff_loading: &'static str,
+    pub diff_extract_changed: &'static str,
+    pub diff_text_hint: &'static str,
+    pub diff_text_loading: &'static str,
+    pub diff_text_binary: &'static str,
+    pub diff_text_empty: &'static str,
+    pub diff_text_truncated: &'static str,
+    pub diff_patch_btn: &'static str,
+    pub diff_search_hint: &'static str,
+    pub diff_hunk_prev_tip: &'static str,
+    pub diff_hunk_next_tip: &'static str,
+    pub diff_copy_btn: &'static str,
+    pub diff_copy_toast: &'static str,
+    pub job_patch_export: &'static str,
+    pub headline_patch_export: &'static str,
+    pub headline_diffing: &'static str,
+    pub img_diet_title: &'static str,
+    pub loupe_compare_btn: &'static str,
+    pub loupe_title: &'static str,
+    pub loupe_before: &'static str,
+    pub loupe_after: &'static str,
+    pub loupe_loading: &'static str,
+    pub loupe_quality: &'static str,
+    pub loupe_close: &'static str,
+    pub img_fmt_auto: &'static str,
+    pub img_dim_orig: &'static str,
+    pub img_strip_exif: &'static str,
+    pub img_keep_original: &'static str,
+    pub img_start: &'static str,
+    pub img_overwrite: &'static str,
+    pub headline_img_diet: &'static str,
+    pub job_img_diet: &'static str,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub tray_tooltip: &'static str,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -417,6 +473,7 @@ const KO: Strings = Strings {
     tab_verify: "검사",
     tab_extract: "해제",
     tab_compress: "압축",
+    tab_diff: "비교",
 
     modules_title: "모듈 설정",
     opt_assistant: "매타피 도우미 반응",
@@ -432,6 +489,19 @@ const KO: Strings = Strings {
     opt_dup_check: "BLAKE3 중복 파일 검사",
     opt_pocket: "매타피 포켓 빠른 보관",
     opt_clean_compress: "깔끔 압축 (OS 찌꺼기 제외)",
+    opt_respect_gitignore: ".gitignore 적용",
+    custom_excludes_label: "제외 패턴",
+    custom_excludes_hint: "*.log, secret/**",
+    exclude_profile_label: "프로필",
+    exclude_profile_photo: "사진",
+    opt_smart_extract: "스마트 풀기 (단일 루트 자동 감지)",
+    opt_trash_after_extract: "해제 후 원본 휴지통 이동",
+    clean_preset_label: "클린 제외",
+    clean_none: "없음",
+    clean_os_junk: "OS 찌꺼기",
+    clean_dev_clean: "개발자 클린",
+    clean_os_short: "OS",
+    clean_dev_short: "개발",
     opt_img_tools: "이미지 최적화 도구",
     opt_mcp_ai: "MCP / 외부 AI 연동 (기본 OFF)",
     opt_online_feed: "업데이트 · 스폰서 자동 갱신",
@@ -441,8 +511,8 @@ const KO: Strings = Strings {
     btn_checking_update: "확인 중...",
     update_up_to_date: "최신 버전을 사용 중이에요.",
     update_check_failed: "업데이트 서버에 연결할 수 없어요. 오프라인 모드로 유지합니다.",
-    btn_sponsor_inquiry: "광고 · 스폰서 · Pro 옵션 문의",
-    sponsor_link_copied: "스폰서 · Pro 옵션 문의 링크를 복사했어요.",
+    btn_sponsor_inquiry: "광고 · 스폰서 문의",
+    sponsor_link_copied: "광고 · 스폰서 문의 링크를 복사했어요.",
     btn_quit_app: "Meta-Pouch 완전 종료",
 
     headline_loading_archive: "아카이브를 불러오는 중...",
@@ -583,9 +653,9 @@ const KO: Strings = Strings {
         ),
         ("추적 없는 100% 클린 자리예요!", "제휴 환영", "CLEAN SLOT"),
         (
-            "전 기업 무료! 스폰서·Pro 문의 환영!",
-            "스폰서·Pro",
-            "SPONSOR · PRO",
+            "전 기업 무료! 스폰서·제휴 문의 환영!",
+            "스폰서 문의",
+            "AD · SPONSOR",
         ),
     ],
     idle_ad: (
@@ -598,6 +668,8 @@ const KO: Strings = Strings {
     ov_extract_here: "여기에 풀기",
     ov_preview: "미리보기",
     ov_verify: "파일 무결성 검사",
+    ov_archive_diff: "압축 비교",
+    ov_image_diet: "이미지 다이어트",
     quick_compress_section: "빠른 압축 기본 설정",
     ov_quick_compress: "빠른 압축",
     ov_compress_options: "압축 옵션",
@@ -621,6 +693,46 @@ const KO: Strings = Strings {
     ov_delete: "휴지통으로 삭제",
     ov_prev: "이전",
     ov_more: "더보기",
+    diff_title: "압축 비교",
+    diff_open_pair: "다른 두 파일 비교",
+    diff_back: "돌아가기",
+    diff_added: "추가",
+    diff_removed: "삭제",
+    diff_modified: "변경",
+    diff_unchanged: "동일",
+    diff_empty: "조건에 맞는 항목이 없어요.",
+    diff_loading: "두 아카이브를 비교하는 중...",
+    diff_extract_changed: "변경·추가만 풀기",
+    diff_text_hint: "항목을 클릭하면 텍스트 줄 비교를 바로 확인해요.",
+    diff_text_loading: "줄 비교를 불러오는 중...",
+    diff_text_binary: "바이너리 파일이라 줄 비교를 생략했어요.",
+    diff_text_empty: "변경된 줄이 없어요 (내용 동일).",
+    diff_text_truncated: "일부만 표시됨",
+    diff_patch_btn: "패치 .mpch",
+    diff_search_hint: "경로 검색... (/)",
+    diff_hunk_prev_tip: "이전 변경 블록",
+    diff_hunk_next_tip: "다음 변경 블록",
+    diff_copy_btn: "복사",
+    diff_copy_toast: "Unified diff를 클립보드에 복사했어요.",
+    job_patch_export: "패치 생성",
+    headline_patch_export: "델타 패치(.mpch) 생성 중...",
+    headline_diffing: "아카이브 비교 중...",
+    img_diet_title: "이미지 다이어트",
+    loupe_compare_btn: "전/후 비교",
+    loupe_title: "전/후 비교 루페",
+    loupe_before: "원본",
+    loupe_after: "최적화",
+    loupe_loading: "미리보기 생성 중...",
+    loupe_quality: "화질",
+    loupe_close: "닫기",
+    img_fmt_auto: "자동",
+    img_dim_orig: "원본",
+    img_strip_exif: "EXIF 제거",
+    img_keep_original: "커지면 유지",
+    img_start: "다이어트 시작",
+    img_overwrite: "원본 교체",
+    headline_img_diet: "이미지 다이어트 중...",
+    job_img_diet: "이미지 다이어트",
     tray_tooltip: "Meta-Pouch — 매타피 어시스턴트 (우클릭: 메뉴/종료)",
     tray_open: "메인 창 열기",
     tray_toggle: "어시스턴트 ON/OFF",
@@ -655,6 +767,7 @@ const EN: Strings = Strings {
     tab_verify: "Verify",
     tab_extract: "Extract",
     tab_compress: "Compress",
+    tab_diff: "Diff",
 
     modules_title: "Modules & Settings",
     opt_assistant: "Metapy Explorer assistant",
@@ -670,6 +783,19 @@ const EN: Strings = Strings {
     opt_dup_check: "BLAKE3 duplicate check",
     opt_pocket: "Metapy Pocket quick stash",
     opt_clean_compress: "Clean compress (skip OS junk)",
+    opt_respect_gitignore: "Respect .gitignore",
+    custom_excludes_label: "Exclude globs",
+    custom_excludes_hint: "*.log, secret/**",
+    exclude_profile_label: "Profiles",
+    exclude_profile_photo: "Photo",
+    opt_smart_extract: "Smart extract (auto root folder)",
+    opt_trash_after_extract: "Move archive to Recycle Bin after extract",
+    clean_preset_label: "Clean filter",
+    clean_none: "None",
+    clean_os_junk: "OS Junk",
+    clean_dev_clean: "Dev Clean",
+    clean_os_short: "OS",
+    clean_dev_short: "Dev",
     opt_img_tools: "Image optimizer tools",
     opt_mcp_ai: "MCP / AI bridge (default OFF)",
     opt_online_feed: "Auto-check updates & sponsor slot",
@@ -679,8 +805,8 @@ const EN: Strings = Strings {
     btn_checking_update: "Checking...",
     update_up_to_date: "You're on the latest version.",
     update_check_failed: "Could not reach update feed; staying offline.",
-    btn_sponsor_inquiry: "Sponsor · Ad-Free Pro Inquiry",
-    sponsor_link_copied: "Copied sponsor & optional Pro inquiry link.",
+    btn_sponsor_inquiry: "Sponsor & Ad Inquiry",
+    sponsor_link_copied: "Copied sponsor inquiry link.",
     btn_quit_app: "Quit Meta-Pouch",
 
     headline_loading_archive: "Loading archive...",
@@ -825,13 +951,13 @@ const EN: Strings = Strings {
             "CLEAN SLOT",
         ),
         (
-            "Free for all! Sponsors & Pro welcome!",
+            "Free for all! Sponsors & partners welcome!",
             "Sponsor",
-            "SPONSOR · PRO",
+            "AD · SPONSOR",
         ),
     ],
     idle_ad: (
-        "Free for all! Sponsors & Pro welcome!",
+        "Free for all! Sponsor inquiries welcome!",
         "Sponsor",
         "AD · SLOT",
     ),
@@ -840,6 +966,8 @@ const EN: Strings = Strings {
     ov_extract_here: "Extract here",
     ov_preview: "Preview",
     ov_verify: "Verify integrity",
+    ov_archive_diff: "Compare Archives",
+    ov_image_diet: "Image Diet",
     quick_compress_section: "Quick Compress Default",
     ov_quick_compress: "Quick Compress",
     ov_compress_options: "Compress Options",
@@ -863,6 +991,46 @@ const EN: Strings = Strings {
     ov_delete: "Move to Recycle Bin",
     ov_prev: "Prev",
     ov_more: "More",
+    diff_title: "Archive Diff",
+    diff_open_pair: "Compare pair...",
+    diff_back: "Back",
+    diff_added: "Added",
+    diff_removed: "Removed",
+    diff_modified: "Modified",
+    diff_unchanged: "Same",
+    diff_empty: "No matching entries.",
+    diff_loading: "Comparing two archives...",
+    diff_extract_changed: "Extract Changed",
+    diff_text_hint: "Click an entry to inspect its inline line diff.",
+    diff_text_loading: "Loading line diff...",
+    diff_text_binary: "Binary file — line diff skipped.",
+    diff_text_empty: "No text differences (identical).",
+    diff_text_truncated: "truncated",
+    diff_patch_btn: "Patch .mpch",
+    diff_search_hint: "Search path... (/)",
+    diff_hunk_prev_tip: "Previous hunk",
+    diff_hunk_next_tip: "Next hunk",
+    diff_copy_btn: "Copy",
+    diff_copy_toast: "Copied unified diff to clipboard.",
+    job_patch_export: "Export Patch",
+    headline_patch_export: "Exporting delta patch...",
+    headline_diffing: "Comparing archives...",
+    img_diet_title: "Image Diet",
+    loupe_compare_btn: "Compare",
+    loupe_title: "Before / After Loupe",
+    loupe_before: "Before",
+    loupe_after: "After",
+    loupe_loading: "Rendering preview...",
+    loupe_quality: "Quality",
+    loupe_close: "Close",
+    img_fmt_auto: "Auto",
+    img_dim_orig: "Orig",
+    img_strip_exif: "Strip EXIF",
+    img_keep_original: "Keep Orig",
+    img_start: "Optimize",
+    img_overwrite: "Overwrite",
+    headline_img_diet: "Optimizing images...",
+    job_img_diet: "Image Diet",
     tray_tooltip: "Meta-Pouch — Metapy Assistant (Right-click for menu)",
     tray_open: "Open Meta-Pouch",
     tray_toggle: "Assistant ON/OFF",
@@ -897,6 +1065,7 @@ const ZH: Strings = Strings {
     tab_verify: "校验",
     tab_extract: "解压",
     tab_compress: "压缩",
+    tab_diff: "对比",
 
     modules_title: "模块与设置",
     opt_assistant: "Metapy 资源管理器助手",
@@ -912,6 +1081,19 @@ const ZH: Strings = Strings {
     opt_dup_check: "BLAKE3 重复文件检测",
     opt_pocket: "Metapy 口袋快捷暂存",
     opt_clean_compress: "纯净压缩 (排除系统垃圾)",
+    opt_respect_gitignore: "遵循 .gitignore",
+    custom_excludes_label: "自定义排除",
+    custom_excludes_hint: "*.log, secret/**",
+    exclude_profile_label: "预设",
+    exclude_profile_photo: "照片",
+    opt_smart_extract: "智能解压 (自动识别根目录)",
+    opt_trash_after_extract: "解压后移至回收站",
+    clean_preset_label: "排除预设",
+    clean_none: "无",
+    clean_os_junk: "系统垃圾",
+    clean_dev_clean: "开发清理",
+    clean_os_short: "系统",
+    clean_dev_short: "开发",
     opt_img_tools: "图片优化工具",
     opt_mcp_ai: "MCP / AI 联动 (默认关)",
     opt_online_feed: "自动检查更新与赞助位",
@@ -921,8 +1103,8 @@ const ZH: Strings = Strings {
     btn_checking_update: "检查中...",
     update_up_to_date: "当前已是最新版本。",
     update_check_failed: "无法连接更新源，保持离线模式。",
-    btn_sponsor_inquiry: "广告赞助 · Pro 咨询",
-    sponsor_link_copied: "已复制赞助与 Pro 咨询链接。",
+    btn_sponsor_inquiry: "广告与赞助咨询",
+    sponsor_link_copied: "已复制广告与赞助咨询链接。",
     btn_quit_app: "完全退出 Meta-Pouch",
 
     headline_loading_archive: "正在加载压缩包...",
@@ -1059,9 +1241,9 @@ const ZH: Strings = Strings {
         ("嗨~ 想在这里展示您的品牌吗？", "广告招商", "AD · SPONSOR"),
         ("无追踪 100% 纯净展示位！", "欢迎合作", "CLEAN SLOT"),
         (
-            "企业全免费！欢迎赞助与 Pro 咨询！",
-            "赞助·Pro",
-            "SPONSOR · PRO",
+            "企业全免费！欢迎赞助与合作咨询！",
+            "赞助合作",
+            "AD · SPONSOR",
         ),
     ],
     idle_ad: (
@@ -1074,6 +1256,8 @@ const ZH: Strings = Strings {
     ov_extract_here: "解压到当前",
     ov_preview: "预览",
     ov_verify: "完整性校验",
+    ov_archive_diff: "压缩对比",
+    ov_image_diet: "图片瘦身",
     quick_compress_section: "快速压缩默认设置",
     ov_quick_compress: "快速压缩",
     ov_compress_options: "压缩选项",
@@ -1097,6 +1281,46 @@ const ZH: Strings = Strings {
     ov_delete: "移到回收站",
     ov_prev: "上一页",
     ov_more: "更多",
+    diff_title: "压缩包对比",
+    diff_open_pair: "对比另一对",
+    diff_back: "返回",
+    diff_added: "新增",
+    diff_removed: "删除",
+    diff_modified: "修改",
+    diff_unchanged: "相同",
+    diff_empty: "无匹配条目。",
+    diff_loading: "正在对比两个压缩包...",
+    diff_extract_changed: "仅解压变更项",
+    diff_text_hint: "点击条目即可查看行级文本对比。",
+    diff_text_loading: "正在加载行级对比...",
+    diff_text_binary: "二进制文件，已跳过文本对比。",
+    diff_text_empty: "无文本差异 (内容相同)。",
+    diff_text_truncated: "已截断",
+    diff_patch_btn: "补丁 .mpch",
+    diff_search_hint: "搜索路径... (/)",
+    diff_hunk_prev_tip: "上一处变更",
+    diff_hunk_next_tip: "下一处变更",
+    diff_copy_btn: "复制",
+    diff_copy_toast: "已复制 unified diff 到剪贴板。",
+    job_patch_export: "导出补丁",
+    headline_patch_export: "正在生成增量补丁...",
+    headline_diffing: "正在对比压缩包...",
+    img_diet_title: "图片瘦身",
+    loupe_compare_btn: "对比预览",
+    loupe_title: "前后对比放大镜",
+    loupe_before: "原图",
+    loupe_after: "优化后",
+    loupe_loading: "正在生成预览...",
+    loupe_quality: "画质",
+    loupe_close: "关闭",
+    img_fmt_auto: "自动",
+    img_dim_orig: "原图",
+    img_strip_exif: "移除EXIF",
+    img_keep_original: "变大保留",
+    img_start: "开始瘦身",
+    img_overwrite: "覆盖原图",
+    headline_img_diet: "正在瘦身图片...",
+    job_img_diet: "图片瘦身",
     tray_tooltip: "Meta-Pouch — Metapy 助手 (右键打开菜单)",
     tray_open: "打开 Meta-Pouch",
     tray_toggle: "助手 开/关",
@@ -1131,6 +1355,7 @@ const JA: Strings = Strings {
     tab_verify: "検証",
     tab_extract: "展開",
     tab_compress: "圧縮",
+    tab_diff: "比較",
 
     modules_title: "モジュール設定",
     opt_assistant: "Metapy エクスプローラー連携",
@@ -1146,6 +1371,19 @@ const JA: Strings = Strings {
     opt_dup_check: "BLAKE3 重複ファイル検査",
     opt_pocket: "Metapy ポケット一時保管",
     opt_clean_compress: "クリーン圧縮 (不要ファイル除外)",
+    opt_respect_gitignore: ".gitignore を適用",
+    custom_excludes_label: "除外パターン",
+    custom_excludes_hint: "*.log, secret/**",
+    exclude_profile_label: "プリセット",
+    exclude_profile_photo: "写真",
+    opt_smart_extract: "スマート展開 (ルート自動判定)",
+    opt_trash_after_extract: "展開後に元ファイルをごみ箱へ",
+    clean_preset_label: "除外プリセット",
+    clean_none: "なし",
+    clean_os_junk: "OS不要",
+    clean_dev_clean: "開発クリーン",
+    clean_os_short: "OS",
+    clean_dev_short: "開発",
     opt_img_tools: "画像最適化ツール",
     opt_mcp_ai: "MCP / AI 連携 (既定OFF)",
     opt_online_feed: "更新・スポンサー自動取得",
@@ -1155,8 +1393,8 @@ const JA: Strings = Strings {
     btn_checking_update: "確認中...",
     update_up_to_date: "最新バージョンです。",
     update_check_failed: "更新サーバーに接続できません。オフラインで続行します。",
-    btn_sponsor_inquiry: "広告協賛・Pro オプション相談",
-    sponsor_link_copied: "協賛・Pro 相談リンクをコピーしました。",
+    btn_sponsor_inquiry: "広告・協賛のお問い合わせ",
+    sponsor_link_copied: "広告・協賛リンクをコピーしました。",
     btn_quit_app: "Meta-Pouch を完全終了",
 
     headline_loading_archive: "アーカイブを読込中...",
@@ -1297,9 +1535,9 @@ const JA: Strings = Strings {
         ),
         ("追跡なしのクリーンな枠ですよ！", "提携歓迎", "CLEAN SLOT"),
         (
-            "法人も完全無料！協賛・Pro相談受付中！",
-            "協賛・Pro",
-            "SPONSOR · PRO",
+            "法人も完全無料！協賛・提携相談受付中！",
+            "協賛相談",
+            "AD · SPONSOR",
         ),
     ],
     idle_ad: (
@@ -1312,6 +1550,8 @@ const JA: Strings = Strings {
     ov_extract_here: "ここに展開",
     ov_preview: "プレビュー",
     ov_verify: "整合性検証",
+    ov_archive_diff: "アーカイブ比較",
+    ov_image_diet: "画像ダイエット",
     quick_compress_section: "クイック圧縮の既定設定",
     ov_quick_compress: "クイック圧縮",
     ov_compress_options: "圧縮オプション",
@@ -1335,6 +1575,46 @@ const JA: Strings = Strings {
     ov_delete: "ごみ箱へ移動",
     ov_prev: "前へ",
     ov_more: "もっと見る",
+    diff_title: "アーカイブ比較",
+    diff_open_pair: "別ペアを比較",
+    diff_back: "戻る",
+    diff_added: "追加",
+    diff_removed: "削除",
+    diff_modified: "変更",
+    diff_unchanged: "同一",
+    diff_empty: "該当する項目がありません。",
+    diff_loading: "アーカイブを比較中...",
+    diff_extract_changed: "変更・追加のみ展開",
+    diff_text_hint: "項目をクリックすると行差分を表示します。",
+    diff_text_loading: "行差分を読込中...",
+    diff_text_binary: "バイナリのため差分表示を省略しました。",
+    diff_text_empty: "テキスト差分はありません (同一)。",
+    diff_text_truncated: "一部のみ表示",
+    diff_patch_btn: "パッチ .mpch",
+    diff_search_hint: "パス検索... (/)",
+    diff_hunk_prev_tip: "前の変更箇所",
+    diff_hunk_next_tip: "次の変更箇所",
+    diff_copy_btn: "コピー",
+    diff_copy_toast: "Unified diff をクリップボードにコピーしました。",
+    job_patch_export: "パッチ作成",
+    headline_patch_export: "差分パッチ(.mpch)を作成中...",
+    headline_diffing: "アーカイブを比較中...",
+    img_diet_title: "画像ダイエット",
+    loupe_compare_btn: "前後比較",
+    loupe_title: "前後比較ルーペ",
+    loupe_before: "元画像",
+    loupe_after: "最適化",
+    loupe_loading: "プレビュー生成中...",
+    loupe_quality: "画質",
+    loupe_close: "閉じる",
+    img_fmt_auto: "自動",
+    img_dim_orig: "元サイズ",
+    img_strip_exif: "EXIF削除",
+    img_keep_original: "増えたら維持",
+    img_start: "最適化開始",
+    img_overwrite: "上書き",
+    headline_img_diet: "画像を最適化中...",
+    job_img_diet: "画像ダイエット",
     tray_tooltip: "Meta-Pouch — Metapy アシスタント (右クリックでメニュー)",
     tray_open: "Meta-Pouch を開く",
     tray_toggle: "アシスタント ON/OFF",
@@ -1369,6 +1649,7 @@ const ES: Strings = Strings {
     tab_verify: "Verificar",
     tab_extract: "Extraer",
     tab_compress: "Comprimir",
+    tab_diff: "Diff",
 
     modules_title: "Módulos y ajustes",
     opt_assistant: "Asistente Metapy en Explorador",
@@ -1384,6 +1665,19 @@ const ES: Strings = Strings {
     opt_dup_check: "Detección de duplicados BLAKE3",
     opt_pocket: "Bolsillo rápido Metapy",
     opt_clean_compress: "Compresión limpia (sin basura OS)",
+    opt_respect_gitignore: "Usar .gitignore",
+    custom_excludes_label: "Excluir globs",
+    custom_excludes_hint: "*.log, secret/**",
+    exclude_profile_label: "Perfiles",
+    exclude_profile_photo: "Foto",
+    opt_smart_extract: "Extracción inteligente (raíz auto)",
+    opt_trash_after_extract: "Mover a Papelera tras extraer",
+    clean_preset_label: "Filtro limpio",
+    clean_none: "Ninguno",
+    clean_os_junk: "Basura OS",
+    clean_dev_clean: "Dev limpio",
+    clean_os_short: "OS",
+    clean_dev_short: "Dev",
     opt_img_tools: "Herramientas de imagen",
     opt_mcp_ai: "Puente MCP / IA (OFF)",
     opt_online_feed: "Auto-actualizar y patrocinios",
@@ -1393,8 +1687,8 @@ const ES: Strings = Strings {
     btn_checking_update: "Buscando...",
     update_up_to_date: "Ya tienes la última versión.",
     update_check_failed: "Sin conexión; modo sin línea activo.",
-    btn_sponsor_inquiry: "Patrocinios · Opción Pro",
-    sponsor_link_copied: "Enlace de patrocinios y Pro copiado.",
+    btn_sponsor_inquiry: "Consultas de patrocinio",
+    sponsor_link_copied: "Enlace de patrocinio copiado.",
     btn_quit_app: "Salir de Meta-Pouch",
 
     headline_loading_archive: "Cargando archivo...",
@@ -1531,13 +1825,13 @@ const ES: Strings = Strings {
         ("¡Hola! ¿Tu marca aquí?", "Anúnciate", "AD · SLOT"),
         ("¡Espacio limpio 100% sin rastreo!", "Socio", "CLEAN SLOT"),
         (
-            "¡Gratis para todos! Patrocinios y Pro",
-            "Sponsor",
-            "SPONSOR · PRO",
+            "¡Gratis para todos! Patrocinios bienvenidos",
+            "Patrocinio",
+            "AD · SPONSOR",
         ),
     ],
     idle_ad: (
-        "¡Gratis para todos! Patrocinios y Pro",
+        "¡Gratis para todos! Patrocinios bienvenidos",
         "Anúnciate",
         "AD · SLOT",
     ),
@@ -1546,6 +1840,8 @@ const ES: Strings = Strings {
     ov_extract_here: "Extraer aquí",
     ov_preview: "Vista previa",
     ov_verify: "Verificar integridad",
+    ov_archive_diff: "Comparar",
+    ov_image_diet: "Dieta imagen",
     quick_compress_section: "Ajuste de compresión rápida",
     ov_quick_compress: "Compresión rápida",
     ov_compress_options: "Opciones comp.",
@@ -1569,6 +1865,46 @@ const ES: Strings = Strings {
     ov_delete: "Mover a Papelera",
     ov_prev: "Ant.",
     ov_more: "Más",
+    diff_title: "Comparar archivos",
+    diff_open_pair: "Otro par...",
+    diff_back: "Volver",
+    diff_added: "Añadido",
+    diff_removed: "Eliminado",
+    diff_modified: "Modificado",
+    diff_unchanged: "Igual",
+    diff_empty: "Sin elementos coincidentes.",
+    diff_loading: "Comparando archivos...",
+    diff_extract_changed: "Extraer cambios",
+    diff_text_hint: "Haz clic en un elemento para ver su diff de líneas.",
+    diff_text_loading: "Cargando diff de líneas...",
+    diff_text_binary: "Archivo binario — diff omitido.",
+    diff_text_empty: "Sin diferencias de texto (idéntico).",
+    diff_text_truncated: "truncado",
+    diff_patch_btn: "Parche .mpch",
+    diff_search_hint: "Buscar ruta... (/)",
+    diff_hunk_prev_tip: "Bloque anterior",
+    diff_hunk_next_tip: "Siguiente bloque",
+    diff_copy_btn: "Copiar",
+    diff_copy_toast: "Unified diff copiado al portapapeles.",
+    job_patch_export: "Exportar parche",
+    headline_patch_export: "Exportando parche delta...",
+    headline_diffing: "Comparando archivos...",
+    img_diet_title: "Dieta imagen",
+    loupe_compare_btn: "Comparar",
+    loupe_title: "Lupa Antes / Después",
+    loupe_before: "Antes",
+    loupe_after: "Después",
+    loupe_loading: "Generando vista...",
+    loupe_quality: "Calidad",
+    loupe_close: "Cerrar",
+    img_fmt_auto: "Auto",
+    img_dim_orig: "Orig.",
+    img_strip_exif: "Quitar EXIF",
+    img_keep_original: "Mantener",
+    img_start: "Optimizar",
+    img_overwrite: "Sobrescr.",
+    headline_img_diet: "Optimizando imágenes...",
+    job_img_diet: "Dieta imagen",
     tray_tooltip: "Meta-Pouch — Asistente Metapy (clic derecho)",
     tray_open: "Abrir Meta-Pouch",
     tray_toggle: "Asistente ON/OFF",
@@ -1683,12 +2019,23 @@ pub fn fmt_finished_headline(lang: UiLanguage, label: &str, mb_s: f64) -> String
 
 #[must_use]
 pub fn fmt_finished_toast(lang: UiLanguage, label: &str, mb_s: f64, ms: f64, ratio: f64) -> String {
+    let ratio_str = if ratio > 100.0 {
+        match lang {
+            UiLanguage::Ko => "원본 유지".to_owned(),
+            UiLanguage::En => "stored".to_owned(),
+            UiLanguage::Zh => "原样存储".to_owned(),
+            UiLanguage::Ja => "無圧縮".to_owned(),
+            UiLanguage::Es => "sin compresión".to_owned(),
+        }
+    } else {
+        format!("{ratio:.1}%")
+    };
     match lang {
-        UiLanguage::Ko => format!("{label} 완료 — {mb_s:.1} MiB/s ({ms:.0} ms, {ratio:.1}%)"),
-        UiLanguage::En => format!("{label} done — {mb_s:.1} MiB/s ({ms:.0} ms, {ratio:.1}%)"),
-        UiLanguage::Zh => format!("{label} 完成 — {mb_s:.1} MiB/s ({ms:.0} ms, {ratio:.1}%)"),
-        UiLanguage::Ja => format!("{label} 完了 — {mb_s:.1} MiB/s ({ms:.0} ms, {ratio:.1}%)"),
-        UiLanguage::Es => format!("{label} listo — {mb_s:.1} MiB/s ({ms:.0} ms, {ratio:.1}%)"),
+        UiLanguage::Ko => format!("{label} 완료 — {mb_s:.1} MiB/s ({ms:.0} ms, {ratio_str})"),
+        UiLanguage::En => format!("{label} done — {mb_s:.1} MiB/s ({ms:.0} ms, {ratio_str})"),
+        UiLanguage::Zh => format!("{label} 完成 — {mb_s:.1} MiB/s ({ms:.0} ms, {ratio_str})"),
+        UiLanguage::Ja => format!("{label} 完了 — {mb_s:.1} MiB/s ({ms:.0} ms, {ratio_str})"),
+        UiLanguage::Es => format!("{label} listo — {mb_s:.1} MiB/s ({ms:.0} ms, {ratio_str})"),
     }
 }
 
@@ -1984,6 +2331,220 @@ pub fn fmt_quip_compress_done(lang: UiLanguage, saved_pct: f64) -> String {
     }
 }
 
+#[must_use]
+pub const fn clean_preset_label(
+    preset: fastarc_core::CleanExcludePreset,
+    s: &Strings,
+) -> &'static str {
+    match preset {
+        fastarc_core::CleanExcludePreset::None => s.clean_none,
+        fastarc_core::CleanExcludePreset::OsJunk => s.clean_os_junk,
+        fastarc_core::CleanExcludePreset::DevClean => s.clean_dev_clean,
+    }
+}
+
+#[must_use]
+pub const fn clean_preset_short(
+    preset: fastarc_core::CleanExcludePreset,
+    s: &Strings,
+) -> &'static str {
+    match preset {
+        fastarc_core::CleanExcludePreset::None => s.clean_none,
+        fastarc_core::CleanExcludePreset::OsJunk => s.clean_os_short,
+        fastarc_core::CleanExcludePreset::DevClean => s.clean_dev_short,
+    }
+}
+
+#[must_use]
+pub fn fmt_diff_headline(
+    lang: UiLanguage,
+    added: usize,
+    removed: usize,
+    modified: usize,
+) -> String {
+    match lang {
+        UiLanguage::Ko => format!("비교 완료 · +{added} / -{removed} / ~{modified}"),
+        UiLanguage::En => format!("Diff done · +{added} / -{removed} / ~{modified}"),
+        UiLanguage::Zh => format!("对比完成 · +{added} / -{removed} / ~{modified}"),
+        UiLanguage::Ja => format!("比較完了 · +{added} / -{removed} / ~{modified}"),
+        UiLanguage::Es => format!("Diff listo · +{added} / -{removed} / ~{modified}"),
+    }
+}
+
+#[must_use]
+pub fn fmt_img_diet_toast(
+    lang: UiLanguage,
+    succeeded: usize,
+    failed: usize,
+    saved_str: &str,
+    saved_pct: f64,
+) -> String {
+    let fail_suffix = if failed > 0 {
+        format!(" (fail {failed})")
+    } else {
+        String::new()
+    };
+    match lang {
+        UiLanguage::Ko => {
+            format!(
+                "이미지 다이어트 완료 · {succeeded}장 · {saved_str} 절약 ({saved_pct:.1}%){fail_suffix}"
+            )
+        }
+        UiLanguage::En => {
+            format!(
+                "Image Diet done · {succeeded} files · saved {saved_str} ({saved_pct:.1}%){fail_suffix}"
+            )
+        }
+        UiLanguage::Zh => {
+            format!(
+                "图片瘦身完成 · {succeeded} 张 · 节省 {saved_str} ({saved_pct:.1}%){fail_suffix}"
+            )
+        }
+        UiLanguage::Ja => {
+            format!(
+                "画像最適化完了 · {succeeded}枚 · {saved_str} 節約 ({saved_pct:.1}%){fail_suffix}"
+            )
+        }
+        UiLanguage::Es => {
+            format!(
+                "Dieta lista · {succeeded} img · ahorro {saved_str} ({saved_pct:.1}%){fail_suffix}"
+            )
+        }
+    }
+}
+
+#[must_use]
+pub fn fmt_quip_img_diet_done(lang: UiLanguage, saved_pct: f64) -> String {
+    let pct = saved_pct.clamp(0.0, 99.9);
+    match lang {
+        UiLanguage::Ko => {
+            if pct >= 1.0 {
+                format!("와! 이미지 {pct:.0}%나 가벼워졌어요!")
+            } else {
+                "EXIF 싹 지우고 깔끔하게 담았어요!".to_owned()
+            }
+        }
+        UiLanguage::En => {
+            if pct >= 1.0 {
+                format!("Yay! Images {pct:.0}% lighter!")
+            } else {
+                "Metadata stripped & crisp!".to_owned()
+            }
+        }
+        UiLanguage::Zh => {
+            if pct >= 1.0 {
+                format!("哇！图片轻了 {pct:.0}%!")
+            } else {
+                "EXIF 已清除，焕然一新!".to_owned()
+            }
+        }
+        UiLanguage::Ja => {
+            if pct >= 1.0 {
+                format!("やった！{pct:.0}% 軽くなったよ!")
+            } else {
+                "EXIF 削除してスッキリ!".to_owned()
+            }
+        }
+        UiLanguage::Es => {
+            if pct >= 1.0 {
+                format!("¡Genial! ¡{pct:.0}% más ligeras!")
+            } else {
+                "¡Metadatos limpios!".to_owned()
+            }
+        }
+    }
+}
+
+#[must_use]
+pub fn fmt_trash_after_extract(lang: UiLanguage, name: &str) -> String {
+    match lang {
+        UiLanguage::Ko => format!("해제 후 원본({name})을 휴지통으로 이동했어요."),
+        UiLanguage::En => format!("Moved source archive ({name}) to Recycle Bin."),
+        UiLanguage::Zh => format!("已将原压缩包({name})移至回收站。"),
+        UiLanguage::Ja => format!("展開後に元ファイル({name})をごみ箱へ移動しました。"),
+        UiLanguage::Es => format!("Original ({name}) movido a la Papelera."),
+    }
+}
+
+#[must_use]
+pub fn fmt_exif_badge(
+    lang: UiLanguage,
+    gps_files: usize,
+    camera_files: usize,
+    datetime_files: usize,
+) -> Option<String> {
+    if gps_files == 0 && camera_files == 0 && datetime_files == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if gps_files > 0 {
+        parts.push(format!("GPS {gps_files}"));
+    }
+    if camera_files > 0 {
+        let cam_lbl = match lang {
+            UiLanguage::Ko => "카메라",
+            UiLanguage::En => "Camera",
+            UiLanguage::Zh => "相机",
+            UiLanguage::Ja => "カメラ",
+            UiLanguage::Es => "Cámara",
+        };
+        parts.push(format!("{cam_lbl} {camera_files}"));
+    }
+    if parts.is_empty() && datetime_files > 0 {
+        let dt_lbl = match lang {
+            UiLanguage::Ko => "일시",
+            UiLanguage::En => "Date",
+            UiLanguage::Zh => "时间",
+            UiLanguage::Ja => "日時",
+            UiLanguage::Es => "Fecha",
+        };
+        parts.push(format!("{dt_lbl} {datetime_files}"));
+    }
+    Some(parts.join(" · "))
+}
+
+#[must_use]
+pub fn fmt_exclude_dry_run(
+    lang: UiLanguage,
+    excluded_files: usize,
+    excluded_bytes_str: &str,
+) -> String {
+    match lang {
+        UiLanguage::Ko => format!("제외 예정: {excluded_files}개 · {excluded_bytes_str}"),
+        UiLanguage::En => format!("Excluding: {excluded_files} · {excluded_bytes_str}"),
+        UiLanguage::Zh => format!("将排除: {excluded_files} 项 · {excluded_bytes_str}"),
+        UiLanguage::Ja => format!("除外予定: {excluded_files}件 · {excluded_bytes_str}"),
+        UiLanguage::Es => format!("Excluir: {excluded_files} · {excluded_bytes_str}"),
+    }
+}
+
+#[must_use]
+pub fn fmt_patch_exported_toast(
+    lang: UiLanguage,
+    added: usize,
+    modified: usize,
+    removed: usize,
+    size_str: &str,
+) -> String {
+    match lang {
+        UiLanguage::Ko => {
+            format!("패치 .mpch 생성 완료 (+{added} / ~{modified} / -{removed} · {size_str})")
+        }
+        UiLanguage::En => {
+            format!("Patch .mpch exported (+{added} / ~{modified} / -{removed} · {size_str})")
+        }
+        UiLanguage::Zh => {
+            format!("补丁 .mpch 已导出 (+{added} / ~{modified} / -{removed} · {size_str})")
+        }
+        UiLanguage::Ja => {
+            format!("パッチ .mpch を出力 (+{added} / ~{modified} / -{removed} · {size_str})")
+        }
+        UiLanguage::Es => {
+            format!("Parche .mpch exportado (+{added} / ~{modified} / -{removed} · {size_str})")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2016,5 +2577,29 @@ mod tests {
         }
         assert_eq!(LanguagePref::Ko.resolve(), UiLanguage::Ko);
         assert_eq!(LanguagePref::Es.resolve(), UiLanguage::Es);
+    }
+
+    #[test]
+    fn fmt_finished_toast_formats_normal_and_stored_ratios() {
+        let ko_normal = fmt_finished_toast(UiLanguage::Ko, "압축", 120.5, 42.0, 42.3);
+        assert!(ko_normal.contains("42.3%"));
+        let en_normal = fmt_finished_toast(UiLanguage::En, "Compress", 120.5, 42.0, 42.3);
+        assert!(en_normal.contains("42.3%"));
+
+        let cases = [
+            (UiLanguage::Ko, "원본 유지"),
+            (UiLanguage::En, "stored"),
+            (UiLanguage::Zh, "原样存储"),
+            (UiLanguage::Ja, "無圧縮"),
+            (UiLanguage::Es, "sin compresión"),
+        ];
+        for (lang, expected) in cases {
+            let msg = fmt_finished_toast(lang, "job", 10.0, 5.0, 11315.8);
+            assert!(
+                msg.contains(expected),
+                "expected '{expected}' in '{msg}' for {lang:?}"
+            );
+            assert!(!msg.contains("11315.8%"));
+        }
     }
 }

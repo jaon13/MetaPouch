@@ -12,7 +12,8 @@ use tar::{Archive, Builder, Header};
 use crate::codec;
 use crate::error::{FastArcError, Result};
 use crate::io_util::{
-    build_filter_set, collect_inputs, matches_filter, sanitize_archive_path, set_handle_mtime,
+    build_filter_set, collect_inputs_with_rules, matches_filter, sanitize_archive_path,
+    set_handle_mtime,
 };
 use crate::types::{
     CancelToken, CodecId, CompressOptions, EntryMeta, ExtractOptions, FormatId, OperationStats,
@@ -35,7 +36,12 @@ pub fn compress_tar(
     cancel: &CancelToken,
 ) -> Result<OperationStats> {
     let started = Instant::now();
-    let items = collect_inputs(inputs)?;
+    let items = collect_inputs_with_rules(
+        inputs,
+        opts.clean_preset,
+        opts.respect_gitignore,
+        &opts.custom_excludes,
+    )?;
     let codec_id = format.default_codec();
     let threads = opts.resolved_threads();
     let level = opts.level;

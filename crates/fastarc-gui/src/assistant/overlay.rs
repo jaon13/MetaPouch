@@ -10,13 +10,17 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
     epaint::EllipseShape,
 };
-use fastarc_core::FormatId;
+use fastarc_core::{CleanExcludePreset, FormatId};
 
 use crate::components::metapy_jelly::{
     MetapyGlRenderer, MetapyPhysics, MetapyVisualState, lerp_rgb, paint_four_point_sparkle,
     rgb_f32_to_color32, rotated_rounded_rect_pts, show_metapy_overlay_widget,
 };
-use crate::i18n::{UiLanguage, tr};
+use crate::i18n::{UiLanguage, clean_preset_short, tr};
+use crate::image_diet::{
+    ExifPrivacyAudit, ImageDietFormat, ImageDietOptions, ImageMaxDim, audit_exif_privacy,
+    is_supported_image_path,
+};
 use crate::settings::{
     AD_SHOW_DURATION_SECS, JellyMood, MetaPouchSettings, QuickCompressConfig, QuickCompressFormat,
     QuickCompressLevel,
@@ -27,6 +31,7 @@ use super::{configure_overlay_noactivate, paginate_actions, summarize_selection_
 
 const OVERLAY_SIZE: [f32; 2] = [320.0, 260.0];
 const OVERLAY_AD_SIZE: [f32; 2] = [420.0, 308.0];
+const OVERLAY_SHEET_SIZE: [f32; 2] = [436.0, 232.0];
 const METAPY_OVERLAY_PX: f32 = 96.0;
 const RADIAL_RADIUS: f32 = 74.0;
 const ACTION_CIRCLE_RADIUS: f32 = 21.0;
@@ -47,6 +52,12 @@ pub enum OverlayAction {
     ExtractFolder(PathBuf),
     ExtractHere(PathBuf),
     VerifyArchive(PathBuf),
+    DiffArchives(PathBuf, PathBuf),
+    OptimizeImages {
+        paths: Vec<PathBuf>,
+        opts: ImageDietOptions,
+    },
+    SetCleanPreset(CleanExcludePreset),
     CompressWithConfig {
         paths: Vec<PathBuf>,
         config: QuickCompressConfig,
@@ -71,11 +82,20 @@ pub enum OverlayAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PouchSheet {
+    None,
+    Compress,
+    ImageDiet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RadialKind {
     ExtractFolder,
     ExtractHere,
     Preview,
     Verify,
+    ArchiveDiff,
+    ImageDiet,
     QuickCompress,
     CompressOptions,
     Encrypt,
@@ -94,6 +114,8 @@ impl RadialKind {
             Self::ExtractHere => s.ov_extract_here,
             Self::Preview => s.ov_preview,
             Self::Verify => s.ov_verify,
+            Self::ArchiveDiff => s.ov_archive_diff,
+            Self::ImageDiet => s.ov_image_diet,
             Self::QuickCompress => s.ov_quick_compress,
             Self::CompressOptions => s.ov_compress_options,
             Self::Encrypt => s.ov_encrypt,
@@ -113,8 +135,14 @@ pub struct OverlayShared {
     pub pocket_count: usize,
     pub pocket_menu_open: bool,
     pub quick_compress: QuickCompressConfig,
-    pub compress_sheet_open: bool,
+    pub clean_preset: CleanExcludePreset,
+    pub image_diet: ImageDietOptions,
+    active_sheet: PouchSheet,
+    rendered_sheet: PouchSheet,
+    pub sheet_anim: f32,
     pub sheet_cfg: QuickCompressConfig,
+    pub image_sheet_cfg: ImageDietOptions,
+    pub exif_audit: ExifPrivacyAudit,
     pub dup_identical: Option<bool>,
     pub phys: MetapyPhysics,
     pub gl_renderer: Option<Arc<Mutex<MetapyGlRenderer>>>,
@@ -122,6 +150,8 @@ pub struct OverlayShared {
     pub mood: JellyMood,
     pub dark_mode: bool,
     pub language: UiLanguage,
+    pub normal_file_popup: bool,
+    pub img_tools_enabled: bool,
     pub metapy_pocket_enabled: bool,
     pub mcp_ai_enabled: bool,
     pub ad_content: Option<OverlayAdContent>,
@@ -140,6 +170,7 @@ pub struct OverlayShared {
 /// per-frame `sync_shared` calls never overwrite clicks/scrolls made in the overlay viewport.
 pub struct OverlayState {
     pub visible: bool,
+    viewport_open: bool,
     pub paths: Vec<PathBuf>,
     pub anchor_phys: (f32, f32),
     pub work_area_phys: Option<(f32, f32, f32, f32)>,
@@ -179,8 +210,14 @@ impl OverlayState {
             pocket_count: 0,
             pocket_menu_open: false,
             quick_compress: QuickCompressConfig::default(),
-            compress_sheet_open: false,
+            clean_preset: CleanExcludePreset::OsJunk,
+            image_diet: ImageDietOptions::default(),
+            active_sheet: PouchSheet::None,
+            rendered_sheet: PouchSheet::None,
+            sheet_anim: 0.0,
             sheet_cfg: QuickCompressConfig::default(),
+            image_sheet_cfg: ImageDietOptions::default(),
+            exif_audit: ExifPrivacyAudit::default(),
             dup_identical: None,
             phys: MetapyPhysics::new(mood),
             gl_renderer,
@@ -188,6 +225,8 @@ impl OverlayState {
             mood,
             dark_mode,
             language,
+            normal_file_popup: false,
+            img_tools_enabled: true,
             metapy_pocket_enabled: true,
             mcp_ai_enabled: false,
             ad_content: None,
@@ -201,6 +240,7 @@ impl OverlayState {
         };
         Self {
             visible: false,
+            viewport_open: false,
             paths: Vec::new(),
             anchor_phys: (600.0, 400.0),
             work_area_phys: None,
@@ -235,9 +275,22 @@ impl OverlayState {
             self.work_area_phys = Some(work_area_phys);
             self.anchor_dirty = true;
             self.dup_identical = None;
+            let exif_audit = if settings.img_tools
+                && self
+                    .paths
+                    .iter()
+                    .any(|p| !p.is_dir() && is_supported_image_path(p))
+            {
+                audit_exif_privacy(&self.paths)
+            } else {
+                ExifPrivacyAudit::default()
+            };
             let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             s.radial_page = 0;
-            s.compress_sheet_open = false;
+            s.active_sheet = PouchSheet::None;
+            s.rendered_sheet = PouchSheet::None;
+            s.sheet_anim = 0.0;
+            s.exif_audit = exif_audit;
         }
         self.visible = true;
         self.sync_shared(settings);
@@ -264,6 +317,7 @@ impl OverlayState {
     }
 
     /// Returns `true` while the Mini Stage sponsor performance is still active.
+    #[cfg(test)]
     #[must_use]
     pub fn is_ad_stage_active(&self) -> bool {
         let s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -277,7 +331,9 @@ impl OverlayState {
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         s.hover_tip = None;
         s.pocket_menu_open = false;
-        s.compress_sheet_open = false;
+        s.active_sheet = PouchSheet::None;
+        s.rendered_sheet = PouchSheet::None;
+        s.sheet_anim = 0.0;
         s.ad_content = None;
         s.ad_started_at = None;
         s.phys.set_speaking(false);
@@ -293,8 +349,28 @@ impl OverlayState {
     pub fn open_compress_sheet(&mut self, settings: &MetaPouchSettings) {
         let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         s.quick_compress = settings.quick_compress;
+        s.clean_preset = settings.clean_preset;
         s.sheet_cfg = settings.quick_compress;
-        s.compress_sheet_open = true;
+        s.active_sheet = PouchSheet::Compress;
+        s.rendered_sheet = PouchSheet::Compress;
+        s.sheet_anim = 1.0;
+        s.pocket_menu_open = false;
+        s.ad_content = None;
+        s.ad_started_at = None;
+        s.phys.set_speaking(false);
+        self.anchor_dirty = true;
+    }
+
+    /// Open the inline Image Diet Pouch-Pull sheet seeded with persisted Image Diet options.
+    pub fn open_image_diet_sheet(&mut self, settings: &MetaPouchSettings) {
+        let exif_audit = audit_exif_privacy(&self.paths);
+        let mut s = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        s.image_diet = settings.image_diet;
+        s.image_sheet_cfg = settings.image_diet;
+        s.exif_audit = exif_audit;
+        s.active_sheet = PouchSheet::ImageDiet;
+        s.rendered_sheet = PouchSheet::ImageDiet;
+        s.sheet_anim = 1.0;
         s.pocket_menu_open = false;
         s.ad_content = None;
         s.ad_started_at = None;
@@ -312,9 +388,24 @@ impl OverlayState {
         s.dup_identical = self.dup_identical;
         s.mood = settings.mood;
         s.dark_mode = settings.dark_mode;
+        s.normal_file_popup = settings.normal_file_popup;
+        s.img_tools_enabled = settings.img_tools;
         s.metapy_pocket_enabled = settings.metapy_pocket;
         s.mcp_ai_enabled = settings.mcp_ai_enabled;
         s.quick_compress = settings.quick_compress;
+        s.clean_preset = settings.clean_preset;
+        s.image_diet = settings.image_diet;
+    }
+
+    /// Explicitly close the deferred overlay OS viewport when hidden.
+    pub fn close_viewport_if_needed(&mut self, ctx: &egui::Context) {
+        if !self.visible && self.viewport_open {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of("metapy_overlay"),
+                egui::ViewportCommand::Close,
+            );
+            self.viewport_open = false;
+        }
     }
 
     /// Spawn/update the deferred borderless transparent always-on-top overlay viewport.
@@ -324,7 +415,11 @@ impl OverlayState {
         settings: &MetaPouchSettings,
         action_tx: &Sender<OverlayAction>,
     ) {
-        if !self.visible || !settings.assistant_enabled {
+        if !settings.assistant_enabled {
+            self.visible = false;
+        }
+        if !self.visible {
+            self.close_viewport_if_needed(ctx);
             return;
         }
         self.sync_shared(settings);
@@ -341,7 +436,7 @@ impl OverlayState {
             }
             let active = s.ad_started_at.is_some();
             let p_open = s.pocket_menu_open && s.pocket_count > 0;
-            let c_open = s.compress_sheet_open;
+            let c_open = s.active_sheet != PouchSheet::None || s.sheet_anim > 0.01;
             if active != s.last_size_is_ad
                 || p_open != s.last_size_pocket_open
                 || c_open != s.last_size_sheet_open
@@ -353,23 +448,28 @@ impl OverlayState {
             }
             (active, p_open, c_open)
         };
-        let mut vp_size = if ad_mode {
+        let mut vp_size = if sheet_open {
+            OVERLAY_SHEET_SIZE
+        } else if ad_mode {
             OVERLAY_AD_SIZE
         } else {
             OVERLAY_SIZE
         };
-        if pocket_bar_open {
+        if pocket_bar_open && !sheet_open {
             vp_size[1] += 36.0;
-        }
-        if sheet_open {
-            vp_size[0] = vp_size[0].max(320.0);
-            vp_size[1] += 152.0;
         }
 
         // Convert physical screen coordinates into egui logical points and clamp inside work area.
         let ppp = ctx.pixels_per_point().max(1.0);
         let mut lx = self.anchor_phys.0 / ppp - vp_size[0] * 0.5;
-        let mut ly = self.anchor_phys.1 / ppp - if ad_mode { 182.0 } else { 148.0 };
+        let mut ly = self.anchor_phys.1 / ppp
+            - if sheet_open {
+                116.0
+            } else if ad_mode {
+                182.0
+            } else {
+                148.0
+            };
         if let Some((wl, wt, wr, wb)) = self.work_area_phys {
             let min_x = wl / ppp;
             let min_y = wt / ppp;
@@ -393,6 +493,7 @@ impl OverlayState {
 
         let shared = Arc::clone(&self.shared);
         let tx = action_tx.clone();
+        self.viewport_open = true;
         ctx.show_viewport_deferred(vp_id, builder, move |ctx, _class| {
             render_overlay_viewport(ctx, &shared, &tx);
         });
@@ -413,18 +514,44 @@ fn build_actions(
     paths: &[PathBuf],
     metapy_pocket_enabled: bool,
     mcp_ai_enabled: bool,
+    img_tools_enabled: bool,
+    normal_file_popup: bool,
 ) -> Vec<RadialKind> {
     let all_archives = !paths.is_empty()
         && paths
             .iter()
             .all(|p| p.is_file() && FormatId::from_path(p).is_some());
+    let all_images = !paths.is_empty()
+        && paths
+            .iter()
+            .all(|p| !p.is_dir() && is_supported_image_path(p));
+    let show_image_diet = img_tools_enabled
+        && all_images
+        && (paths.len() >= 2 || (normal_file_popup && paths.len() == 1));
 
     let mut actions = if all_archives {
+        if paths.len() == 2 {
+            vec![
+                RadialKind::ArchiveDiff,
+                RadialKind::ExtractFolder,
+                RadialKind::ExtractHere,
+                RadialKind::Preview,
+                RadialKind::Verify,
+            ]
+        } else {
+            vec![
+                RadialKind::ExtractFolder,
+                RadialKind::ExtractHere,
+                RadialKind::Preview,
+                RadialKind::Verify,
+            ]
+        }
+    } else if show_image_diet {
         vec![
-            RadialKind::ExtractFolder,
-            RadialKind::ExtractHere,
-            RadialKind::Preview,
-            RadialKind::Verify,
+            RadialKind::ImageDiet,
+            RadialKind::QuickCompress,
+            RadialKind::CompressOptions,
+            RadialKind::Encrypt,
         ]
     } else {
         // Keep the 3 primary compress actions on page 0 and place Delete on page 1
@@ -478,6 +605,8 @@ fn render_overlay_viewport(
         &state.paths,
         state.metapy_pocket_enabled,
         state.mcp_ai_enabled,
+        state.img_tools_enabled,
+        state.normal_file_popup,
     );
     let pages = paginate_actions(&actions_all);
     let page_count = pages.len().max(1);
@@ -486,7 +615,11 @@ fn render_overlay_viewport(
     }
 
     let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
-    if page_count > 1 && scroll_y.abs() > 1.0 {
+    if page_count > 1
+        && scroll_y.abs() > 1.0
+        && state.active_sheet == PouchSheet::None
+        && state.sheet_anim <= 0.05
+    {
         if scroll_y < 0.0 {
             state.radial_page = (state.radial_page + 1) % page_count;
         } else {
@@ -499,7 +632,7 @@ fn render_overlay_viewport(
             || i.pointer.secondary_pressed()
             || i.pointer.secondary_clicked()
     }) {
-        emit_action(tx, OverlayAction::Dismiss);
+        emit_action(ctx, tx, OverlayAction::Dismiss);
     }
 
     // Check Mini Stage sponsor timing and auto-exit cleanly when duration expires.
@@ -531,6 +664,28 @@ fn render_overlay_viewport(
         state.phys.set_speaking(false);
     }
 
+    // Advance 3-stage Pouch-Pull animation (`0.0` radial -> `1.0` Metapy left + card out).
+    let target_anim = if state.active_sheet != PouchSheet::None {
+        1.0_f32
+    } else {
+        0.0_f32
+    };
+    let anim_step = dt / 0.44;
+    if state.sheet_anim < target_anim {
+        state.sheet_anim = (state.sheet_anim + anim_step).min(target_anim);
+    } else if state.sheet_anim > target_anim {
+        state.sheet_anim = (state.sheet_anim - anim_step).max(target_anim);
+        if state.sheet_anim <= 0.001 && state.active_sheet == PouchSheet::None {
+            state.rendered_sheet = PouchSheet::None;
+        }
+    }
+    let p = state.sheet_anim;
+    let radial_vis = (1.0 - p / 0.25).clamp(0.0, 1.0);
+    let hop_t = ((p - 0.12) / 0.60).clamp(0.0, 1.0);
+    let hop_ease = hop_t * hop_t * (3.0 - 2.0 * hop_t);
+    let card_t = ((p - 0.55) / 0.45).clamp(0.0, 1.0);
+    let card_scale = 1.0 - (1.0 - card_t).powi(3);
+
     state
         .phys
         .step(dt, MetapyVisualState::Idle, mood, (0.0, 0.0));
@@ -548,11 +703,13 @@ fn render_overlay_viewport(
             let rect = ui.max_rect();
             let bg_resp = ui.interact(rect, ui.id().with("overlay_bg_dismiss"), Sense::click());
             if bg_resp.secondary_clicked() {
-                emit_action(tx, OverlayAction::Dismiss);
+                emit_action(ctx, tx, OverlayAction::Dismiss);
             }
             let ad_active = ad_frame.is_some();
             let base_center_y = if ad_active {
                 rect.top() + 162.0
+            } else if p > 0.01 {
+                rect.center().y
             } else {
                 rect.top() + 114.0
             };
@@ -560,7 +717,11 @@ fn render_overlay_viewport(
             let bounce_y = ad_frame.as_ref().map_or(0.0, |(_, sc, _, _)| {
                 (state.phys.time_s() * 5.2).sin().abs() * 5.5 * sc
             });
-            let metapy_center = Pos2::new(center.x, center.y - bounce_y);
+            let start_x = rect.center().x;
+            let target_left_x = rect.left() + 78.0;
+            let hop_arc_y = -(hop_t * std::f32::consts::PI).sin() * 28.0;
+            let metapy_x = start_x + (target_left_x - start_x) * hop_ease;
+            let metapy_center = Pos2::new(metapy_x, base_center_y - bounce_y + hop_arc_y);
             let metapy_rect = Rect::from_center_size(metapy_center, Vec2::splat(METAPY_OVERLAY_PX));
 
             // 1. Mini Stage platform painted BEHIND Metapy (100% opaque colors for colorkey cleanliness)
@@ -586,18 +747,23 @@ fn render_overlay_viewport(
                 gl_ref.as_ref(),
                 dark_mode,
             );
-            if resp.clicked()
-                && let Some(first) = state.paths.first()
-                && FormatId::from_path(first).is_some()
-            {
-                emit_action(tx, OverlayAction::OpenInMain(first.clone()));
+            if resp.clicked() {
+                if state.active_sheet != PouchSheet::None {
+                    state.active_sheet = PouchSheet::None;
+                    state.phys.poke();
+                    state.phys.spawn_droplets(5, true, mood);
+                } else if let Some(first) = state.paths.first()
+                    && FormatId::from_path(first).is_some()
+                {
+                    emit_action(ctx, tx, OverlayAction::OpenInMain(first.clone()));
+                }
             }
             if resp.secondary_clicked() {
-                emit_action(tx, OverlayAction::Dismiss);
+                emit_action(ctx, tx, OverlayAction::Dismiss);
             }
 
-            // Count badge when >= 2 files selected
-            if state.paths.len() >= 2 {
+            // Count badge when >= 2 files selected (hidden once Pouch-Pull options card takes over)
+            if state.paths.len() >= 2 && p <= 0.35 {
                 let badge_pos = Pos2::new(metapy_rect.right() - 10.0, metapy_rect.top() + 12.0);
                 ui.painter().circle_filled(badge_pos, 11.0, accent_a);
                 ui.painter().text(
@@ -610,7 +776,7 @@ fn render_overlay_viewport(
             }
 
             // Pocket indicator badge if holding items (click toggles Pocket Out bar; right-click opens main)
-            if state.pocket_count > 0 {
+            if state.pocket_count > 0 && p <= 0.35 {
                 let p_pos = Pos2::new(metapy_rect.left() + 10.0, metapy_rect.top() + 12.0);
                 let p_rect = Rect::from_center_size(p_pos, Vec2::new(30.0, 19.0));
                 let p_resp = ui
@@ -633,276 +799,75 @@ fn render_overlay_viewport(
                 if p_resp.clicked() {
                     state.pocket_menu_open = !state.pocket_menu_open;
                     if state.pocket_menu_open {
-                        state.compress_sheet_open = false;
+                        state.active_sheet = PouchSheet::None;
                     }
                     state.phys.poke();
                 } else if p_resp.secondary_clicked() {
-                    emit_action(tx, OverlayAction::OpenPocketInMain);
+                    emit_action(ctx, tx, OverlayAction::OpenPocketInMain);
                 }
             }
 
-            // Radial icon fan (strictly <= 4 visible circles including paging arrows)
-            let mut visible_nodes: Vec<RadialKind> = Vec::new();
-            let cur_page = state.radial_page;
-            if cur_page > 0 {
-                visible_nodes.push(RadialKind::PrevPage);
-            }
-            if let Some(items) = pages.get(cur_page) {
-                visible_nodes.extend_from_slice(items);
-            }
-            if cur_page + 1 < page_count {
-                visible_nodes.push(RadialKind::NextPage);
-            }
-
-            let count = visible_nodes.len();
-            let start_deg = -152.0_f32;
-            let end_deg = -28.0_f32;
-            let mut next_hover: Option<String> = None;
-            let mut next_page = state.radial_page;
-
-            for (i, kind) in visible_nodes.into_iter().enumerate() {
-                let t = if count <= 1 {
-                    0.5
-                } else {
-                    i as f32 / (count - 1) as f32
-                };
-                let angle = (start_deg + (end_deg - start_deg) * t).to_radians();
-                let pos = Pos2::new(
-                    center.x + angle.cos() * RADIAL_RADIUS,
-                    center.y + angle.sin() * RADIAL_RADIUS,
-                );
-                let hit = Rect::from_center_size(pos, Vec2::splat(ACTION_CIRCLE_RADIUS * 2.0));
-                let r = ui.allocate_rect(hit, Sense::click());
-                let hovered = r.hovered();
-                if hovered {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    next_hover = Some(match kind {
-                        RadialKind::NextPage => {
-                            format!("{} ({}/{page_count})", s.ov_more, cur_page + 1)
-                        }
-                        RadialKind::PrevPage => {
-                            format!("{} ({}/{page_count})", s.ov_prev, cur_page + 1)
-                        }
-                        RadialKind::QuickCompress => {
-                            format!(
-                                "{} ({})",
-                                s.ov_quick_compress,
-                                state.quick_compress.summary_badge(s)
-                            )
-                        }
-                        _ => kind.label(lang).to_owned(),
-                    });
+            // Radial icon fan, page dots, summary pill, and Pocket bar (fold away cleanly during Pouch-Pull)
+            if radial_vis > 0.05 {
+                let mut visible_nodes: Vec<RadialKind> = Vec::new();
+                let cur_page = state.radial_page;
+                if cur_page > 0 {
+                    visible_nodes.push(RadialKind::PrevPage);
+                }
+                if let Some(items) = pages.get(cur_page) {
+                    visible_nodes.extend_from_slice(items);
+                }
+                if cur_page + 1 < page_count {
+                    visible_nodes.push(RadialKind::NextPage);
                 }
 
-                let is_danger = kind == RadialKind::Delete;
-                let is_active_toggle =
-                    kind == RadialKind::CompressOptions && state.compress_sheet_open;
-                let bg = if dark_mode {
-                    if hovered || is_active_toggle {
-                        Color32::from_rgb(0x22, 0x26, 0x4A)
+                let count = visible_nodes.len();
+                let start_deg = -152.0_f32;
+                let end_deg = -28.0_f32;
+                let mut next_hover: Option<String> = None;
+                let mut next_page = state.radial_page;
+                let fan_r = RADIAL_RADIUS * (0.45 + 0.55 * radial_vis);
+                let base_circle_r = ACTION_CIRCLE_RADIUS * radial_vis;
+                let interactive = radial_vis > 0.85;
+
+                for (i, kind) in visible_nodes.into_iter().enumerate() {
+                    let t = if count <= 1 {
+                        0.5
                     } else {
-                        Color32::from_rgb(0x16, 0x19, 0x33)
-                    }
-                } else if hovered || is_active_toggle {
-                    Color32::from_rgb(0xE8, 0xED, 0xFF)
-                } else {
-                    Color32::from_rgb(0xFA, 0xFB, 0xFF)
-                };
-                let stroke_col = if hovered || is_active_toggle {
-                    if is_danger { palette.danger } else { accent_a }
-                } else {
-                    palette.border
-                };
-                let fg = if is_danger {
-                    palette.danger
-                } else if hovered || is_active_toggle {
-                    accent_a
-                } else {
-                    palette.text_primary
-                };
-
-                let draw_r = if hovered {
-                    ACTION_CIRCLE_RADIUS + 2.0
-                } else {
-                    ACTION_CIRCLE_RADIUS
-                };
-                let stroke_w = if hovered { 1.9_f32 } else { 1.4_f32 };
-                ui.painter().circle_filled(pos, draw_r, bg);
-                ui.painter()
-                    .circle_stroke(pos, draw_r, Stroke::new(stroke_w, stroke_col));
-                paint_radial_vector_icon(ui.painter(), pos, kind, fg);
-
-                if r.clicked() {
-                    match kind {
-                        RadialKind::PrevPage => {
-                            next_page = cur_page.saturating_sub(1);
-                            state.phys.poke();
-                        }
-                        RadialKind::NextPage => {
-                            next_page = (cur_page + 1).min(page_count.saturating_sub(1));
-                            state.phys.poke();
-                        }
-                        RadialKind::ExtractFolder => {
-                            if let Some(p) = state.paths.first() {
-                                emit_action(tx, OverlayAction::ExtractFolder(p.clone()));
-                            }
-                        }
-                        RadialKind::ExtractHere => {
-                            if let Some(p) = state.paths.first() {
-                                emit_action(tx, OverlayAction::ExtractHere(p.clone()));
-                            }
-                        }
-                        RadialKind::Preview => {
-                            if let Some(p) = state.paths.first() {
-                                emit_action(tx, OverlayAction::OpenInMain(p.clone()));
-                            }
-                        }
-                        RadialKind::Verify => {
-                            if let Some(p) = state.paths.first() {
-                                emit_action(tx, OverlayAction::VerifyArchive(p.clone()));
-                            }
-                        }
-                        RadialKind::QuickCompress => {
-                            state.compress_sheet_open = false;
-                            emit_action(
-                                tx,
-                                OverlayAction::CompressWithConfig {
-                                    paths: state.paths.clone(),
-                                    config: state.quick_compress,
-                                },
-                            );
-                        }
-                        RadialKind::CompressOptions => {
-                            state.compress_sheet_open = !state.compress_sheet_open;
-                            if state.compress_sheet_open {
-                                state.sheet_cfg = state.quick_compress;
-                                state.pocket_menu_open = false;
-                                state.ad_started_at = None;
-                                state.ad_content = None;
-                                state.phys.set_speaking(false);
-                            }
-                            state.phys.poke();
-                        }
-                        RadialKind::Encrypt => {
-                            emit_action(tx, OverlayAction::EncryptInMain(state.paths.clone()));
-                        }
-                        RadialKind::Pocket => {
-                            emit_action(tx, OverlayAction::PocketAdd(state.paths.clone()));
-                        }
-                        RadialKind::SendAi => {
-                            emit_action(tx, OverlayAction::SendToMcpInbox(state.paths.clone()));
-                        }
-                        RadialKind::Delete => {
-                            emit_action(tx, OverlayAction::DeletePaths(state.paths.clone()));
-                        }
-                    }
-                }
-            }
-            state.radial_page = next_page;
-            state.hover_tip = next_hover;
-
-            // Subtle page indicator dots when multiple pages exist
-            let dots_y = if ad_active {
-                center.y + 72.0
-            } else {
-                metapy_rect.bottom() + 6.0
-            };
-            if page_count > 1 {
-                let spacing = 10.0_f32;
-                let total_w = (page_count.saturating_sub(1)) as f32 * spacing;
-                let start_x = center.x - total_w * 0.5;
-                for p_idx in 0..page_count {
-                    let dot_c = Pos2::new(start_x + p_idx as f32 * spacing, dots_y);
-                    let active = p_idx == state.radial_page;
-                    let col = if active {
-                        accent_a
-                    } else if dark_mode {
-                        Color32::from_rgb(0x47, 0x4D, 0x6E)
-                    } else {
-                        Color32::from_rgb(0xB8, 0xBE, 0xD6)
+                        i as f32 / (count - 1) as f32
                     };
-                    ui.painter()
-                        .circle_filled(dot_c, if active { 3.2 } else { 2.4 }, col);
-                }
-            }
+                    let angle = (start_deg + (end_deg - start_deg) * t).to_radians();
+                    let pos = Pos2::new(
+                        center.x + angle.cos() * fan_r,
+                        center.y + angle.sin() * fan_r,
+                    );
+                    let r_opt = interactive.then(|| {
+                        let hit =
+                            Rect::from_center_size(pos, Vec2::splat(ACTION_CIRCLE_RADIUS * 2.0));
+                        ui.allocate_rect(hit, Sense::click())
+                    });
+                    let hovered = r_opt.as_ref().is_some_and(egui::Response::hovered);
+                    if hovered {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        next_hover = Some(match kind {
+                            RadialKind::NextPage => {
+                                format!("{} ({}/{page_count})", s.ov_more, cur_page + 1)
+                            }
+                            RadialKind::PrevPage => {
+                                format!("{} ({}/{page_count})", s.ov_prev, cur_page + 1)
+                            }
+                            RadialKind::QuickCompress => {
+                                format!(
+                                    "{} ({})",
+                                    s.ov_quick_compress,
+                                    state.quick_compress.summary_badge(s)
+                                )
+                            }
+                            _ => kind.label(lang).to_owned(),
+                        });
+                    }
 
-            // 1-line summary pill directly beneath Metapy (or beneath Mini Stage when active)
-            let summary = summarize_selection_in(&state.paths, state.dup_identical, lang);
-            let pill_bg = if dark_mode {
-                Color32::from_rgb(0x16, 0x19, 0x33)
-            } else {
-                Color32::from_rgb(0xFA, 0xFB, 0xFF)
-            };
-            let pill_text = state.hover_tip.as_deref().unwrap_or(summary.as_str());
-            let pill_y = if ad_active {
-                center.y + 92.0
-            } else {
-                metapy_rect.bottom() + 26.0
-            };
-            let pill_rect =
-                Rect::from_center_size(Pos2::new(center.x, pill_y), Vec2::new(268.0, 26.0));
-            ui.painter()
-                .rect_filled(pill_rect, CornerRadius::same(13), pill_bg);
-            ui.painter().rect_stroke(
-                pill_rect,
-                CornerRadius::same(13),
-                Stroke::new(1.4_f32, palette.border),
-                egui::StrokeKind::Inside,
-            );
-            ui.painter().text(
-                pill_rect.center(),
-                Align2::CENTER_CENTER,
-                pill_text,
-                FontId::proportional(11.0),
-                if state.hover_tip.is_some() {
-                    accent_a
-                } else {
-                    palette.text_primary
-                },
-            );
-
-            // Compact Pocket Out 4-chip action bar beneath the summary pill
-            if state.pocket_menu_open && state.pocket_count > 0 && !state.compress_sheet_open {
-                let target_dir = state
-                    .paths
-                    .first()
-                    .map(|p| {
-                        if p.is_dir() {
-                            p.clone()
-                        } else {
-                            p.parent()
-                                .map(PathBuf::from)
-                                .unwrap_or_else(|| PathBuf::from("."))
-                        }
-                    })
-                    .unwrap_or_else(|| PathBuf::from("."));
-                let bar_y = pill_rect.bottom() + 17.0;
-                let chips: [(&str, bool, OverlayAction); 4] = [
-                    (
-                        s.ov_pocket_copy,
-                        false,
-                        OverlayAction::PocketOutCopy(target_dir.clone()),
-                    ),
-                    (
-                        s.ov_pocket_move,
-                        false,
-                        OverlayAction::PocketOutMove(target_dir),
-                    ),
-                    (s.tab_compress, false, OverlayAction::PocketCompress),
-                    (s.ov_pocket_clear, true, OverlayAction::PocketClear),
-                ];
-                let chip_w = 62.0_f32;
-                let gap = 6.0_f32;
-                let total_w = chips.len() as f32 * chip_w + (chips.len() - 1) as f32 * gap;
-                let start_x = center.x - total_w * 0.5 + chip_w * 0.5;
-                for (idx, (label, is_danger, action)) in chips.into_iter().enumerate() {
-                    let cx = start_x + idx as f32 * (chip_w + gap);
-                    let crect =
-                        Rect::from_center_size(Pos2::new(cx, bar_y), Vec2::new(chip_w, 22.0));
-                    let resp = ui
-                        .allocate_rect(crect, Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let hovered = resp.hovered();
+                    let is_danger = kind == RadialKind::Delete;
                     let bg = if dark_mode {
                         if hovered {
                             Color32::from_rgb(0x22, 0x26, 0x4A)
@@ -910,7 +875,7 @@ fn render_overlay_viewport(
                             Color32::from_rgb(0x16, 0x19, 0x33)
                         }
                     } else if hovered {
-                        Color32::from_rgb(0xEE, 0xF1, 0xFF)
+                        Color32::from_rgb(0xE8, 0xED, 0xFF)
                     } else {
                         Color32::from_rgb(0xFA, 0xFB, 0xFF)
                     };
@@ -926,67 +891,417 @@ fn render_overlay_viewport(
                     } else {
                         palette.text_primary
                     };
-                    ui.painter().rect_filled(crect, CornerRadius::same(11), bg);
-                    ui.painter().rect_stroke(
-                        crect,
-                        CornerRadius::same(11),
-                        Stroke::new(1.2_f32, stroke_col),
-                        egui::StrokeKind::Inside,
-                    );
+
+                    let draw_r = if hovered {
+                        base_circle_r + 2.0
+                    } else {
+                        base_circle_r
+                    };
+                    let stroke_w = if hovered { 1.9_f32 } else { 1.4_f32 };
+                    ui.painter().circle_filled(pos, draw_r, bg);
+                    ui.painter()
+                        .circle_stroke(pos, draw_r, Stroke::new(stroke_w, stroke_col));
+                    if radial_vis > 0.6 {
+                        paint_radial_vector_icon(ui.painter(), pos, kind, fg);
+                    }
+
+                    if r_opt.is_some_and(|r| r.clicked()) {
+                        match kind {
+                            RadialKind::PrevPage => {
+                                next_page = cur_page.saturating_sub(1);
+                                state.phys.poke();
+                            }
+                            RadialKind::NextPage => {
+                                next_page = (cur_page + 1).min(page_count.saturating_sub(1));
+                                state.phys.poke();
+                            }
+                            RadialKind::ExtractFolder => {
+                                if let Some(p) = state.paths.first() {
+                                    emit_action(ctx, tx, OverlayAction::ExtractFolder(p.clone()));
+                                }
+                            }
+                            RadialKind::ExtractHere => {
+                                if let Some(p) = state.paths.first() {
+                                    emit_action(ctx, tx, OverlayAction::ExtractHere(p.clone()));
+                                }
+                            }
+                            RadialKind::Preview => {
+                                if let Some(p) = state.paths.first() {
+                                    emit_action(ctx, tx, OverlayAction::OpenInMain(p.clone()));
+                                }
+                            }
+                            RadialKind::Verify => {
+                                if let Some(p) = state.paths.first() {
+                                    emit_action(ctx, tx, OverlayAction::VerifyArchive(p.clone()));
+                                }
+                            }
+                            RadialKind::ArchiveDiff => {
+                                if state.paths.len() == 2 {
+                                    emit_action(
+                                        ctx,
+                                        tx,
+                                        OverlayAction::DiffArchives(
+                                            state.paths[0].clone(),
+                                            state.paths[1].clone(),
+                                        ),
+                                    );
+                                }
+                            }
+                            RadialKind::ImageDiet => {
+                                state.active_sheet = PouchSheet::ImageDiet;
+                                state.rendered_sheet = PouchSheet::ImageDiet;
+                                state.image_sheet_cfg = state.image_diet;
+                                state.pocket_menu_open = false;
+                                state.ad_started_at = None;
+                                state.ad_content = None;
+                                state.phys.set_speaking(false);
+                                state.phys.poke();
+                                state.phys.spawn_droplets(7, true, mood);
+                            }
+                            RadialKind::QuickCompress => {
+                                state.active_sheet = PouchSheet::None;
+                                emit_action(
+                                    ctx,
+                                    tx,
+                                    OverlayAction::CompressWithConfig {
+                                        paths: state.paths.clone(),
+                                        config: state.quick_compress,
+                                    },
+                                );
+                            }
+                            RadialKind::CompressOptions => {
+                                state.active_sheet = PouchSheet::Compress;
+                                state.rendered_sheet = PouchSheet::Compress;
+                                state.sheet_cfg = state.quick_compress;
+                                state.pocket_menu_open = false;
+                                state.ad_started_at = None;
+                                state.ad_content = None;
+                                state.phys.set_speaking(false);
+                                state.phys.poke();
+                                state.phys.spawn_droplets(7, true, mood);
+                            }
+                            RadialKind::Encrypt => {
+                                emit_action(
+                                    ctx,
+                                    tx,
+                                    OverlayAction::EncryptInMain(state.paths.clone()),
+                                );
+                            }
+                            RadialKind::Pocket => {
+                                emit_action(ctx, tx, OverlayAction::PocketAdd(state.paths.clone()));
+                            }
+                            RadialKind::SendAi => {
+                                emit_action(
+                                    ctx,
+                                    tx,
+                                    OverlayAction::SendToMcpInbox(state.paths.clone()),
+                                );
+                            }
+                            RadialKind::Delete => {
+                                emit_action(
+                                    ctx,
+                                    tx,
+                                    OverlayAction::DeletePaths(state.paths.clone()),
+                                );
+                            }
+                        }
+                    }
+                }
+                state.radial_page = next_page;
+                state.hover_tip = next_hover;
+
+                // Subtle page indicator dots when multiple pages exist
+                let dots_y = if ad_active {
+                    center.y + 72.0
+                } else {
+                    metapy_rect.bottom() + 6.0
+                };
+                if page_count > 1 && radial_vis > 0.5 {
+                    let spacing = 10.0_f32;
+                    let total_w = (page_count.saturating_sub(1)) as f32 * spacing;
+                    let start_x = center.x - total_w * 0.5;
+                    for p_idx in 0..page_count {
+                        let dot_c = Pos2::new(start_x + p_idx as f32 * spacing, dots_y);
+                        let active = p_idx == state.radial_page;
+                        let col = if active {
+                            accent_a
+                        } else if dark_mode {
+                            Color32::from_rgb(0x47, 0x4D, 0x6E)
+                        } else {
+                            Color32::from_rgb(0xB8, 0xBE, 0xD6)
+                        };
+                        ui.painter()
+                            .circle_filled(dot_c, if active { 3.2 } else { 2.4 }, col);
+                    }
+                }
+
+                // 1-line summary pill directly beneath Metapy (or beneath Mini Stage when active)
+                let summary = summarize_selection_in(&state.paths, state.dup_identical, lang);
+                let pill_bg = if dark_mode {
+                    Color32::from_rgb(0x16, 0x19, 0x33)
+                } else {
+                    Color32::from_rgb(0xFA, 0xFB, 0xFF)
+                };
+                let pill_text = state.hover_tip.as_deref().unwrap_or(summary.as_str());
+                let pill_y = if ad_active {
+                    center.y + 92.0
+                } else {
+                    metapy_rect.bottom() + 26.0
+                };
+                let pill_w = 268.0 * radial_vis;
+                let pill_h = 26.0 * (0.6 + 0.4 * radial_vis);
+                let pill_rect =
+                    Rect::from_center_size(Pos2::new(center.x, pill_y), Vec2::new(pill_w, pill_h));
+                ui.painter()
+                    .rect_filled(pill_rect, CornerRadius::same(13), pill_bg);
+                ui.painter().rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(13),
+                    Stroke::new(1.4_f32, palette.border),
+                    egui::StrokeKind::Inside,
+                );
+                if radial_vis > 0.65 {
                     ui.painter().text(
-                        crect.center(),
+                        pill_rect.center(),
                         Align2::CENTER_CENTER,
-                        label,
-                        FontId::proportional(10.0),
-                        fg,
+                        pill_text,
+                        FontId::proportional(11.0),
+                        if state.hover_tip.is_some() {
+                            accent_a
+                        } else {
+                            palette.text_primary
+                        },
                     );
-                    if resp.clicked() {
-                        state.pocket_menu_open = false;
-                        emit_action(tx, action);
+                }
+
+                // Compact Pocket Out 4-chip action bar beneath the summary pill
+                if interactive
+                    && state.pocket_menu_open
+                    && state.pocket_count > 0
+                    && state.active_sheet == PouchSheet::None
+                {
+                    let target_dir = state
+                        .paths
+                        .first()
+                        .map(|p| {
+                            if p.is_dir() {
+                                p.clone()
+                            } else {
+                                p.parent()
+                                    .map(PathBuf::from)
+                                    .unwrap_or_else(|| PathBuf::from("."))
+                            }
+                        })
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let bar_y = pill_rect.bottom() + 17.0;
+                    let chips: [(&str, bool, OverlayAction); 4] = [
+                        (
+                            s.ov_pocket_copy,
+                            false,
+                            OverlayAction::PocketOutCopy(target_dir.clone()),
+                        ),
+                        (
+                            s.ov_pocket_move,
+                            false,
+                            OverlayAction::PocketOutMove(target_dir),
+                        ),
+                        (s.tab_compress, false, OverlayAction::PocketCompress),
+                        (s.ov_pocket_clear, true, OverlayAction::PocketClear),
+                    ];
+                    let chip_w = 62.0_f32;
+                    let gap = 6.0_f32;
+                    let total_w = chips.len() as f32 * chip_w + (chips.len() - 1) as f32 * gap;
+                    let start_x = center.x - total_w * 0.5 + chip_w * 0.5;
+                    for (idx, (label, is_danger, action)) in chips.into_iter().enumerate() {
+                        let cx = start_x + idx as f32 * (chip_w + gap);
+                        let crect =
+                            Rect::from_center_size(Pos2::new(cx, bar_y), Vec2::new(chip_w, 22.0));
+                        let resp = ui
+                            .allocate_rect(crect, Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hovered = resp.hovered();
+                        let bg = if dark_mode {
+                            if hovered {
+                                Color32::from_rgb(0x22, 0x26, 0x4A)
+                            } else {
+                                Color32::from_rgb(0x16, 0x19, 0x33)
+                            }
+                        } else if hovered {
+                            Color32::from_rgb(0xEE, 0xF1, 0xFF)
+                        } else {
+                            Color32::from_rgb(0xFA, 0xFB, 0xFF)
+                        };
+                        let stroke_col = if hovered {
+                            if is_danger { palette.danger } else { accent_a }
+                        } else {
+                            palette.border
+                        };
+                        let fg = if is_danger {
+                            palette.danger
+                        } else if hovered {
+                            accent_a
+                        } else {
+                            palette.text_primary
+                        };
+                        ui.painter().rect_filled(crect, CornerRadius::same(11), bg);
+                        ui.painter().rect_stroke(
+                            crect,
+                            CornerRadius::same(11),
+                            Stroke::new(1.2_f32, stroke_col),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            crect.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            FontId::proportional(10.0),
+                            fg,
+                        );
+                        if resp.clicked() {
+                            state.pocket_menu_open = false;
+                            emit_action(ctx, tx, action);
+                        }
                     }
                 }
             }
 
-            // Inline Mini Compression Options Sheet ("질문지") beneath the summary pill
-            if state.compress_sheet_open {
-                let sheet_top = pill_rect.bottom() + 8.0;
-                let mut cfg = state.sheet_cfg;
-                let act = paint_overlay_compress_sheet(
-                    ui,
-                    Pos2::new(center.x, sheet_top),
-                    &mut cfg,
-                    &palette,
-                    accent_a,
-                    dark_mode,
-                    lang,
+            // Pouch-Pull Compression Options Card pulled out to the right of Metapy
+            if card_t > 0.02 {
+                let card_left = rect.left() + 116.0;
+                let card_w = 304.0_f32;
+                let card_h = 148.0_f32;
+                let card_top = base_center_y - card_h * 0.5;
+                let card_bg = if dark_mode {
+                    Color32::from_rgb(0x15, 0x18, 0x32)
+                } else {
+                    Color32::from_rgb(0xFA, 0xFB, 0xFF)
+                };
+                let card_border = if dark_mode {
+                    Color32::from_rgb(0x4A, 0x52, 0x88)
+                } else {
+                    Color32::from_rgb(0x92, 0x9A, 0xC2)
+                };
+
+                if card_t < 0.78 {
+                    let cur_w = (card_w * card_scale).max(20.0);
+                    let r = Rect::from_min_size(
+                        Pos2::new(card_left, card_top),
+                        Vec2::new(cur_w, card_h),
+                    );
+                    let cr = CornerRadius::same(14);
+                    ui.painter().rect_filled(r, cr, card_bg);
+                    ui.painter().rect_stroke(
+                        r,
+                        cr,
+                        Stroke::new(1.4_f32, card_border),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    let file_count = state.paths.len();
+                    match state.rendered_sheet {
+                        PouchSheet::ImageDiet => {
+                            let mut img_cfg = state.image_sheet_cfg;
+                            let act = paint_overlay_image_diet_sheet(
+                                ui,
+                                Pos2::new(card_left, card_top),
+                                file_count,
+                                &mut img_cfg,
+                                state.exif_audit,
+                                &palette,
+                                accent_a,
+                                dark_mode,
+                                lang,
+                            );
+                            state.image_sheet_cfg = img_cfg;
+                            if act.start_optimize {
+                                state.image_diet = img_cfg;
+                                state.active_sheet = PouchSheet::None;
+                                emit_action(
+                                    ctx,
+                                    tx,
+                                    OverlayAction::OptimizeImages {
+                                        paths: state.paths.clone(),
+                                        opts: img_cfg,
+                                    },
+                                );
+                            } else if act.close {
+                                state.active_sheet = PouchSheet::None;
+                                state.phys.poke();
+                                state.phys.spawn_droplets(5, true, mood);
+                            }
+                        }
+                        PouchSheet::Compress | PouchSheet::None => {
+                            let mut cfg = state.sheet_cfg;
+                            let mut clean_preset = state.clean_preset;
+                            let act = paint_overlay_compress_sheet(
+                                ui,
+                                Pos2::new(card_left, card_top),
+                                file_count,
+                                &mut cfg,
+                                &mut clean_preset,
+                                &palette,
+                                accent_a,
+                                dark_mode,
+                                lang,
+                            );
+                            state.sheet_cfg = cfg;
+                            if clean_preset != state.clean_preset {
+                                state.clean_preset = clean_preset;
+                                emit_action(ctx, tx, OverlayAction::SetCleanPreset(clean_preset));
+                            }
+                            if act.save_default {
+                                state.quick_compress = cfg;
+                                state.phys.poke();
+                                emit_action(ctx, tx, OverlayAction::SaveQuickCompress(cfg));
+                            }
+                            if act.start_compress {
+                                state.active_sheet = PouchSheet::None;
+                                emit_action(
+                                    ctx,
+                                    tx,
+                                    OverlayAction::CompressWithConfig {
+                                        paths: state.paths.clone(),
+                                        config: cfg,
+                                    },
+                                );
+                            } else if act.open_advanced {
+                                state.active_sheet = PouchSheet::None;
+                                emit_action(
+                                    ctx,
+                                    tx,
+                                    OverlayAction::OpenCompressInMain {
+                                        paths: state.paths.clone(),
+                                        config: cfg,
+                                    },
+                                );
+                            } else if act.close {
+                                state.active_sheet = PouchSheet::None;
+                                state.phys.poke();
+                                state.phys.spawn_droplets(5, true, mood);
+                            }
+                        }
+                    }
+                }
+
+                // Opaque squishy jelly paw gripping the left edge of the options card
+                let paw_bob = (state.phys.time_s() * 3.0).sin() * 1.8;
+                let paw_center = Pos2::new(card_left - 2.0, base_center_y + 4.0 + paw_bob);
+                let (c_primary, c_secondary, _) = mood_accent(mood);
+                ui.painter().add(Shape::Ellipse(EllipseShape::filled(
+                    paw_center,
+                    Vec2::new(11.5 * card_scale.max(0.4), 9.5 * card_scale.max(0.4)),
+                    lerp_color(c_primary, c_secondary, 0.45),
+                )));
+                ui.painter().add(Shape::Ellipse(EllipseShape::stroke(
+                    paw_center,
+                    Vec2::new(11.5 * card_scale.max(0.4), 9.5 * card_scale.max(0.4)),
+                    Stroke::new(1.2_f32, lerp_color(c_secondary, Color32::WHITE, 0.45)),
+                )));
+                ui.painter().circle_filled(
+                    paw_center + Vec2::new(-3.0, -3.0),
+                    2.6 * card_scale.max(0.4),
+                    lerp_color(c_secondary, Color32::WHITE, 0.72),
                 );
-                state.sheet_cfg = cfg;
-                if act.save_default {
-                    state.quick_compress = cfg;
-                    state.phys.poke();
-                    emit_action(tx, OverlayAction::SaveQuickCompress(cfg));
-                }
-                if act.start_compress {
-                    state.compress_sheet_open = false;
-                    emit_action(
-                        tx,
-                        OverlayAction::CompressWithConfig {
-                            paths: state.paths.clone(),
-                            config: cfg,
-                        },
-                    );
-                } else if act.open_advanced {
-                    state.compress_sheet_open = false;
-                    emit_action(
-                        tx,
-                        OverlayAction::OpenCompressInMain {
-                            paths: state.paths.clone(),
-                            config: cfg,
-                        },
-                    );
-                } else if act.close {
-                    state.compress_sheet_open = false;
-                }
             }
 
             // Overlay speech bubble & waving mini signboard when Mini Stage ad is active
@@ -1013,11 +1328,14 @@ fn render_overlay_viewport(
             }
         });
 
-    ctx.request_repaint_after(Duration::from_millis(if state.ad_started_at.is_some() {
-        16
-    } else {
-        32
-    }));
+    let animating_sheet = state.sheet_anim > 0.0 && state.sheet_anim < 1.0;
+    ctx.request_repaint_after(Duration::from_millis(
+        if state.ad_started_at.is_some() || animating_sheet {
+            16
+        } else {
+            32
+        },
+    ));
 }
 
 #[derive(Default)]
@@ -1026,6 +1344,29 @@ struct SheetActions {
     save_default: bool,
     start_compress: bool,
     open_advanced: bool,
+}
+
+#[derive(Default)]
+struct ImageSheetActions {
+    close: bool,
+    start_optimize: bool,
+}
+
+fn cycle_clean_preset(p: CleanExcludePreset) -> CleanExcludePreset {
+    match p {
+        CleanExcludePreset::None => CleanExcludePreset::OsJunk,
+        CleanExcludePreset::OsJunk => CleanExcludePreset::DevClean,
+        CleanExcludePreset::DevClean => CleanExcludePreset::None,
+    }
+}
+
+fn cycle_jpeg_quality(q: u8) -> u8 {
+    match q {
+        0..=77 => 82,
+        78..=86 => 90,
+        87..=92 => 95,
+        _ => 75,
+    }
 }
 
 fn draw_sheet_chip(
@@ -1101,10 +1442,13 @@ fn draw_sheet_chip(
     resp.clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_overlay_compress_sheet(
     ui: &mut Ui,
-    top_center: Pos2,
+    top_left: Pos2,
+    file_count: usize,
     cfg: &mut QuickCompressConfig,
+    clean_preset: &mut CleanExcludePreset,
     palette: &CleanroomPalette,
     accent: Color32,
     dark_mode: bool,
@@ -1112,12 +1456,9 @@ fn paint_overlay_compress_sheet(
 ) -> SheetActions {
     let mut act = SheetActions::default();
     let s = tr(lang);
-    let sheet_w = 296.0_f32;
-    let sheet_h = 138.0_f32;
-    let sheet_rect = Rect::from_min_size(
-        Pos2::new(top_center.x - sheet_w * 0.5, top_center.y),
-        Vec2::new(sheet_w, sheet_h),
-    );
+    let sheet_w = 304.0_f32;
+    let sheet_h = 148.0_f32;
+    let sheet_rect = Rect::from_min_size(top_left, Vec2::new(sheet_w, sheet_h));
     // Fully opaque card fill and border for crisp Windows `LWA_COLORKEY` rendering.
     let card_bg = if dark_mode {
         Color32::from_rgb(0x15, 0x18, 0x32)
@@ -1129,7 +1470,7 @@ fn paint_overlay_compress_sheet(
     } else {
         Color32::from_rgb(0x92, 0x9A, 0xC2)
     };
-    let cr = CornerRadius::same(12);
+    let cr = CornerRadius::same(14);
     ui.painter().rect_filled(sheet_rect, cr, card_bg);
     ui.painter().rect_stroke(
         sheet_rect,
@@ -1142,16 +1483,43 @@ fn paint_overlay_compress_sheet(
     let inner_w = sheet_w - 20.0;
     let top = sheet_rect.top();
 
-    // Row 0: Header + current preset badge + close ×
+    // Row 0: Back (`←`) + Header + count chip + current preset badge + close `×`
+    let back_rect = Rect::from_min_size(Pos2::new(left, top + 6.0), Vec2::new(22.0, 18.0));
+    if draw_sheet_chip(ui, back_rect, "←", false, false, accent, palette, 10.5) {
+        act.close = true;
+    }
     ui.painter().text(
-        Pos2::new(left + 2.0, top + 14.0),
+        Pos2::new(back_rect.right() + 6.0, top + 15.0),
         Align2::LEFT_CENTER,
         s.ov_compress_options,
         FontId::proportional(11.0),
         palette.text_primary,
     );
+    let count_rect = Rect::from_min_size(
+        Pos2::new(back_rect.right() + 60.0, top + 7.0),
+        Vec2::new(34.0, 16.0),
+    );
+    ui.painter().rect_filled(
+        count_rect,
+        CornerRadius::same(8),
+        if dark_mode {
+            Color32::from_rgb(0x1C, 0x20, 0x40)
+        } else {
+            Color32::from_rgb(0xEE, 0xF1, 0xFB)
+        },
+    );
+    ui.painter().text(
+        count_rect.center(),
+        Align2::CENTER_CENTER,
+        crate::i18n::fmt_count_short(lang, file_count),
+        FontId::proportional(9.5),
+        palette.text_muted,
+    );
     let badge_text = cfg.summary_badge(s);
-    let badge_rect = Rect::from_min_size(Pos2::new(left + 74.0, top + 6.0), Vec2::new(92.0, 16.0));
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(count_rect.right() + 5.0, top + 7.0),
+        Vec2::new(82.0, 16.0),
+    );
     ui.painter().rect_filled(
         badge_rect,
         CornerRadius::same(8),
@@ -1165,11 +1533,11 @@ fn paint_overlay_compress_sheet(
         badge_rect.center(),
         Align2::CENTER_CENTER,
         badge_text,
-        FontId::proportional(9.5),
+        FontId::proportional(9.3),
         accent,
     );
     let close_rect = Rect::from_center_size(
-        Pos2::new(sheet_rect.right() - 16.0, top + 14.0),
+        Pos2::new(sheet_rect.right() - 16.0, top + 15.0),
         Vec2::splat(18.0),
     );
     let close_resp = ui
@@ -1195,8 +1563,8 @@ fn paint_overlay_compress_sheet(
     let fmt_w = (inner_w - gap * 2.0) / 3.0;
     for (i, &fmt) in QuickCompressFormat::ALL.iter().enumerate() {
         let r = Rect::from_min_size(
-            Pos2::new(left + i as f32 * (fmt_w + gap), top + 28.0),
-            Vec2::new(fmt_w, 22.0),
+            Pos2::new(left + i as f32 * (fmt_w + gap), top + 32.0),
+            Vec2::new(fmt_w, 23.0),
         );
         if draw_sheet_chip(
             ui,
@@ -1216,8 +1584,8 @@ fn paint_overlay_compress_sheet(
     let lvl_w = (inner_w - gap * 3.0) / 4.0;
     for (i, &lvl) in QuickCompressLevel::ALL.iter().enumerate() {
         let r = Rect::from_min_size(
-            Pos2::new(left + i as f32 * (lvl_w + gap), top + 54.0),
-            Vec2::new(lvl_w, 22.0),
+            Pos2::new(left + i as f32 * (lvl_w + gap), top + 60.0),
+            Vec2::new(lvl_w, 23.0),
         );
         if draw_sheet_chip(
             ui,
@@ -1233,13 +1601,13 @@ fn paint_overlay_compress_sheet(
         }
     }
 
-    // Row 3: Toggles + Save Default button
+    // Row 3: Toggles + Clean Preset cycle chip + Save Default button
     let skip_label = if cfg.skip_incompressible {
         format!("✓ {}", s.opt_skip_incomp)
     } else {
         s.opt_skip_incomp.to_owned()
     };
-    let skip_rect = Rect::from_min_size(Pos2::new(left, top + 81.0), Vec2::new(108.0, 21.0));
+    let skip_rect = Rect::from_min_size(Pos2::new(left, top + 88.0), Vec2::new(92.0, 22.0));
     if draw_sheet_chip(
         ui,
         skip_rect,
@@ -1248,17 +1616,15 @@ fn paint_overlay_compress_sheet(
         false,
         accent,
         palette,
-        9.4,
+        9.0,
     ) {
         cfg.skip_incompressible = !cfg.skip_incompressible;
     }
 
+    let mut next_x = skip_rect.right() + 4.0;
     if cfg.format == QuickCompressFormat::Mpch {
-        let align_label = if cfg.align_4k { "✓ 4KB" } else { "4KB" };
-        let align_rect = Rect::from_min_size(
-            Pos2::new(skip_rect.right() + 5.0, top + 81.0),
-            Vec2::new(56.0, 21.0),
-        );
+        let align_label = if cfg.align_4k { "✓ 4K" } else { "4K" };
+        let align_rect = Rect::from_min_size(Pos2::new(next_x, top + 88.0), Vec2::new(42.0, 22.0));
         if draw_sheet_chip(
             ui,
             align_rect,
@@ -1267,16 +1633,32 @@ fn paint_overlay_compress_sheet(
             false,
             accent,
             palette,
-            9.4,
+            9.0,
         ) {
             cfg.align_4k = !cfg.align_4k;
         }
+        next_x = align_rect.right() + 4.0;
     }
 
-    let save_rect = Rect::from_min_size(
-        Pos2::new(sheet_rect.right() - 10.0 - 74.0, top + 81.0),
-        Vec2::new(74.0, 21.0),
-    );
+    let save_w = 64.0_f32;
+    let save_left = sheet_rect.right() - 10.0 - save_w;
+    let clean_w = (save_left - 4.0 - next_x).clamp(48.0, 118.0);
+    let clean_label = format!("✦ {}", clean_preset_short(*clean_preset, s));
+    let clean_rect = Rect::from_min_size(Pos2::new(next_x, top + 88.0), Vec2::new(clean_w, 22.0));
+    if draw_sheet_chip(
+        ui,
+        clean_rect,
+        &clean_label,
+        *clean_preset != CleanExcludePreset::None,
+        false,
+        accent,
+        palette,
+        9.0,
+    ) {
+        *clean_preset = cycle_clean_preset(*clean_preset);
+    }
+
+    let save_rect = Rect::from_min_size(Pos2::new(save_left, top + 88.0), Vec2::new(save_w, 22.0));
     if draw_sheet_chip(
         ui,
         save_rect,
@@ -1285,13 +1667,13 @@ fn paint_overlay_compress_sheet(
         false,
         accent,
         palette,
-        9.4,
+        9.0,
     ) {
         act.save_default = true;
     }
 
     // Row 4: Primary action (압축 시작) + Secondary (상세·암호)
-    let start_rect = Rect::from_min_size(Pos2::new(left, top + 107.0), Vec2::new(154.0, 24.0));
+    let start_rect = Rect::from_min_size(Pos2::new(left, top + 115.0), Vec2::new(158.0, 25.0));
     if draw_sheet_chip(
         ui,
         start_rect,
@@ -1305,8 +1687,8 @@ fn paint_overlay_compress_sheet(
         act.start_compress = true;
     }
     let adv_rect = Rect::from_min_size(
-        Pos2::new(start_rect.right() + 6.0, top + 107.0),
-        Vec2::new(inner_w - 160.0, 24.0),
+        Pos2::new(start_rect.right() + 6.0, top + 115.0),
+        Vec2::new(inner_w - 164.0, 25.0),
     );
     if draw_sheet_chip(
         ui,
@@ -1319,6 +1701,277 @@ fn paint_overlay_compress_sheet(
         10.0,
     ) {
         act.open_advanced = true;
+    }
+
+    act
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_overlay_image_diet_sheet(
+    ui: &mut Ui,
+    top_left: Pos2,
+    file_count: usize,
+    opts: &mut ImageDietOptions,
+    exif_audit: ExifPrivacyAudit,
+    palette: &CleanroomPalette,
+    accent: Color32,
+    dark_mode: bool,
+    lang: UiLanguage,
+) -> ImageSheetActions {
+    let mut act = ImageSheetActions::default();
+    let s = tr(lang);
+    let sheet_w = 304.0_f32;
+    let sheet_h = 148.0_f32;
+    let sheet_rect = Rect::from_min_size(top_left, Vec2::new(sheet_w, sheet_h));
+    // Fully opaque card fill and border for crisp Windows `LWA_COLORKEY` rendering.
+    let card_bg = if dark_mode {
+        Color32::from_rgb(0x15, 0x18, 0x32)
+    } else {
+        Color32::from_rgb(0xFA, 0xFB, 0xFF)
+    };
+    let card_border = if dark_mode {
+        Color32::from_rgb(0x4A, 0x52, 0x88)
+    } else {
+        Color32::from_rgb(0x92, 0x9A, 0xC2)
+    };
+    let cr = CornerRadius::same(14);
+    ui.painter().rect_filled(sheet_rect, cr, card_bg);
+    ui.painter().rect_stroke(
+        sheet_rect,
+        cr,
+        Stroke::new(1.4_f32, card_border),
+        egui::StrokeKind::Inside,
+    );
+
+    let left = sheet_rect.left() + 10.0;
+    let inner_w = sheet_w - 20.0;
+    let top = sheet_rect.top();
+
+    // Row 0: Back (`←`) + Title + count chip + quality badge + close `×`
+    let back_rect = Rect::from_min_size(Pos2::new(left, top + 6.0), Vec2::new(22.0, 18.0));
+    if draw_sheet_chip(ui, back_rect, "←", false, false, accent, palette, 10.5) {
+        act.close = true;
+    }
+    ui.painter().text(
+        Pos2::new(back_rect.right() + 6.0, top + 15.0),
+        Align2::LEFT_CENTER,
+        s.img_diet_title,
+        FontId::proportional(11.0),
+        palette.text_primary,
+    );
+    let count_rect = Rect::from_min_size(
+        Pos2::new(sheet_rect.right() - 10.0 - 18.0 - 4.0 - 34.0, top + 7.0),
+        Vec2::new(34.0, 16.0),
+    );
+    if let Some(exif_txt) = crate::i18n::fmt_exif_badge(
+        lang,
+        exif_audit.gps_files,
+        exif_audit.camera_files,
+        exif_audit.datetime_files,
+    ) {
+        let fg = if exif_audit.gps_files > 0 {
+            palette.warning
+        } else {
+            accent
+        };
+        let bg = if dark_mode {
+            Color32::from_rgb(0x2F, 0x24, 0x16)
+        } else {
+            Color32::from_rgb(0xFE, 0xF3, 0xC7)
+        };
+        let bd = if exif_audit.gps_files > 0 {
+            palette.warning
+        } else {
+            card_border
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(exif_txt, FontId::proportional(8.8), fg);
+        let max_w = (count_rect.left() - 4.0 - (back_rect.right() + 74.0)).max(36.0);
+        let pill_w = (galley.size().x + 10.0).min(max_w);
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(count_rect.left() - 4.0 - pill_w, top + 7.0),
+            Vec2::new(pill_w, 16.0),
+        );
+        ui.painter()
+            .rect_filled(pill_rect, CornerRadius::same(8), bg);
+        ui.painter().rect_stroke(
+            pill_rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, bd),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().with_clip_rect(pill_rect.shrink(1.0)).galley(
+            Pos2::new(
+                pill_rect.center().x - galley.size().x * 0.5,
+                pill_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+    }
+    ui.painter().rect_filled(
+        count_rect,
+        CornerRadius::same(8),
+        if dark_mode {
+            Color32::from_rgb(0x1C, 0x20, 0x40)
+        } else {
+            Color32::from_rgb(0xEE, 0xF1, 0xFB)
+        },
+    );
+    ui.painter().text(
+        count_rect.center(),
+        Align2::CENTER_CENTER,
+        crate::i18n::fmt_count_short(lang, file_count),
+        FontId::proportional(9.5),
+        palette.text_muted,
+    );
+    let close_rect = Rect::from_center_size(
+        Pos2::new(sheet_rect.right() - 16.0, top + 15.0),
+        Vec2::splat(18.0),
+    );
+    let close_resp = ui
+        .allocate_rect(close_rect, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.painter().text(
+        close_rect.center(),
+        Align2::CENTER_CENTER,
+        "×",
+        FontId::proportional(13.0),
+        if close_resp.hovered() {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        },
+    );
+    if close_resp.clicked() {
+        act.close = true;
+    }
+
+    // Row 1: Format selector (자동 / JPEG / WebP / PNG)
+    let gap = 6.0_f32;
+    let fmt_w = (inner_w - gap * 3.0) / 4.0;
+    let formats = [
+        (ImageDietFormat::Auto, s.img_fmt_auto),
+        (ImageDietFormat::Jpeg, "JPEG"),
+        (ImageDietFormat::WebP, "WebP"),
+        (ImageDietFormat::Png, "PNG"),
+    ];
+    for (i, (fmt, lbl)) in formats.into_iter().enumerate() {
+        let r = Rect::from_min_size(
+            Pos2::new(left + i as f32 * (fmt_w + gap), top + 32.0),
+            Vec2::new(fmt_w, 23.0),
+        );
+        if draw_sheet_chip(ui, r, lbl, opts.format == fmt, false, accent, palette, 10.0) {
+            opts.format = fmt;
+        }
+    }
+
+    // Row 2: Max Dim selector (원본 / 2560 / 1920 / 1280)
+    let dims = [
+        (ImageMaxDim::Original, s.img_dim_orig),
+        (ImageMaxDim::Px2560, "2560"),
+        (ImageMaxDim::Px1920, "1920"),
+        (ImageMaxDim::Px1280, "1280"),
+    ];
+    for (i, (dim, lbl)) in dims.into_iter().enumerate() {
+        let r = Rect::from_min_size(
+            Pos2::new(left + i as f32 * (fmt_w + gap), top + 60.0),
+            Vec2::new(fmt_w, 23.0),
+        );
+        if draw_sheet_chip(ui, r, lbl, opts.max_dim == dim, false, accent, palette, 9.8) {
+            opts.max_dim = dim;
+        }
+    }
+
+    // Row 3: EXIF 제거 + (커지면 유지 when !strip_exif) + JPEG quality + overwrite (4-col grid)
+    let show_q = matches!(opts.format, ImageDietFormat::Auto | ImageDietFormat::Jpeg);
+    let show_keep = !opts.strip_exif;
+    let exif_label = if opts.strip_exif {
+        format!("✓ {}", s.img_strip_exif)
+    } else {
+        s.img_strip_exif.to_owned()
+    };
+    let exif_w = if show_keep { fmt_w } else { fmt_w * 2.0 + gap };
+    let exif_rect = Rect::from_min_size(Pos2::new(left, top + 88.0), Vec2::new(exif_w, 22.0));
+    if draw_sheet_chip(
+        ui,
+        exif_rect,
+        &exif_label,
+        opts.strip_exif,
+        false,
+        accent,
+        palette,
+        if show_keep { 8.6 } else { 9.4 },
+    ) {
+        opts.strip_exif = !opts.strip_exif;
+    }
+
+    let mut next_x = exif_rect.right() + gap;
+    if show_keep {
+        let keep_label = if opts.keep_original_if_larger {
+            format!("✓ {}", s.img_keep_original)
+        } else {
+            s.img_keep_original.to_owned()
+        };
+        let keep_rect = Rect::from_min_size(Pos2::new(next_x, top + 88.0), Vec2::new(fmt_w, 22.0));
+        if draw_sheet_chip(
+            ui,
+            keep_rect,
+            &keep_label,
+            opts.keep_original_if_larger,
+            false,
+            accent,
+            palette,
+            8.3,
+        ) {
+            opts.keep_original_if_larger = !opts.keep_original_if_larger;
+        }
+        next_x = keep_rect.right() + gap;
+    }
+
+    let ov_label = if opts.overwrite_original {
+        format!("✓ {}", s.img_overwrite)
+    } else {
+        "_diet".to_owned()
+    };
+    let (ov_x, ov_w) = if show_q {
+        let q_lbl = format!("Q{}", opts.quality);
+        let q_rect = Rect::from_min_size(Pos2::new(next_x, top + 88.0), Vec2::new(fmt_w, 22.0));
+        if draw_sheet_chip(ui, q_rect, &q_lbl, false, false, accent, palette, 9.4) {
+            opts.quality = cycle_jpeg_quality(opts.quality);
+        }
+        (q_rect.right() + gap, fmt_w)
+    } else {
+        (next_x, (sheet_rect.right() - 10.0) - next_x)
+    };
+    let ov_rect = Rect::from_min_size(Pos2::new(ov_x, top + 88.0), Vec2::new(ov_w, 22.0));
+    if draw_sheet_chip(
+        ui,
+        ov_rect,
+        &ov_label,
+        opts.overwrite_original,
+        false,
+        accent,
+        palette,
+        9.0,
+    ) {
+        opts.overwrite_original = !opts.overwrite_original;
+    }
+
+    // Row 4: Primary CTA (다이어트 시작)
+    let start_rect = Rect::from_min_size(Pos2::new(left, top + 115.0), Vec2::new(inner_w, 25.0));
+    if draw_sheet_chip(
+        ui,
+        start_rect,
+        s.img_start,
+        true,
+        true,
+        accent,
+        palette,
+        10.8,
+    ) {
+        act.start_optimize = true;
     }
 
     act
@@ -1463,7 +2116,7 @@ fn paint_overlay_ad_props(
         .on_hover_text(close_tooltip);
     let bubble_r = ui.interact(bubble_rect, ui.id().with("ov_ad_bubble"), Sense::click());
     if close_r.clicked() || bubble_r.secondary_clicked() {
-        emit_action(tx, OverlayAction::DismissAd);
+        emit_action(ui.ctx(), tx, OverlayAction::DismissAd);
         return;
     }
 
@@ -1540,11 +2193,15 @@ fn paint_overlay_ad_props(
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(panel_tooltip);
     if panel_r.secondary_clicked() {
-        emit_action(tx, OverlayAction::DismissAd);
+        emit_action(ui.ctx(), tx, OverlayAction::DismissAd);
         return;
     }
     if panel_r.clicked() {
-        emit_action(tx, OverlayAction::OpenSponsorUrl(content.url.clone()));
+        emit_action(
+            ui.ctx(),
+            tx,
+            OverlayAction::OpenSponsorUrl(content.url.clone()),
+        );
         return;
     }
 
@@ -1639,12 +2296,13 @@ fn paint_overlay_ad_props(
     painter.circle_filled(hand_pos + Vec2::new(-2.0, -2.0), 1.7 * sc, Color32::WHITE);
 }
 
-fn emit_action(tx: &Sender<OverlayAction>, action: OverlayAction) {
+fn emit_action(ctx: &egui::Context, tx: &Sender<OverlayAction>, action: OverlayAction) {
     #[expect(
         clippy::let_underscore_must_use,
         reason = "main UI receiver may close during exit"
     )]
     let _ = tx.send(action);
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
 
 fn paint_radial_vector_icon(painter: &Painter, c: Pos2, kind: RadialKind, col: Color32) {
@@ -1688,6 +2346,33 @@ fn paint_radial_vector_icon(painter: &Painter, c: Pos2, kind: RadialKind, col: C
             painter.add(egui::Shape::line(pts, s));
             painter.line_segment([c + Vec2::new(-2.5, 0.5), c + Vec2::new(-0.5, 2.5)], s);
             painter.line_segment([c + Vec2::new(-0.5, 2.5), c + Vec2::new(3.0, -2.0)], s);
+        }
+        RadialKind::ArchiveDiff => {
+            let left_box = Rect::from_center_size(c + Vec2::new(-3.2, -1.5), Vec2::new(8.5, 10.0));
+            let right_box = Rect::from_center_size(c + Vec2::new(3.2, 1.5), Vec2::new(8.5, 10.0));
+            painter.rect_stroke(left_box, CornerRadius::same(1), s, egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                right_box,
+                CornerRadius::same(1),
+                s,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([c + Vec2::new(-5.5, -2.0), c + Vec2::new(-1.0, -2.0)], s);
+            painter.line_segment([c + Vec2::new(1.0, 1.5), c + Vec2::new(5.5, 1.5)], s);
+            painter.line_segment([c + Vec2::new(3.2, -0.7), c + Vec2::new(3.2, 3.7)], s);
+        }
+        RadialKind::ImageDiet => {
+            let frame = Rect::from_center_size(c, Vec2::new(14.0, 11.5));
+            painter.rect_stroke(frame, CornerRadius::same(2), s, egui::StrokeKind::Inside);
+            painter.circle_stroke(c + Vec2::new(-3.2, -2.2), 1.5, s);
+            let mtn = vec![
+                c + Vec2::new(-5.5, 4.0),
+                c + Vec2::new(-1.0, -0.5),
+                c + Vec2::new(1.8, 2.2),
+                c + Vec2::new(4.0, 0.2),
+                c + Vec2::new(5.8, 4.0),
+            ];
+            painter.add(egui::Shape::line(mtn, s));
         }
         RadialKind::QuickCompress => {
             // Crisp lightning bolt indicating instant pre-configured Quick Compress
@@ -1829,6 +2514,8 @@ mod tests {
             &[PathBuf::from("a.txt"), PathBuf::from("b.txt")],
             true,
             false,
+            true,
+            false,
         );
         let pages = paginate_actions(&actions);
         assert!(pages.len() >= 2);
@@ -1836,6 +2523,36 @@ mod tests {
         assert!(pages[0].contains(&RadialKind::CompressOptions));
         assert!(!pages[0].contains(&RadialKind::Delete));
         assert!(pages[1].contains(&RadialKind::Delete));
+    }
+
+    #[test]
+    fn two_archives_and_images_show_expected_page_zero_actions() {
+        let dir = std::env::temp_dir().join(format!("metapouch_ov_actions_{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let a_zip = dir.join("a.zip");
+        let b_zip = dir.join("b.zip");
+        let img1 = dir.join("one.png");
+        let img2 = dir.join("two.jpg");
+        assert!(std::fs::write(&a_zip, b"a").is_ok());
+        assert!(std::fs::write(&b_zip, b"b").is_ok());
+        assert!(std::fs::write(&img1, b"i1").is_ok());
+        assert!(std::fs::write(&img2, b"i2").is_ok());
+
+        let arc_actions = build_actions(&[a_zip, b_zip], true, false, true, false);
+        let arc_pages = paginate_actions(&arc_actions);
+        assert!(arc_pages[0].contains(&RadialKind::ArchiveDiff));
+
+        let img_actions = build_actions(&[img1.clone(), img2], true, false, true, false);
+        let img_pages = paginate_actions(&img_actions);
+        assert!(img_pages[0].contains(&RadialKind::ImageDiet));
+
+        // Single image shows ImageDiet only when normal_file_popup is enabled.
+        let single_off = build_actions(std::slice::from_ref(&img1), true, false, true, false);
+        assert!(!single_off.contains(&RadialKind::ImageDiet));
+        let single_on = build_actions(std::slice::from_ref(&img1), true, false, true, true);
+        assert!(single_on.contains(&RadialKind::ImageDiet));
+
+        assert!(std::fs::remove_dir_all(&dir).is_ok());
     }
 
     #[test]
@@ -1855,9 +2572,17 @@ mod tests {
         ov.open_compress_sheet(&settings);
         {
             let s = ov.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            assert!(s.compress_sheet_open);
+            assert_eq!(s.active_sheet, PouchSheet::Compress);
+            assert_eq!(s.sheet_anim, 1.0);
             assert_eq!(s.sheet_cfg.format, QuickCompressFormat::Zip);
             assert_eq!(s.sheet_cfg.level, QuickCompressLevel::Max);
+        }
+
+        ov.open_image_diet_sheet(&settings);
+        {
+            let s = ov.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(s.active_sheet, PouchSheet::ImageDiet);
+            assert_eq!(s.sheet_anim, 1.0);
         }
 
         // Changing selection folds the sheet cleanly
@@ -1868,12 +2593,11 @@ mod tests {
             false,
             &settings,
         );
-        assert!(
-            !ov.shared
-                .lock()
-                .map(|s| s.compress_sheet_open)
-                .unwrap_or(true)
-        );
+        {
+            let s = ov.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(s.active_sheet, PouchSheet::None);
+            assert_eq!(s.sheet_anim, 0.0);
+        }
     }
 
     #[test]
@@ -1899,5 +2623,30 @@ mod tests {
 
         ov.clear_ad_stage();
         assert!(!ov.is_ad_stage_active());
+    }
+
+    #[test]
+    fn hide_clears_visible_and_preserves_viewport_open_until_closed() {
+        let settings = MetaPouchSettings::default();
+        let mut ov = OverlayState::new(settings.mood, settings.dark_mode, UiLanguage::Ko, None);
+        assert!(!ov.viewport_open);
+
+        ov.update_selection(
+            vec![PathBuf::from("sample.zip")],
+            (100.0, 100.0),
+            (0.0, 0.0, 1920.0, 1080.0),
+            false,
+            &settings,
+        );
+        ov.viewport_open = true;
+        assert!(ov.visible);
+
+        ov.hide();
+        assert!(!ov.visible);
+        assert!(ov.viewport_open);
+
+        let ctx = egui::Context::default();
+        ov.close_viewport_if_needed(&ctx);
+        assert!(!ov.viewport_open);
     }
 }

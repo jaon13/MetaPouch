@@ -4,9 +4,37 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use walkdir::WalkDir;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{FastArcError, Result};
+use crate::types::CleanExcludePreset;
+
+const MAX_EXCLUDED_SAMPLES: usize = 24;
+
+/// Summary of included and excluded files produced by [`preview_inputs_with_rules`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ExcludeDryRunSummary {
+    pub included_files: usize,
+    pub included_bytes: u64,
+    pub excluded_files: usize,
+    pub excluded_bytes: u64,
+    pub sample_excluded: Vec<String>,
+}
+
+impl ExcludeDryRunSummary {
+    fn record_included(&mut self, bytes: u64) {
+        self.included_files += 1;
+        self.included_bytes = self.included_bytes.saturating_add(bytes);
+    }
+
+    fn record_excluded(&mut self, entry_name: &str, bytes: u64) {
+        self.excluded_files += 1;
+        self.excluded_bytes = self.excluded_bytes.saturating_add(bytes);
+        if self.sample_excluded.len() < MAX_EXCLUDED_SAMPLES {
+            self.sample_excluded.push(entry_name.to_owned());
+        }
+    }
+}
 
 /// Execute `f` inside a cached Rayon thread pool capped at `threads` (minimum 1).
 pub fn run_in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> Result<R> {
@@ -378,8 +406,452 @@ pub struct SourceItem {
     pub modified_unix_secs: i64,
 }
 
+/// Return `true` when an entry with file/directory `name` should be excluded under `preset`.
+#[must_use]
+pub fn should_exclude_entry(name: &str, is_dir: bool, preset: CleanExcludePreset) -> bool {
+    if preset == CleanExcludePreset::None {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    let is_os_junk = if is_dir {
+        lower == "__macosx" || name.starts_with("._")
+    } else {
+        matches!(lower.as_str(), ".ds_store" | "thumbs.db" | "desktop.ini")
+            || lower == "__macosx"
+            || name.starts_with("._")
+    };
+    if is_os_junk {
+        return true;
+    }
+    if preset == CleanExcludePreset::DevClean && is_dir {
+        return matches!(
+            lower.as_str(),
+            ".git"
+                | "node_modules"
+                | "target"
+                | "bin"
+                | "obj"
+                | "__pycache__"
+                | ".venv"
+                | ".next"
+                | ".nuxt"
+                | ".cache"
+                | "dist"
+                | "build"
+                | ".vs"
+                | ".idea"
+        );
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+struct GlobRule {
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    contents_only_prefix_len: Option<usize>,
+    pat_segs: Vec<String>,
+    base_rel: String,
+}
+
+#[inline]
+fn chars_match(pat_ch: char, text_ch: char) -> bool {
+    if cfg!(windows) {
+        pat_ch.eq_ignore_ascii_case(&text_ch)
+    } else {
+        pat_ch == text_ch
+    }
+}
+
+fn match_segment_glob(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || chars_match(p[pi], t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn match_path_segments(pat_segs: &[String], text_segs: &[&str]) -> bool {
+    let tlen = text_segs.len();
+    let mut prev = vec![false; tlen + 1];
+    let mut curr = vec![false; tlen + 1];
+    prev[0] = true;
+    for pat in pat_segs {
+        curr.fill(false);
+        if pat == "**" {
+            curr[0] = prev[0];
+            for ti in 1..=tlen {
+                curr[ti] = prev[ti] || curr[ti - 1];
+            }
+        } else {
+            for ti in 1..=tlen {
+                if prev[ti - 1] && match_segment_glob(pat, text_segs[ti - 1]) {
+                    curr[ti] = true;
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[tlen]
+}
+
+fn parse_glob_rule(raw_line: &str, base_rel: &str) -> Option<GlobRule> {
+    let trimmed = raw_line.trim_end_matches(['\r', '\n']).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (negated, after_bang) = if let Some(rest) = trimmed.strip_prefix("\\!") {
+        (false, format!("!{rest}"))
+    } else if let Some(rest) = trimmed.strip_prefix("\\#") {
+        (false, format!("#{rest}"))
+    } else if trimmed.starts_with('#') {
+        return None;
+    } else if let Some(rest) = trimmed.strip_prefix('!') {
+        (true, rest.to_owned())
+    } else {
+        (false, trimmed.to_owned())
+    };
+
+    let normalized = after_bang.replace('\\', "/");
+    let dir_only = normalized.ends_with('/');
+    let without_trailing = normalized.trim_end_matches('/');
+    if without_trailing.is_empty() {
+        return None;
+    }
+    let has_leading_slash = without_trailing.starts_with('/');
+    let cleaned = without_trailing.trim_start_matches('/');
+    if cleaned.is_empty() {
+        return None;
+    }
+    let anchored = has_leading_slash || cleaned.contains('/');
+    let pat_segs: Vec<String> = cleaned
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_owned)
+        .collect();
+    if pat_segs.is_empty() {
+        return None;
+    }
+    let contents_only_prefix_len = if pat_segs.len() >= 2
+        && pat_segs.last().map(String::as_str) == Some("**")
+        && pat_segs[..pat_segs.len() - 1].iter().all(|s| s != "**")
+    {
+        Some(pat_segs.len() - 1)
+    } else {
+        None
+    };
+
+    Some(GlobRule {
+        negated,
+        dir_only,
+        anchored,
+        contents_only_prefix_len,
+        pat_segs,
+        base_rel: base_rel.to_owned(),
+    })
+}
+
+fn load_ignore_rules(dir: &Path, file_name: &str, base_rel: &str) -> Vec<GlobRule> {
+    let ignore_path = dir.join(file_name);
+    let Ok(content) = fs::read_to_string(ignore_path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter_map(|line| parse_glob_rule(line, base_rel))
+        .collect()
+}
+
+fn rule_matches_target(rule: &GlobRule, rel_to_input: &str, is_dir: bool) -> bool {
+    let scoped = if rule.base_rel.is_empty() {
+        rel_to_input
+    } else if let Some(rest) = rel_to_input.strip_prefix(&rule.base_rel) {
+        if let Some(after_slash) = rest.strip_prefix('/') {
+            after_slash
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+    if scoped.is_empty() {
+        return false;
+    }
+    if rule.dir_only && !is_dir {
+        return false;
+    }
+    if rule.anchored {
+        let text_segs: Vec<&str> = scoped.split('/').filter(|s| !s.is_empty()).collect();
+        if let Some(prefix_len) = rule.contents_only_prefix_len
+            && !is_dir
+            && text_segs.len() <= prefix_len
+        {
+            return false;
+        }
+        match_path_segments(&rule.pat_segs, &text_segs)
+    } else {
+        let Some(basename) = scoped.rsplit('/').next() else {
+            return false;
+        };
+        if rule.pat_segs.len() == 1 {
+            if rule.pat_segs[0] == "**" {
+                true
+            } else {
+                match_segment_glob(&rule.pat_segs[0], basename)
+            }
+        } else {
+            let text_segs: Vec<&str> = scoped.split('/').filter(|s| !s.is_empty()).collect();
+            match_path_segments(&rule.pat_segs, &text_segs)
+        }
+    }
+}
+
+fn eval_rules_excluded(
+    gitignore_rules: &[GlobRule],
+    custom_rules: &[GlobRule],
+    rel_to_input: &str,
+    is_dir: bool,
+) -> bool {
+    let mut excluded = false;
+    for rule in gitignore_rules.iter().chain(custom_rules.iter()) {
+        if rule.negated {
+            if rule_matches_target(rule, rel_to_input, is_dir) {
+                excluded = false;
+            }
+        } else if rule_matches_target(rule, rel_to_input, is_dir) {
+            excluded = true;
+        } else {
+            // Check ancestor directories so positive rules like `build/` or `logs`
+            // also exclude descendants under that directory unless negated later.
+            let mut prefix_end = 0usize;
+            while let Some(pos) = rel_to_input[prefix_end..].find('/') {
+                let ancestor = &rel_to_input[..prefix_end + pos];
+                if rule_matches_target(rule, ancestor, true) {
+                    excluded = true;
+                    break;
+                }
+                prefix_end += pos + 1;
+            }
+        }
+    }
+    excluded
+}
+
+struct CollectCtx<'a> {
+    input_root: &'a Path,
+    entry_root: &'a Path,
+    root_has_name: bool,
+    preset: CleanExcludePreset,
+    respect_gitignore: bool,
+    custom_rules: &'a [GlobRule],
+    ignore_rules: Vec<GlobRule>,
+    items: Vec<SourceItem>,
+    dry_run: Option<&'a mut ExcludeDryRunSummary>,
+}
+
+impl CollectCtx<'_> {
+    fn entry_name_for(&self, path: &Path, is_dir: bool) -> String {
+        let rel = if self.root_has_name && !self.entry_root.as_os_str().is_empty() {
+            path.strip_prefix(self.entry_root).unwrap_or(path)
+        } else {
+            path.strip_prefix(self.input_root).unwrap_or(path)
+        };
+        normalize_entry_name(rel, is_dir)
+    }
+
+    fn rel_to_input(&self, path: &Path) -> String {
+        let rel = path.strip_prefix(self.input_root).unwrap_or(path);
+        normalize_entry_name(rel, false)
+    }
+
+    fn has_negation_in_scope(&self) -> bool {
+        self.ignore_rules.iter().any(|r| r.negated) || self.custom_rules.iter().any(|r| r.negated)
+    }
+
+    fn walk_dir(&mut self, dir: &Path, base_rel: &str, force_excluded: bool) -> Result<()> {
+        let prev_rule_len = self.ignore_rules.len();
+        if !force_excluded {
+            if self.respect_gitignore {
+                let loaded = load_ignore_rules(dir, ".gitignore", base_rel);
+                self.ignore_rules.extend(loaded);
+            }
+            let mpch_loaded = load_ignore_rules(dir, ".mpchignore", base_rel);
+            self.ignore_rules.extend(mpch_loaded);
+        }
+
+        let mut entries: Vec<fs::DirEntry> = Vec::new();
+        for dent in fs::read_dir(dir)? {
+            entries.push(dent?);
+        }
+        entries.sort_by_key(fs::DirEntry::file_name);
+
+        for dent in entries {
+            let ft = dent.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = dent.path();
+            let name = dent.file_name().to_string_lossy().into_owned();
+            let is_dir = ft.is_dir();
+
+            let preset_excluded =
+                force_excluded || should_exclude_entry(&name, is_dir, self.preset);
+            let rel_input = self.rel_to_input(&path);
+            let entry_name = self.entry_name_for(&path, is_dir);
+            if entry_name.is_empty() {
+                continue;
+            }
+
+            if preset_excluded {
+                if is_dir {
+                    if self.dry_run.is_some() {
+                        self.walk_dir(&path, &rel_input, true)?;
+                    }
+                } else if let Some(summary) = self.dry_run.as_deref_mut() {
+                    summary.record_excluded(
+                        &entry_name,
+                        dent.metadata().map(|m| m.len()).unwrap_or(0),
+                    );
+                }
+                continue;
+            }
+
+            let fmeta = dent.metadata()?;
+
+            let excluded =
+                eval_rules_excluded(&self.ignore_rules, self.custom_rules, &rel_input, is_dir);
+
+            if is_dir {
+                if excluded && !self.has_negation_in_scope() {
+                    if self.dry_run.is_some() {
+                        self.walk_dir(&path, &rel_input, true)?;
+                    }
+                    continue;
+                }
+                if self.dry_run.is_some() {
+                    self.walk_dir(&path, &rel_input, false)?;
+                } else if excluded {
+                    let dir_item = SourceItem {
+                        abs_path: path.clone(),
+                        entry_name,
+                        is_dir: true,
+                        size: 0,
+                        modified_unix_secs: mtime_unix_secs(&fmeta),
+                    };
+                    let insert_idx = self.items.len();
+                    self.walk_dir(&path, &rel_input, false)?;
+                    if self.items.len() > insert_idx {
+                        self.items.insert(insert_idx, dir_item);
+                    }
+                } else {
+                    self.items.push(SourceItem {
+                        abs_path: path.clone(),
+                        entry_name,
+                        is_dir: true,
+                        size: 0,
+                        modified_unix_secs: mtime_unix_secs(&fmeta),
+                    });
+                    self.walk_dir(&path, &rel_input, false)?;
+                }
+            } else if excluded {
+                if let Some(summary) = self.dry_run.as_deref_mut() {
+                    summary.record_excluded(&entry_name, fmeta.len());
+                }
+            } else if let Some(summary) = self.dry_run.as_deref_mut() {
+                summary.record_included(fmeta.len());
+            } else {
+                self.items.push(SourceItem {
+                    abs_path: path,
+                    entry_name,
+                    is_dir: false,
+                    size: fmeta.len(),
+                    modified_unix_secs: mtime_unix_secs(&fmeta),
+                });
+            }
+        }
+
+        self.ignore_rules.truncate(prev_rule_len);
+        Ok(())
+    }
+}
+
 /// Walk input files/directories deterministically and return normalized `SourceItem`s.
 pub fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<SourceItem>> {
+    collect_inputs_with_rules(inputs, CleanExcludePreset::None, false, &[])
+}
+
+/// Walk input files/directories deterministically, pruning excluded entries upfront
+/// according to `preset`.
+pub fn collect_inputs_filtered(
+    inputs: &[PathBuf],
+    preset: CleanExcludePreset,
+) -> Result<Vec<SourceItem>> {
+    collect_inputs_with_rules(inputs, preset, false, &[])
+}
+
+/// Walk input files/directories deterministically while applying `preset`, optional
+/// per-directory `.gitignore` rules, always-loaded `.mpchignore` rules, and caller-supplied
+/// glob `custom_excludes`.
+pub fn collect_inputs_with_rules(
+    inputs: &[PathBuf],
+    preset: CleanExcludePreset,
+    respect_gitignore: bool,
+    custom_excludes: &[String],
+) -> Result<Vec<SourceItem>> {
+    collect_inputs_inner(inputs, preset, respect_gitignore, custom_excludes, None)
+}
+
+/// Dry-run traversal returning included/excluded file counts, byte totals, and up to
+/// 24 sample excluded paths without creating any archive.
+pub fn preview_inputs_with_rules(
+    inputs: &[PathBuf],
+    preset: CleanExcludePreset,
+    respect_gitignore: bool,
+    custom_excludes: &[String],
+) -> Result<ExcludeDryRunSummary> {
+    let mut summary = ExcludeDryRunSummary::default();
+    let _items = collect_inputs_inner(
+        inputs,
+        preset,
+        respect_gitignore,
+        custom_excludes,
+        Some(&mut summary),
+    )?;
+    Ok(summary)
+}
+
+fn collect_inputs_inner(
+    inputs: &[PathBuf],
+    preset: CleanExcludePreset,
+    respect_gitignore: bool,
+    custom_excludes: &[String],
+    mut dry_run: Option<&mut ExcludeDryRunSummary>,
+) -> Result<Vec<SourceItem>> {
+    let custom_rules: Vec<GlobRule> = custom_excludes
+        .iter()
+        .filter_map(|raw| parse_glob_rule(raw, ""))
+        .collect();
     let mut items = Vec::new();
     for input in inputs {
         let meta = fs::metadata(input)?;
@@ -391,43 +863,59 @@ pub fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<SourceItem>> {
                 })?
                 .to_string_lossy()
                 .into_owned();
-            items.push(SourceItem {
-                abs_path: input.clone(),
-                entry_name: name,
-                is_dir: false,
-                size: meta.len(),
-                modified_unix_secs: mtime_unix_secs(&meta),
-            });
-        } else if meta.is_dir() {
-            let root = input.parent().unwrap_or_else(|| Path::new(""));
-            let root_has_name = input.file_name().is_some();
-            for dent in WalkDir::new(input).follow_links(false).sort_by_file_name() {
-                let dent = dent.map_err(|e| FastArcError::Io(io::Error::other(e)))?;
-                let path = dent.path();
-                let rel = if root_has_name && !root.as_os_str().is_empty() {
-                    path.strip_prefix(root).unwrap_or(path)
-                } else {
-                    path.strip_prefix(input).unwrap_or(path)
-                };
-                if rel.as_os_str().is_empty() {
-                    continue;
+            if should_exclude_entry(&name, false, preset)
+                || eval_rules_excluded(&[], &custom_rules, &name, false)
+            {
+                if let Some(summary) = dry_run.as_deref_mut() {
+                    summary.record_excluded(&name, meta.len());
                 }
-                let fmeta = dent
-                    .metadata()
-                    .map_err(|e| FastArcError::Io(io::Error::other(e)))?;
-                let is_dir = fmeta.is_dir();
-                let entry_name = normalize_entry_name(rel, is_dir);
-                if entry_name.is_empty() {
-                    continue;
-                }
+                continue;
+            }
+            if let Some(summary) = dry_run.as_deref_mut() {
+                summary.record_included(meta.len());
+            } else {
                 items.push(SourceItem {
-                    abs_path: path.to_path_buf(),
-                    entry_name,
-                    is_dir,
-                    size: if is_dir { 0 } else { fmeta.len() },
-                    modified_unix_secs: mtime_unix_secs(&fmeta),
+                    abs_path: input.clone(),
+                    entry_name: name,
+                    is_dir: false,
+                    size: meta.len(),
+                    modified_unix_secs: mtime_unix_secs(&meta),
                 });
             }
+        } else if meta.is_dir() {
+            let entry_root = input.parent().unwrap_or_else(|| Path::new(""));
+            let root_has_name = input.file_name().is_some();
+            let mut ctx = CollectCtx {
+                input_root: input,
+                entry_root,
+                root_has_name,
+                preset,
+                respect_gitignore,
+                custom_rules: &custom_rules,
+                ignore_rules: Vec::new(),
+                items: Vec::new(),
+                dry_run: dry_run.as_deref_mut(),
+            };
+            if root_has_name && ctx.dry_run.is_none() {
+                let root_name = normalize_entry_name(
+                    input
+                        .file_name()
+                        .map(Path::new)
+                        .unwrap_or_else(|| Path::new("")),
+                    true,
+                );
+                if !root_name.is_empty() {
+                    ctx.items.push(SourceItem {
+                        abs_path: input.clone(),
+                        entry_name: root_name,
+                        is_dir: true,
+                        size: 0,
+                        modified_unix_secs: mtime_unix_secs(&meta),
+                    });
+                }
+            }
+            ctx.walk_dir(input, "", false)?;
+            items.extend(ctx.items);
         }
     }
     Ok(items)

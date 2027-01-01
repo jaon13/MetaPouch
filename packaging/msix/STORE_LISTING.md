@@ -54,7 +54,7 @@ powershell -ExecutionPolicy Bypass -File packaging/msix/build_msix.ps1
 ## 3. Auto-Updates & Remote Direct-Sponsor Feed
 
 - **App Binary Auto-Updates (MSIX)**: When distributed through Microsoft Store, Windows automatically downloads and installs new MSIX releases uploaded to Partner Center. When `feed/metapouch_feed.json` reports a newer `latest_version`, **Meta-Pouch** also shows a subtle `↑ v<ver>` badge that opens the Store product page (`ms-windows-store://pdp/?productid=9N3NNPJR0C6P`) for packaged builds or GitHub Releases for standalone builds.
-- **Dynamic Direct-Sponsor Copy (`feed/metapouch_feed.json`)**: When **"Auto-check updates & sponsor slot"** is ON (default), the app fetches a static HTTPS JSON manifest (`64 KiB` max, 6-hour local cache) over WinHTTP with zero ad SDKs, zero cookies, and zero tracking. Sponsor appearances obey a persistent **1-hour cooldown** and auto-dismiss within **15 seconds** (13.5s) in both the main window and the Explorer overlay Mini Stage (`미니 무대`). Users can dismiss instantly via `×`, right-click, `Esc`, or any action button, and toggle the online feed anytime in **Modules**.
+- **Dynamic Direct-Sponsor Copy (`feed/metapouch_feed.json`)**: When **"Auto-check updates & sponsor slot"** is ON (default), the app fetches a static HTTPS JSON manifest (`64 KiB` max, 6-hour local cache) over WinHTTP with zero ad SDKs, zero cookies, and zero tracking. Sponsor appearances obey a persistent **1-hour cooldown**, auto-dismiss within **15 seconds** (13.5s), and appear **only inside the main Meta-Pouch window** (never inside the Windows Explorer overlay). Users can dismiss instantly via `×`, right-click, `Esc`, or any action button, and toggling the setting OFF in **Modules** disables both remote fetching and sponsor card display.
 - **Public Hosting**: `feed/metapouch_feed.json`, `PRIVACY.md`, and `LICENSE-COMMERCIAL.md` are publicly hosted at [`https://github.com/jaon13/MetaPouch-Public`](https://github.com/jaon13/MetaPouch-Public) (`https://raw.githubusercontent.com/jaon13/MetaPouch-Public/main/feed/metapouch_feed.json`), while the application source code stays in the private repository. You can override the feed URL at runtime with `METAPOUCH_FEED_URL` (HTTPS only) or update `DEFAULT_FEED_URL` in `crates/fastarc-gui/src/feed.rs` before releasing.
 
 ---
@@ -87,8 +87,8 @@ msstore publish dist\Meta-Pouch_0.1.0.0_x64.msix --appId 9N3NNPJR0C6P
   • 매타피(Metapy) 3D 젤리 GUI & Windows 탐색기 미니 오버레이 (압축 파일·다중 선택 시에만 자동 표시, 우클릭 즉시 숨김, 확인 후 휴지통 안전 이동)
   • 로컬 우선 동작 (외부 광고 SDK·텔레메트리·개인정보 수집 없음; 선택적 읽기 전용 업데이트/스폰서 JSON은 설정에서 ON/OFF 가능)
   • 전면 무료 라이선스: 개인·학생·비영리 단체는 물론 **모든 기업(중소·중견·대기업 포함) 및 정부·공공기관**까지 무료
-  • 운영 모델: 추적 없는 매타피 직접 스폰서·광고(1시간 쿨다운, 회당 15초 이내 자동 퇴장) / 추후 필요 시 광고 제거 + 오프라인 배포·기술 지원(Pro) 유료 옵션 별도 제공
-  • 스폰서·광고 및 선택적 Pro 옵션 문의: https://github.com/jaon13/MetaPouch-Public/issues
+  • 운영 모델: 추적 없는 매타피 직접 스폰서·광고(메인 창 내부 전용, 1시간 쿨다운, 회당 15초 이내 자동 퇴장, 모듈 설정에서 OFF 시 원격 조회 및 표시 중단)
+  • 스폰서·광고 및 피드백 문의: https://github.com/jaon13/MetaPouch-Public/issues
 
 ### English (`en-US`)
 
@@ -106,14 +106,15 @@ msstore publish dist\Meta-Pouch_0.1.0.0_x64.msix --appId 9N3NNPJR0C6P
   • Interactive Metapy 3D glass-jelly GUI & Windows Explorer overlay assistant (shows only on archives or multi-select, instant right-click dismiss, safe confirmation + Recycle Bin move)
   • Local-first & private (zero third-party ad SDKs, zero telemetry, zero file uploads; optional read-only update/sponsor JSON toggleable in Modules)
   • Completely free for everyone: personal, student, non-profit, **all businesses (SMBs to large enterprises)**, and **government/public institutions**
-  • Funded by brief, tracking-free direct Metapy sponsorships (1-hour cooldown, ≤15s auto-exit); optional paid **Pro** plan for ad-free builds, offline deployment, and SLA support
-  • Sponsorship & optional Pro inquiries: https://github.com/jaon13/MetaPouch-Public/issues
+  • Funded by brief, tracking-free direct Metapy sponsorships (main window only, 1-hour cooldown, ≤15s auto-exit; turning the Modules toggle OFF disables both remote feed fetching and sponsor cards)
+  • Sponsorship & feedback inquiries: https://github.com/jaon13/MetaPouch-Public/issues
 
 ---
 
 ## 6. Certification & Compliance Checklist
 
 - **Privacy Policy URL**: `https://github.com/jaon13/MetaPouch-Public/blob/main/PRIVACY.md`
+- **`Contains ads` (광고 포함 여부)**: Must select **`Yes` (`예`)** in Partner Center submission (direct tracking-free sponsor slot is shown inside the main window).
 - **IARC Age Rating**: Utility app — no violence, no gambling, no user-generated content, no location sharing, no purchases (Everyone / 전체이용가).
 - **Restricted Capability Justification (`runFullTrust`)**:
   > Meta-Pouch is a Win32 desktop file compression and encryption utility built in Rust (`metapouch-gui.exe` + `metapouch.exe` CLI). It requires `runFullTrust` to read/write user-selected archive files on disk, show a non-activating Windows Explorer floating action overlay (`SetWinEventHook` / `IShellWindows` / `WH_MOUSE_LL` right-click dismissal), move user-confirmed items to the Windows Recycle Bin (`SHFileOperationW` with `FOF_ALLOWUNDO`), host a system tray icon (`Shell_NotifyIconW`), and optionally fetch a read-only static HTTPS JSON file (`feed/metapouch_feed.json`) for version check and direct-sponsor text (no user data or tracking sent).

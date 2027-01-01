@@ -11,8 +11,8 @@ use cab::{Cabinet, CabinetBuilder, CompressionType};
 
 use crate::error::{FastArcError, Result};
 use crate::io_util::{
-    SourceItem, build_filter_set, collect_inputs, is_likely_incompressible, matches_filter,
-    sanitize_archive_path,
+    SourceItem, build_filter_set, collect_inputs_with_rules, is_likely_incompressible,
+    matches_filter, sanitize_archive_path,
 };
 use crate::types::{
     CancelToken, CodecId, CompressOptions, EntryMeta, ExtractOptions, FormatId, OperationStats,
@@ -131,7 +131,12 @@ pub fn compress_cab(
     cancel: &CancelToken,
 ) -> Result<OperationStats> {
     let started = Instant::now();
-    let items = collect_inputs(inputs)?;
+    let items = collect_inputs_with_rules(
+        inputs,
+        opts.clean_preset,
+        opts.respect_gitignore,
+        &opts.custom_excludes,
+    )?;
     let files: Vec<_> = items.into_iter().filter(|it| !it.is_dir).collect();
 
     if let Some(parent) = output.parent()

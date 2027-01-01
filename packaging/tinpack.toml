@@ -1,0 +1,68 @@
+[app]
+id = "jaon13.MetaPouch"
+name = "Meta-Pouch"
+version = "0.1.0"
+publisher = "Kim Jae-eon"
+description_ko = "매타피(Metapy)와 함께하는 초고속 순수 Rust 멀티코어 압축·암호화 유틸리티"
+description_en = "Fast pure-Rust multi-core archive compression and encryption workbench with Metapy"
+homepage = "https://github.com/jaon13/MetaPouch-Public"
+support_url = "https://github.com/jaon13/MetaPouch-Public/issues"
+
+[install]
+scope = "selectable"
+default_scope = "per_user"
+default_dir_per_user = "${scope_local_app_data}\\Meta-Pouch"
+default_dir_per_machine = "${scope_program_files}\\Meta-Pouch"
+launch_exe = "metapouch-gui.exe"
+launch_args = ["--tray"]
+arp_icon = "${install_dir}\\metapouch-gui.exe"
+min_os_build = 19041
+required_space_mb = 60
+single_instance_mutex = "Global\\jaon13.MetaPouch.Setup"
+
+[branding]
+accent_color = "#0EA5E9"
+theme = "system"
+icon = "assets/metapouch_app.ico"
+logo = "assets/metapouch_logo.png"
+
+[i18n]
+default_locale = "auto"
+supported = ["ko", "en"]
+
+[backup]
+enabled = true
+auto_before_upgrade = true
+auto_before_uninstall = false
+max_snapshots = 5
+
+[[components]]
+id = "core"
+name_ko = "Meta-Pouch 핵심 프로그램"
+name_en = "Meta-Pouch Core Workbench"
+description_ko = "metapouch-gui, metapouch CLI, 번들 폰트 및 라이선스 문서"
+description_en = "metapouch-gui, metapouch CLI, bundled fonts, and legal notices"
+source = "payload"
+required = true
+default_selected = true
+
+[[env]]
+scope = "auto"
+name = "PATH"
+mode = "append_path"
+value = "${install_dir}"
+
+[[shortcuts]]
+location = "start_menu"
+name = "Meta-Pouch"
+target = "${install_dir}\\metapouch-gui.exe"
+working_dir = "${install_dir}"
+component = "core"
+
+[[associations]]
+kind = "extension"
+pattern = ".mpch"
+prog_id = "MetaPouch.mpch"
+description = "Meta-Pouch Archive"
+open_command = "\"${install_dir}\\metapouch-gui.exe\" \"%1\""
+component = "core"

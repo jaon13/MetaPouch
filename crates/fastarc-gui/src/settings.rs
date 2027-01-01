@@ -2,10 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use fastarc_core::{CodecId, CompressOptions, FormatId};
+use fastarc_core::{CleanExcludePreset, CodecId, CompressOptions, FormatId};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::LanguagePref;
+use crate::image_diet::ImageDietOptions;
 
 /// Pre-configured format used by the Explorer overlay Quick Compress button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -134,9 +135,88 @@ impl Default for QuickCompressConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Split a user-entered exclude pattern string on commas, semicolons, or whitespace.
+#[must_use]
+pub fn parse_custom_excludes(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Quick exclude-rule presets for common developer and photography workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExcludeProfile {
+    Rust,
+    Node,
+    Unity,
+    Photo,
+}
+
+impl ExcludeProfile {
+    pub const ALL: &'static [Self] = &[Self::Rust, Self::Node, Self::Unity, Self::Photo];
+
+    #[must_use]
+    pub const fn patterns(self) -> &'static [&'static str] {
+        match self {
+            Self::Rust => &["target/", "*.rlib", "*.pdb"],
+            Self::Node => &["node_modules/", ".next/", "dist/", "*.log"],
+            Self::Unity => &["Library/", "Temp/", "Logs/", "Obj/", "Builds/"],
+            Self::Photo => &["*.xmp", "*.lrprev", "*.thm", "Thumbs.db", ".DS_Store"],
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self, s: &crate::i18n::Strings) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::Node => "Node",
+            Self::Unity => "Unity",
+            Self::Photo => s.exclude_profile_photo,
+        }
+    }
+
+    /// Returns `true` when every glob pattern in this profile is already present in `raw`.
+    #[must_use]
+    pub fn is_active_in(self, raw: &str) -> bool {
+        let existing = parse_custom_excludes(raw);
+        self.patterns()
+            .iter()
+            .all(|pat| existing.iter().any(|e| e == pat))
+    }
+
+    /// Toggle this profile's patterns inside a comma-separated `custom_excludes` string.
+    #[must_use]
+    pub fn toggle_in(self, raw: &str) -> String {
+        let mut items = parse_custom_excludes(raw);
+        if self.is_active_in(raw) {
+            let pats = self.patterns();
+            items.retain(|item| !pats.iter().any(|p| p == item));
+        } else {
+            for &pat in self.patterns() {
+                if !items.iter().any(|existing| existing == pat) {
+                    items.push(pat.to_owned());
+                }
+            }
+        }
+        items.join(", ")
+    }
+}
+
 impl QuickCompressConfig {
     #[must_use]
-    pub fn to_compress_options(self, threads: Option<usize>) -> CompressOptions {
+    pub fn to_compress_options(
+        self,
+        threads: Option<usize>,
+        clean_preset: CleanExcludePreset,
+        respect_gitignore: bool,
+        custom_excludes: Vec<String>,
+    ) -> CompressOptions {
         let format = self.format.format_id();
         CompressOptions {
             format: Some(format),
@@ -146,6 +226,9 @@ impl QuickCompressConfig {
             chunk_size: self.level.chunk_size(),
             align_4k: format == FormatId::Mpch && self.align_4k,
             skip_incompressible: self.skip_incompressible,
+            clean_preset,
+            respect_gitignore,
+            custom_excludes,
             ..CompressOptions::default()
         }
     }
@@ -241,6 +324,14 @@ pub struct MetaPouchSettings {
     pub last_ad_shown_unix_secs: u64,
     pub start_with_windows: bool,
     pub quick_compress: QuickCompressConfig,
+    pub smart_extract: bool,
+    pub trash_after_extract: bool,
+    pub clean_preset: CleanExcludePreset,
+    #[serde(default = "default_true")]
+    pub respect_gitignore: bool,
+    #[serde(default)]
+    pub custom_excludes: String,
+    pub image_diet: ImageDietOptions,
 }
 
 impl Default for MetaPouchSettings {
@@ -262,6 +353,12 @@ impl Default for MetaPouchSettings {
             last_ad_shown_unix_secs: 0,
             start_with_windows: false,
             quick_compress: QuickCompressConfig::default(),
+            smart_extract: true,
+            trash_after_extract: false,
+            clean_preset: CleanExcludePreset::OsJunk,
+            respect_gitignore: true,
+            custom_excludes: String::new(),
+            image_diet: ImageDietOptions::default(),
         }
     }
 }
@@ -323,14 +420,15 @@ impl MetaPouchSettings {
     }
 
     fn load_from(path: &Path) -> Self {
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        let Ok(raw_full) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        let saved_version = serde_json::from_str::<serde_json::Value>(&raw)
+        let raw = raw_full.strip_prefix('\u{FEFF}').unwrap_or(&raw_full);
+        let saved_version = serde_json::from_str::<serde_json::Value>(raw)
             .ok()
             .and_then(|v| v.get("schema_version").and_then(serde_json::Value::as_u64))
             .unwrap_or(0);
-        let mut settings = serde_json::from_str::<Self>(&raw).unwrap_or_default();
+        let mut settings = serde_json::from_str::<Self>(raw).unwrap_or_default();
         if saved_version < 2 {
             // Migrate legacy default where `normal_file_popup` was unintentionally ON.
             settings.normal_file_popup = false;
@@ -427,6 +525,19 @@ mod tests {
                 skip_incompressible: false,
                 align_4k: false,
             },
+            smart_extract: false,
+            trash_after_extract: true,
+            clean_preset: CleanExcludePreset::DevClean,
+            respect_gitignore: false,
+            custom_excludes: "*.log, secret/**".to_owned(),
+            image_diet: ImageDietOptions {
+                format: crate::image_diet::ImageDietFormat::WebP,
+                quality: 90,
+                max_dim: crate::image_diet::ImageMaxDim::Px1280,
+                strip_exif: true,
+                overwrite_original: true,
+                keep_original_if_larger: false,
+            },
         };
         let save_res = custom.save_to(&path);
         assert!(save_res.is_ok());
@@ -440,6 +551,12 @@ mod tests {
         assert_eq!(migrated.schema_version, 2);
         assert!(!migrated.normal_file_popup);
         assert!(migrated.mpch_file_assoc);
+        assert!(migrated.smart_extract);
+        assert!(!migrated.trash_after_extract);
+        assert_eq!(migrated.clean_preset, CleanExcludePreset::OsJunk);
+        assert!(migrated.respect_gitignore);
+        assert!(migrated.custom_excludes.is_empty());
+        assert_eq!(migrated.image_diet, ImageDietOptions::default());
 
         // Partial JSON keeps defaults for unspecified fields
         assert!(std::fs::write(&path, r#"{"mood":"Aurora"}"#).is_ok());
@@ -452,6 +569,12 @@ mod tests {
         assert_eq!(partial.language, LanguagePref::Auto);
         assert!(partial.online_feed_enabled);
         assert_eq!(partial.last_ad_shown_unix_secs, 0);
+        assert!(partial.smart_extract);
+        assert!(!partial.trash_after_extract);
+        assert_eq!(partial.clean_preset, CleanExcludePreset::OsJunk);
+        assert!(partial.respect_gitignore);
+        assert!(partial.custom_excludes.is_empty());
+        assert_eq!(partial.image_diet, ImageDietOptions::default());
 
         // Corrupt JSON falls back cleanly to Default
         assert!(std::fs::write(&path, "{not valid json").is_ok());
@@ -480,13 +603,16 @@ mod tests {
         assert!(cfg.skip_incompressible);
         assert!(!cfg.align_4k);
 
-        let opts = cfg.to_compress_options(None);
+        let opts = cfg.to_compress_options(None, CleanExcludePreset::OsJunk, true, Vec::new());
         assert_eq!(opts.format, Some(FormatId::Mpch));
         assert_eq!(opts.codec, Some(CodecId::Zstd));
         assert_eq!(opts.level, Some(9));
         assert_eq!(opts.chunk_size, 4 * 1024 * 1024);
         assert!(!opts.align_4k);
         assert!(opts.skip_incompressible);
+        assert_eq!(opts.clean_preset, CleanExcludePreset::OsJunk);
+        assert!(opts.respect_gitignore);
+        assert!(opts.custom_excludes.is_empty());
 
         let store_cfg = QuickCompressConfig {
             format: QuickCompressFormat::Zip,
@@ -494,12 +620,22 @@ mod tests {
             skip_incompressible: false,
             align_4k: true,
         };
-        let store_opts = store_cfg.to_compress_options(Some(4));
+        let excludes = parse_custom_excludes("*.log, secret/**;  *.tmp\nbuild/");
+        assert_eq!(excludes, vec!["*.log", "secret/**", "*.tmp", "build/"]);
+        let store_opts = store_cfg.to_compress_options(
+            Some(4),
+            CleanExcludePreset::DevClean,
+            false,
+            excludes.clone(),
+        );
         assert_eq!(store_opts.format, Some(FormatId::Zip));
         assert_eq!(store_opts.codec, Some(CodecId::Store));
         assert_eq!(store_opts.level, Some(0));
         assert_eq!(store_opts.threads, Some(4));
         assert!(!store_opts.align_4k);
+        assert_eq!(store_opts.clean_preset, CleanExcludePreset::DevClean);
+        assert!(!store_opts.respect_gitignore);
+        assert_eq!(store_opts.custom_excludes, excludes);
 
         let partial: QuickCompressConfig =
             serde_json::from_str(r#"{"format":"Zip"}"#).unwrap_or_default();
@@ -507,5 +643,58 @@ mod tests {
         assert_eq!(partial.level, QuickCompressLevel::Normal);
         assert!(partial.skip_incompressible);
         assert!(!partial.align_4k);
+    }
+
+    #[test]
+    fn load_from_strips_optional_utf8_bom() {
+        let unique = format!(
+            "metapouch_bom_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let dir = std::env::temp_dir().join(unique);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let path = dir.join("settings.json");
+
+        let json_with_bom = "\u{FEFF}{\"schema_version\":2,\"mood\":\"Peach\",\"dark_mode\":false,\"custom_excludes\":\"*.tmp\"}";
+        assert!(std::fs::write(&path, json_with_bom).is_ok());
+        let loaded = MetaPouchSettings::load_from(&path);
+        assert_eq!(loaded.mood, JellyMood::Peach);
+        assert!(!loaded.dark_mode);
+        assert_eq!(loaded.custom_excludes, "*.tmp");
+        assert_eq!(loaded.schema_version, 2);
+
+        let legacy_bom = "\u{FEFF}{\"mood\":\"Azure\",\"normal_file_popup\":true}";
+        assert!(std::fs::write(&path, legacy_bom).is_ok());
+        let migrated = MetaPouchSettings::load_from(&path);
+        assert_eq!(migrated.mood, JellyMood::Azure);
+        assert_eq!(migrated.schema_version, 2);
+        assert!(!migrated.normal_file_popup);
+
+        assert!(std::fs::remove_dir_all(&dir).is_ok());
+    }
+
+    #[test]
+    fn exclude_profile_toggles_cleanly() {
+        let mut raw = String::new();
+        assert!(!ExcludeProfile::Rust.is_active_in(&raw));
+        raw = ExcludeProfile::Rust.toggle_in(&raw);
+        assert!(ExcludeProfile::Rust.is_active_in(&raw));
+        assert!(raw.contains("target/"));
+
+        raw = ExcludeProfile::Photo.toggle_in(&raw);
+        assert!(ExcludeProfile::Rust.is_active_in(&raw));
+        assert!(ExcludeProfile::Photo.is_active_in(&raw));
+
+        raw = ExcludeProfile::Rust.toggle_in(&raw);
+        assert!(!ExcludeProfile::Rust.is_active_in(&raw));
+        assert!(ExcludeProfile::Photo.is_active_in(&raw));
+
+        raw = ExcludeProfile::Unity.toggle_in(&raw);
+        assert!(ExcludeProfile::Unity.is_active_in(&raw));
+        raw = ExcludeProfile::Node.toggle_in(&raw);
+        assert!(ExcludeProfile::Node.is_active_in(&raw));
     }
 }

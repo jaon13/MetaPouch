@@ -572,6 +572,16 @@ pub struct ArchiveInfo {
     pub cipher: CipherId,
 }
 
+/// Preset controlling automatic exclusion of OS junk or development artifacts when archiving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanExcludePreset {
+    #[default]
+    None,
+    OsJunk,
+    DevClean,
+}
+
 /// Default block/chunk size (2 MiB) for parallel chunked compression.
 pub const DEFAULT_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
@@ -588,6 +598,9 @@ pub struct CompressOptions {
     pub align_4k: bool,
     pub seekable: bool,
     pub encryption: Option<EncryptionConfig>,
+    pub clean_preset: CleanExcludePreset,
+    pub respect_gitignore: bool,
+    pub custom_excludes: Vec<String>,
 }
 
 impl Default for CompressOptions {
@@ -603,6 +616,9 @@ impl Default for CompressOptions {
             align_4k: false,
             seekable: false,
             encryption: None,
+            clean_preset: CleanExcludePreset::None,
+            respect_gitignore: false,
+            custom_excludes: Vec::new(),
         }
     }
 }
@@ -627,6 +643,7 @@ pub struct ExtractOptions {
     pub filter_entries: Option<Vec<String>>,
     pub verify_checksums: bool,
     pub credentials: Option<DecryptCredentials>,
+    pub smart_extract: bool,
 }
 
 impl Default for ExtractOptions {
@@ -637,6 +654,7 @@ impl Default for ExtractOptions {
             filter_entries: None,
             verify_checksums: true,
             credentials: None,
+            smart_extract: true,
         }
     }
 }
@@ -704,6 +722,25 @@ impl CancelToken {
     }
 }
 
+/// Compute archive compression ratio percentage from payload totals, falling back
+/// to the container `file_size` only when per-entry compressed sizes are unavailable (e.g. `.tar.gz`).
+#[must_use]
+pub fn compute_archive_ratio_pct(
+    total_uncompressed: u64,
+    total_compressed: u64,
+    file_size: u64,
+) -> f64 {
+    if total_uncompressed == 0 {
+        return 100.0;
+    }
+    let numerator = if total_compressed > 0 {
+        total_compressed
+    } else {
+        file_size
+    };
+    (numerator as f64 / total_uncompressed as f64) * 100.0
+}
+
 /// Measured statistics returned upon completing compress / extract / test.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationStats {
@@ -746,5 +783,17 @@ impl OperationStats {
             throughput_mb_s,
             ratio_pct,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_archive_ratio_pct_uses_compressed_or_fallback() {
+        assert!((compute_archive_ratio_pct(38, 38, 4300) - 100.0).abs() < 1e-9);
+        assert!((compute_archive_ratio_pct(1000, 0, 420) - 42.0).abs() < 1e-9);
+        assert!((compute_archive_ratio_pct(0, 0, 128) - 100.0).abs() < 1e-9);
     }
 }

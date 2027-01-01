@@ -20,8 +20,7 @@
     <p>
       It is free for personal, student, non-profit, all business (including large enterprises),
       and government use. Meta-Pouch runs strictly offline by default with zero third-party
-      ad SDKs and zero telemetry. An optional Pro plan may be offered for ad-free builds and
-      enterprise support.
+      ad SDKs and zero telemetry.
     </p>
     <ul>
       <li>High-speed multi-threaded compression and extraction across common archive formats</li>
@@ -41,10 +40,6 @@
     <screenshot>
       <caption>Main archive workbench in Korean</caption>
       <image>https://raw.githubusercontent.com/jaon13/MetaPouch-Public/main/screenshots/store_01_main_ko.png</image>
-    </screenshot>
-    <screenshot>
-      <caption>Explorer floating assistant preview</caption>
-      <image>https://raw.githubusercontent.com/jaon13/MetaPouch-Public/main/screenshots/store_03_overlay_stage_ko.png</image>
     </screenshot>
   </screenshots>
 

@@ -261,11 +261,11 @@ impl FastArcEngine {
                 total_compressed += e.compressed_size;
             }
         }
-        let ratio_pct = if total_uncompressed > 0 {
-            (file_size as f64 / total_uncompressed as f64) * 100.0
-        } else {
-            100.0
-        };
+        let ratio_pct = crate::types::compute_archive_ratio_pct(
+            total_uncompressed,
+            total_compressed,
+            file_size,
+        );
         let mut codec_counts: Vec<(CodecId, usize)> = codec_map.into_iter().collect();
         codec_counts.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         let seekable = matches!(format, FormatId::Zip | FormatId::SingleSeekableZst)

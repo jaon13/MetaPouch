@@ -25,6 +25,17 @@
     <WixVariable Id="WixUILicenseRtf" Value="$(var.StageDir)\License.rtf" />
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
 
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start Meta-Pouch in system tray (Explorer overlay &amp; Pocket)" />
+
+    <UI>
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchTrayAction"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Meta-Pouch">
         <Component Id="MetapouchGuiComponent" Guid="D1E2F3A4-5B6C-4D7E-8F9A-0B1C2D3E4F01">
@@ -44,6 +55,15 @@
                     Argument="&quot;%1&quot;" />
             </Extension>
           </ProgId>
+        </Component>
+
+        <Component Id="StartupRunComponent" Guid="D1E2F3A4-5B6C-4D7E-8F9A-0B1C2D3E4F07">
+          <RegistryValue Root="HKCU"
+                         Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                         Name="Meta-Pouch"
+                         Type="string"
+                         Value="&quot;[INSTALLFOLDER]metapouch-gui.exe&quot; --tray"
+                         KeyPath="yes" />
         </Component>
 
         <Component Id="MetapouchCliComponent" Guid="D1E2F3A4-5B6C-4D7E-8F9A-0B1C2D3E4F02">
@@ -115,8 +135,37 @@
       </Component>
     </StandardDirectory>
 
+    <CustomAction Id="RegisterShellMenuAction"
+                  FileRef="MetapouchGuiExe"
+                  ExeCommand="--register-mpch"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <CustomAction Id="UnregisterShellMenuAction"
+                  FileRef="MetapouchGuiExe"
+                  ExeCommand="--unregister-mpch"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <CustomAction Id="LaunchTrayAction"
+                  FileRef="MetapouchGuiExe"
+                  ExeCommand="--tray"
+                  Execute="immediate"
+                  Return="asyncNoWait" />
+
+    <InstallExecuteSequence>
+      <Custom Action="UnregisterShellMenuAction"
+              Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RegisterShellMenuAction"
+              After="InstallFinalize"
+              Condition="NOT REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
     <Feature Id="ProductFeature" Title="Meta-Pouch" Level="1">
       <ComponentRef Id="MetapouchGuiComponent" />
+      <ComponentRef Id="StartupRunComponent" />
       <ComponentRef Id="MetapouchCliComponent" />
       <ComponentRef Id="DocsComponent" />
       <ComponentRef Id="FontsComponent" />

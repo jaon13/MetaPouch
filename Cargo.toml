@@ -62,6 +62,7 @@ ar = "0.9"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = "0.31"
 egui_extras = "0.31"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
 rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
 tempfile = "3.17"
 argon2 = "0.5"

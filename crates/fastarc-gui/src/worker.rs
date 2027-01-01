@@ -11,9 +11,16 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use fastarc_core::{
-    ArchiveInfo, CancelToken, CodecId, CompressOptions, DecryptCredentials, EntryMeta,
-    ExtractOptions, FastArcEngine, FastArcError, FormatId, OperationStats, ProgressEvent,
-    ProgressSink,
+    ArchiveDiffReport, ArchiveInfo, CancelToken, CleanExcludePreset, CodecId, CompressOptions,
+    DecryptCredentials, EntryMeta, EntryTextDiff, ExcludeDryRunSummary, ExtractOptions,
+    FastArcEngine, FastArcError, FormatId, OperationStats, PatchBundleStats, ProgressEvent,
+    ProgressSink, SmartExtractDecision, compute_archive_ratio_pct, diff_archive_entry_text,
+    diff_archives, export_diff_patch_mpch, plan_smart_extract, preview_inputs_with_rules,
+};
+
+use crate::image_diet::{
+    ImageDietOptions, ImageDietSummary, ImageLoupePreview, build_loupe_preview,
+    optimize_images_with_progress,
 };
 
 #[derive(Debug)]
@@ -62,6 +69,34 @@ pub enum WorkerEvent {
         label: String,
         stats: OperationStats,
         open_after: Option<PathBuf>,
+        trash_after: Option<PathBuf>,
+    },
+    ArchiveDiffReady(ArchiveDiffReport),
+    DiffEntryTextLoaded {
+        req_id: u64,
+        diff: EntryTextDiff,
+    },
+    DiffEntryTextFailed {
+        req_id: u64,
+        path: String,
+        error: String,
+    },
+    ImageDietFinished(ImageDietSummary),
+    ExcludeDryRunReady {
+        req_id: u64,
+        summary: ExcludeDryRunSummary,
+    },
+    LoupePreviewReady {
+        req_id: u64,
+        preview: ImageLoupePreview,
+    },
+    LoupePreviewFailed {
+        req_id: u64,
+        error: String,
+    },
+    PatchExportFinished {
+        out_path: PathBuf,
+        stats: PatchBundleStats,
     },
     DictTrained {
         out_path: PathBuf,
@@ -123,11 +158,7 @@ fn rebuild_info_from_entries(info: &mut ArchiveInfo, entries: &[EntryMeta]) {
             total_compressed = total_compressed.saturating_add(e.compressed_size);
         }
     }
-    let ratio_pct = if total_uncompressed > 0 {
-        (info.file_size as f64 / total_uncompressed as f64) * 100.0
-    } else {
-        100.0
-    };
+    let ratio_pct = compute_archive_ratio_pct(total_uncompressed, total_compressed, info.file_size);
     let mut codec_counts: Vec<(CodecId, usize)> = codec_map.into_iter().collect();
     codec_counts.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
     info.entry_count = entries.len();
@@ -366,6 +397,7 @@ impl WorkerBridge {
                             label: "압축 완료".to_owned(),
                             stats,
                             open_after: Some(output),
+                            trash_after: None,
                         },
                     );
                 }
@@ -381,6 +413,8 @@ impl WorkerBridge {
         &self,
         archive: PathBuf,
         out_dir: PathBuf,
+        smart_parent: Option<PathBuf>,
+        trash_source: bool,
         opts: ExtractOptions,
         cancel: CancelToken,
         ctx: egui::Context,
@@ -392,7 +426,25 @@ impl WorkerBridge {
                 started: Instant::now(),
                 last_emit_ms: AtomicU64::new(0),
             };
-            match FastArcEngine::extract(&archive, &out_dir, &opts, &sink, &cancel) {
+            let target_dir = if opts.smart_extract
+                && opts.filter_entries.is_none()
+                && let Some(parent) = smart_parent.as_deref()
+            {
+                match plan_smart_extract(&archive, parent, opts.credentials.as_ref()) {
+                    Ok(
+                        SmartExtractDecision::ExtractDirect(dir)
+                        | SmartExtractDecision::ExtractToSubfolder(dir),
+                    ) => dir,
+                    Err(e) => {
+                        emit_archive_error(&tx, archive, "해제 실패", e);
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            } else {
+                out_dir
+            };
+            match FastArcEngine::extract(&archive, &target_dir, &opts, &sink, &cancel) {
                 Ok(stats) => {
                     emit(
                         &tx,
@@ -400,6 +452,7 @@ impl WorkerBridge {
                             label: "해제 완료".to_owned(),
                             stats,
                             open_after: None,
+                            trash_after: trash_source.then_some(archive),
                         },
                     );
                 }
@@ -439,6 +492,7 @@ impl WorkerBridge {
                             label: "무결성 검증 PASS".to_owned(),
                             stats,
                             open_after: None,
+                            trash_after: None,
                         },
                     );
                 }
@@ -481,6 +535,161 @@ impl WorkerBridge {
                     bytes_b,
                 },
             );
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn diff_archives(&self, archive_a: PathBuf, archive_b: PathBuf, ctx: egui::Context) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            match diff_archives(&archive_a, &archive_b, None, None) {
+                Ok(report) => emit(&tx, WorkerEvent::ArchiveDiffReady(report)),
+                Err(e) => emit(&tx, WorkerEvent::Error(format!("비교 실패: {e}"))),
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn diff_entry_text(
+        &self,
+        req_id: u64,
+        archive_a: PathBuf,
+        archive_b: PathBuf,
+        entry_path: String,
+        max_bytes: usize,
+        ctx: egui::Context,
+    ) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            match diff_archive_entry_text(
+                &archive_a,
+                &archive_b,
+                &entry_path,
+                None,
+                None,
+                max_bytes,
+            ) {
+                Ok(diff) => emit(&tx, WorkerEvent::DiffEntryTextLoaded { req_id, diff }),
+                Err(e) => emit(
+                    &tx,
+                    WorkerEvent::DiffEntryTextFailed {
+                        req_id,
+                        path: entry_path,
+                        error: e.to_string(),
+                    },
+                ),
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn optimize_images(
+        &self,
+        paths: Vec<PathBuf>,
+        opts: ImageDietOptions,
+        cancel: CancelToken,
+        ctx: egui::Context,
+    ) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let progress_ctx = ctx.clone();
+            let last_emit_ms = AtomicU64::new(0);
+            let started = Instant::now();
+            match optimize_images_with_progress(&paths, &opts, &cancel, |done, total, entry| {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let prev = last_emit_ms.load(Ordering::Relaxed);
+                if elapsed_ms.saturating_sub(prev) < 50 && done > 1 && done < total {
+                    return;
+                }
+                last_emit_ms.store(elapsed_ms, Ordering::Relaxed);
+                emit(
+                    &progress_tx,
+                    WorkerEvent::Progress {
+                        files_done: done as u64,
+                        files_total: Some(total as u64),
+                        entry: entry.to_owned(),
+                        mb_s: 0.0,
+                    },
+                );
+                progress_ctx.request_repaint();
+            }) {
+                Ok(summary) => emit(&tx, WorkerEvent::ImageDietFinished(summary)),
+                Err(e) => emit(
+                    &tx,
+                    WorkerEvent::Error(format!("이미지 다이어트 실패: {e}")),
+                ),
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn preview_excludes(
+        &self,
+        req_id: u64,
+        inputs: Vec<PathBuf>,
+        preset: CleanExcludePreset,
+        respect_gitignore: bool,
+        custom_excludes: Vec<String>,
+        ctx: egui::Context,
+    ) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if let Ok(summary) =
+                preview_inputs_with_rules(&inputs, preset, respect_gitignore, &custom_excludes)
+            {
+                emit(&tx, WorkerEvent::ExcludeDryRunReady { req_id, summary });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    pub fn build_loupe_preview(
+        &self,
+        req_id: u64,
+        path: PathBuf,
+        opts: ImageDietOptions,
+        max_preview_px: u32,
+        ctx: egui::Context,
+    ) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            match build_loupe_preview(&path, &opts, max_preview_px) {
+                Ok(preview) => emit(&tx, WorkerEvent::LoupePreviewReady { req_id, preview }),
+                Err(error) => emit(&tx, WorkerEvent::LoupePreviewFailed { req_id, error }),
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn export_diff_patch(
+        &self,
+        archive_a: PathBuf,
+        archive_b: PathBuf,
+        out_patch: PathBuf,
+        opts: CompressOptions,
+        cancel: CancelToken,
+        ctx: egui::Context,
+    ) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let sink = ChannelProgress {
+                tx: tx.clone(),
+                started: Instant::now(),
+                last_emit_ms: AtomicU64::new(0),
+            };
+            match export_diff_patch_mpch(
+                &archive_a, &archive_b, &out_patch, None, None, &opts, &sink, &cancel,
+            ) {
+                Ok(stats) => emit(
+                    &tx,
+                    WorkerEvent::PatchExportFinished {
+                        out_path: out_patch,
+                        stats,
+                    },
+                ),
+                Err(e) => emit(&tx, WorkerEvent::Error(format!("패치 생성 실패: {e}"))),
+            }
             ctx.request_repaint();
         });
     }

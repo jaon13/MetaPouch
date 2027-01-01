@@ -1,0 +1,456 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump to apply before releasing"
+        required: false
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+          - none
+      version:
+        description: "Explicit X.Y.Z version override (leave blank to use bump)"
+        required: false
+        type: string
+        default: ""
+      publish_public:
+        description: "Publish public installers & feed to jaon13/MetaPouch-Public (uses PUBLIC_RELEASE_TOKEN)"
+        required: false
+        type: boolean
+        default: true
+      publish_store:
+        description: "Submit MSIX to Microsoft Store when MSSTORE_* secrets are configured"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare version & tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version, bump metadata, and push tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "push" ]; then
+            TAG="${REF_NAME}"
+            VERSION="${TAG#v}"
+            SHA="${COMMIT_SHA}"
+          else
+            BUMP="${INPUT_BUMP:-patch}"
+            EXPLICIT="${INPUT_VERSION:-}"
+            if [ -z "${EXPLICIT}" ] && [ "${BUMP}" = "none" ]; then
+              VERSION="$(python3 scripts/bump_version.py --bump none --print-only)"
+              TAG="v${VERSION}"
+              SHA="${COMMIT_SHA}"
+            else
+              ARGS=(--bump "${BUMP}")
+              if [ -n "${EXPLICIT}" ]; then
+                ARGS+=(--version "${EXPLICIT}")
+              fi
+              VERSION="$(python3 scripts/bump_version.py "${ARGS[@]}")"
+              TAG="v${VERSION}"
+
+              if git rev-parse --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+                echo "error: tag ${TAG} already exists" >&2
+                exit 1
+              fi
+
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add -A
+              if ! git diff --cached --quiet; then
+                git commit -m "chore(release): ${TAG}"
+                git push origin HEAD:main
+              fi
+              git tag -a "${TAG}" -m "Meta-Pouch ${TAG}"
+              git push origin "refs/tags/${TAG}"
+              SHA="$(git rev-parse HEAD)"
+            fi
+          fi
+
+          echo "Resolved release: ${TAG} (version=${VERSION}, sha=${SHA})"
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "sha=${SHA}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-windows:
+    name: Build Windows (MSI, ZIP, TinPack, MSIX)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting, lints, and tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release -p fastarc-cli -p fastarc-gui
+
+      - name: Install WiX v4 CLI & UI extension
+        shell: pwsh
+        run: |
+          $toolsDir = Join-Path $env:USERPROFILE ".dotnet\tools"
+          Add-Content -Path $env:GITHUB_PATH -Value $toolsDir
+          $env:PATH = "$toolsDir;$env:PATH"
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 4.0.5
+          }
+          wix extension add -g WixToolset.UI.wixext/4.0.5
+
+      - name: Build MSI installer and Portable ZIP
+        shell: pwsh
+        run: |
+          ./packaging/msi/build_msi.ps1 -SkipBuild -Version "${{ needs.prepare.outputs.version }}"
+
+      - name: Build TinPack Setup.exe installer
+        shell: pwsh
+        run: |
+          python packaging/tinpack/build_tinpack.py --skip-build --version "${{ needs.prepare.outputs.version }}" --out-dir dist
+
+      - name: Smoke test TinPack silent install, ARP & uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $setup = Join-Path $PWD "dist\Meta-Pouch-$ver-x64-setup.exe"
+          $installDir = Join-Path $env:RUNNER_TEMP "metapouch-tinpack-smoke"
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+
+          $p = Start-Process -FilePath $setup -ArgumentList @("/S", "--scope", "per_user", "--dir", "`"$installDir`"") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Silent install failed with exit code $($p.ExitCode)" }
+
+          foreach ($rel in @("metapouch-gui.exe", "metapouch.exe", "Fonts\Pretendard-Medium.ttf")) {
+            $fp = Join-Path $installDir $rel
+            if (-not (Test-Path $fp)) { throw "Missing installed file: $fp" }
+          }
+
+          $arpPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\jaon13.MetaPouch"
+          $arp = Get-ItemProperty -Path $arpPath
+          if ($arp.DisplayName -ne "Meta-Pouch") { throw "Unexpected DisplayName: $($arp.DisplayName)" }
+          if ($arp.DisplayVersion -ne $ver) { throw "Unexpected DisplayVersion: $($arp.DisplayVersion)" }
+          if (-not $arp.QuietUninstallString) { throw "Missing QuietUninstallString" }
+
+          if ($arp.QuietUninstallString -match '^"([^"]+)"\s*(.*)$') {
+            $uExe = $matches[1]
+            $uArgs = $matches[2]
+          } else {
+            throw "Unexpected QuietUninstallString format: $($arp.QuietUninstallString)"
+          }
+          $up = Start-Process -FilePath $uExe -ArgumentList $uArgs -Wait -PassThru
+          if ($up.ExitCode -ne 0) { throw "Quiet uninstall failed with exit code $($up.ExitCode)" }
+          if (Test-Path $arpPath) { throw "ARP entry still present after uninstall" }
+          Write-Host "TinPack silent install/ARP/uninstall smoke test PASSED!"
+
+      - name: Build Microsoft Store MSIX package
+        shell: pwsh
+        env:
+          PKG_DISPLAY_TITLE: ${{ vars.MSSTORE_DISPLAY_NAME || 'Meta-Pouch' }}
+          PKG_NAME: ${{ vars.MSSTORE_PACKAGE_NAME || 'D4E04E6D.Meta-Pouch' }}
+          PKG_PUBLISHER: ${{ vars.MSSTORE_PUBLISHER || 'CN=3696A6FC-A199-4193-AA3D-8544CCBA5AD6' }}
+          PKG_DISPLAY: ${{ vars.MSSTORE_PUBLISHER_DISPLAY_NAME || '김제언' }}
+        run: |
+          ./packaging/msix/build_msix.ps1 `
+            -SkipBuild `
+            -Version "${{ needs.prepare.outputs.version }}.0" `
+            -DisplayName "$env:PKG_DISPLAY_TITLE" `
+            -PackageName "$env:PKG_NAME" `
+            -Publisher "$env:PKG_PUBLISHER" `
+            -PublisherDisplayName "$env:PKG_DISPLAY"
+
+      - name: Upload Windows public installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: metapouch-windows-public
+          path: |
+            dist/Meta-Pouch-*-x64.msi
+            dist/Meta-Pouch-*-windows-x64-portable.zip
+            dist/Meta-Pouch-*-x64-setup.exe
+          if-no-files-found: error
+
+      - name: Upload Windows MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: metapouch-windows-msix
+          path: |
+            dist/*.msix
+            dist/*.msix.sha256
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (deb, AppImage, tar.gz)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            pkg-config \
+            desktop-file-utils \
+            appstream \
+            shared-mime-info \
+            libxml2-utils
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting, lints, and tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Run cargo-deny security and license checks
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          command-arguments: licenses advisories
+
+      - name: Validate freedesktop metadata and packaging script
+        run: |
+          desktop-file-validate packaging/linux/io.github.jaon13.MetaPouch.desktop
+          appstreamcli validate --no-net packaging/linux/io.github.jaon13.MetaPouch.metainfo.xml
+          xmllint --noout packaging/linux/metapouch-mime.xml
+          bash -n packaging/linux/build_linux.sh
+
+      - name: Download appimagetool
+        run: |
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          mkdir -p /tmp/appimagetool-bin
+          ln -sf /tmp/appimagetool /tmp/appimagetool-bin/appimagetool
+          echo "/tmp/appimagetool-bin" >> "${GITHUB_PATH}"
+          echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "${GITHUB_ENV}"
+
+      - name: Build Linux packages
+        run: bash packaging/linux/build_linux.sh --version "${{ needs.prepare.outputs.version }}"
+
+      - name: Verify release artifacts and binaries
+        run: |
+          set -euo pipefail
+          ls -la dist/linux/
+          for pattern in "dist/linux/*.tar.gz" "dist/linux/*.deb" "dist/linux/*.AppImage" "dist/linux/SHA256SUMS.txt"; do
+            matches=( ${pattern} )
+            if [[ ! -e "${matches[0]}" ]]; then
+              echo "error: missing expected artifact matching ${pattern}" >&2
+              exit 1
+            fi
+            for file in "${matches[@]}"; do
+              if [[ ! -s "${file}" ]]; then
+                echo "error: artifact is empty: ${file}" >&2
+                exit 1
+              fi
+            done
+          done
+          (cd dist/linux && sha256sum -c SHA256SUMS.txt)
+          ./target/release/metapouch-gui --self-test
+          ./target/release/metapouch --version
+          dpkg-deb --info dist/linux/*.deb
+
+      - name: Upload Linux public release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: metapouch-linux-public
+          path: |
+            dist/linux/*.tar.gz
+            dist/linux/*.deb
+            dist/linux/*.AppImage
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release & sync feed
+    needs: [prepare, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Download Windows public artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: metapouch-windows-public
+          path: release-assets
+
+      - name: Download Linux public artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: metapouch-linux-public
+          path: release-assets
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          (
+            cd release-assets
+            LC_ALL=C sha256sum $(ls -1 | sort) > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload unified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: metapouch-release-public
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish release and sync public feed
+        env:
+          PUBLIC_RELEASE_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN }}
+          PUBLISH_PUBLIC: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_public }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ASSETS=(release-assets/*)
+          TITLE="Meta-Pouch ${TAG} (Windows & Linux x64)"
+
+          publish_to_repo() {
+            local target_repo="$1"
+            if gh release view "${TAG}" -R "${target_repo}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" -R "${target_repo}" --clobber "${ASSETS[@]}"
+            else
+              gh release create "${TAG}" -R "${target_repo}" \
+                --title "${TITLE}" \
+                --generate-notes \
+                "${ASSETS[@]}"
+            fi
+          }
+
+          if [ "${PUBLISH_PUBLIC}" = "true" ] && [ -n "${PUBLIC_RELEASE_TOKEN}" ]; then
+            echo "Publishing ${TAG} to jaon13/MetaPouch-Public..."
+            GH_TOKEN="${PUBLIC_RELEASE_TOKEN}" publish_to_repo "jaon13/MetaPouch-Public"
+
+            echo "Syncing feed and metadata to jaon13/MetaPouch-Public..."
+            rm -rf /tmp/public-repo
+            git clone "https://x-access-token:${PUBLIC_RELEASE_TOKEN}@github.com/jaon13/MetaPouch-Public.git" /tmp/public-repo
+            mkdir -p /tmp/public-repo/feed /tmp/public-repo/snap
+            python3 - "${VERSION}" /tmp/public-repo/feed/metapouch_feed.json feed/metapouch_feed.json <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          version, dst_path, src_path = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+          if dst_path.is_file():
+              data = json.loads(dst_path.read_text(encoding="utf-8"))
+          else:
+              data = json.loads(src_path.read_text(encoding="utf-8"))
+          data["latest_version"] = version
+          dst_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+            cp -f PRIVACY.md /tmp/public-repo/PRIVACY.md
+            cp -f LICENSE-COMMERCIAL.md /tmp/public-repo/LICENSE-COMMERCIAL.md
+            cp -f packaging/linux/snap/snapcraft.yaml /tmp/public-repo/snap/snapcraft.yaml
+
+            cd /tmp/public-repo
+            if ! git diff --quiet; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add feed/metapouch_feed.json PRIVACY.md LICENSE-COMMERCIAL.md snap/snapcraft.yaml
+              git commit -m "chore(release): sync ${TAG} feed & metadata"
+              git push origin main
+            else
+              echo "Public metadata already up to date."
+            fi
+          else
+            if [ "${PUBLISH_PUBLIC}" = "true" ]; then
+              echo "::warning::PUBLIC_RELEASE_TOKEN secret is not configured; published release to ${SOURCE_REPO} instead of jaon13/MetaPouch-Public and skipped public feed sync."
+            fi
+            GH_TOKEN="${GITHUB_TOKEN}" publish_to_repo "${SOURCE_REPO}"
+          fi
+
+  publish-store:
+    name: Submit MSIX to Microsoft Store
+    needs: [prepare, build-windows]
+    if: ${{ (github.event_name != 'workflow_dispatch' || inputs.publish_store) && vars.MSSTORE_APP_ID != '' && secrets.MSSTORE_CLIENT_SECRET != '' }}
+    runs-on: windows-latest
+    steps:
+      - name: Download MSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: metapouch-windows-msix
+          path: dist
+
+      - name: Setup Microsoft Store CLI
+        uses: microsoft/setup-msstore-cli@v1
+
+      - name: Configure Partner Center credentials
+        shell: pwsh
+        run: |
+          msstore reconfigure `
+            --tenantId "${{ secrets.MSSTORE_TENANT_ID }}" `
+            --sellerId "${{ secrets.MSSTORE_SELLER_ID }}" `
+            --clientId "${{ secrets.MSSTORE_CLIENT_ID }}" `
+            --clientSecret "${{ secrets.MSSTORE_CLIENT_SECRET }}"
+
+      - name: Publish MSIX to Microsoft Store
+        shell: pwsh
+        run: |
+          $msix = Get-ChildItem dist/*.msix | Select-Object -First 1
+          msstore publish $msix.FullName --appId "${{ vars.MSSTORE_APP_ID }}"

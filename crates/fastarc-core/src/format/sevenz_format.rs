@@ -15,8 +15,8 @@ use sevenz_rust2::{
 
 use crate::error::{FastArcError, Result};
 use crate::io_util::{
-    SourceItem, build_filter_set, collect_inputs, is_likely_incompressible, matches_filter,
-    sanitize_archive_path,
+    SourceItem, build_filter_set, collect_inputs_with_rules, is_likely_incompressible,
+    matches_filter, sanitize_archive_path,
 };
 use crate::types::{
     ArchiveInfo, CancelToken, CipherId, CodecId, CompressOptions, DecryptCredentials, EntryMeta,
@@ -287,7 +287,12 @@ pub fn compress_7z(
     cancel: &CancelToken,
 ) -> Result<OperationStats> {
     let started = Instant::now();
-    let items = collect_inputs(inputs)?;
+    let items = collect_inputs_with_rules(
+        inputs,
+        opts.clean_preset,
+        opts.respect_gitignore,
+        &opts.custom_excludes,
+    )?;
     let level = opts.level.unwrap_or(5).clamp(0, 9) as u32;
     let threads = opts.resolved_threads().min(16) as u32;
 
@@ -434,11 +439,11 @@ pub fn info_7z(archive_path: &Path) -> Result<ArchiveInfo> {
                     total_compressed += entry.compressed_size;
                 }
             }
-            let ratio_pct = if total_uncompressed > 0 {
-                (file_size as f64 / total_uncompressed as f64) * 100.0
-            } else {
-                100.0
-            };
+            let ratio_pct = crate::types::compute_archive_ratio_pct(
+                total_uncompressed,
+                total_compressed,
+                file_size,
+            );
             let codec_counts = if file_count > 0 {
                 vec![(CodecId::Xz, file_count)]
             } else {

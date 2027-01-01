@@ -4,12 +4,14 @@
 )]
 
 mod app;
+mod app_log;
 mod assistant;
 mod components;
 mod feed;
 mod fonts;
 mod i18n;
 mod icon_gen;
+mod image_diet;
 mod settings;
 mod theme;
 mod worker;
@@ -25,10 +27,19 @@ use settings::{JellyMood, MetaPouchSettings};
 use theme::{CleanroomPalette, ThemeVariant, mood_accent};
 
 fn main() -> ExitCode {
+    app_log::install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--self-test") {
         return run_self_test();
     }
+    app_log::log_line(
+        "INFO",
+        &format!(
+            "MetaPouch GUI v{} starting (argc={})",
+            env!("CARGO_PKG_VERSION"),
+            args.len()
+        ),
+    );
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("metapouch-gui {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
@@ -147,14 +158,30 @@ fn main() -> ExitCode {
     let test_overlay = args.iter().any(|a| a == "--test-overlay");
     let test_overlay_ad = args.iter().any(|a| a == "--test-overlay-ad");
     let test_overlay_compress = args.iter().any(|a| a == "--test-overlay-compress");
-    let any_overlay_test = test_overlay || test_overlay_ad || test_overlay_compress;
+    let test_overlay_image = args.iter().any(|a| a == "--test-overlay-image");
+    let test_diff = args.iter().any(|a| a == "--test-diff");
+    let test_loupe = args.iter().any(|a| a == "--test-loupe");
+    let any_overlay_test =
+        test_overlay || test_overlay_ad || test_overlay_compress || test_overlay_image;
+    let skip_single_instance = any_overlay_test || test_diff || test_loupe;
     let cli_lang = args
         .iter()
         .position(|a| a == "--lang")
         .and_then(|pos| args.get(pos + 1))
         .and_then(|code| i18n::UiLanguage::try_from_cli(code));
+    let cli_theme = args
+        .iter()
+        .position(|a| a == "--theme")
+        .and_then(|pos| args.get(pos + 1))
+        .and_then(|val| match val.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(ThemeVariant::Dark),
+            "light" => Some(ThemeVariant::Light),
+            _ => None,
+        });
     let initial_ctx_cmd = parse_context_command(&args);
-    let initial_archive = if demo_mode || any_overlay_test {
+    let initial_archive = if test_diff || test_loupe {
+        None
+    } else if demo_mode || any_overlay_test {
         build_demo_archive()
     } else if initial_ctx_cmd.is_some() {
         None
@@ -167,6 +194,7 @@ fn main() -> ExitCode {
                         && matches!(
                             args[*idx - 1].as_str(),
                             "--lang"
+                                | "--theme"
                                 | "--export-icon-previews"
                                 | "--export-store-assets"
                                 | "--export-linux-icons"
@@ -190,7 +218,7 @@ fn main() -> ExitCode {
     });
 
     // Prevent duplicate processes: forward open path or context command to the existing instance.
-    let _instance_guard = if any_overlay_test {
+    let _instance_guard = if skip_single_instance {
         None
     } else {
         match assistant::acquire_single_instance(
@@ -226,9 +254,21 @@ fn main() -> ExitCode {
                 demo_mode,
                 tray_mode || any_overlay_test,
                 cli_lang,
+                cli_theme,
             );
-            if let Some(sample) = overlay_sample {
-                if test_overlay_compress {
+            if test_loupe {
+                if let Some(sample) = build_demo_loupe_image() {
+                    app.show_test_loupe(sample);
+                }
+            } else if test_diff {
+                if let Some((arc_a, arc_b)) = build_demo_diff_archives() {
+                    app.show_test_diff(arc_a, arc_b);
+                }
+            } else if let Some(sample) = overlay_sample {
+                if test_overlay_image {
+                    let samples = build_demo_image_samples();
+                    app.show_test_overlay_image(samples);
+                } else if test_overlay_compress {
                     let samples = build_demo_compress_samples();
                     app.show_test_overlay_compress(samples);
                 } else if test_overlay_ad {
@@ -267,6 +307,289 @@ fn build_demo_compress_samples() -> Vec<PathBuf> {
         eprintln!("MetaPouch: failed to write demo data: {err}");
     }
     vec![report, data]
+}
+
+/// Inject a well-formed APP1 `Exif\0\0` little-endian TIFF IFD0 segment containing
+/// Make (`0x010F`), Model (`0x0110`), DateTime (`0x0132`), and GPSInfo (`0x8825`).
+fn inject_jpeg_app1_exif(jpeg: &[u8]) -> Vec<u8> {
+    if jpeg.len() < 2 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return jpeg.to_vec();
+    }
+    let make = b"MetaCam\0";
+    let model = b"Pouch-X1\0";
+    let datetime = b"2026:12:28 13:00:00\0";
+
+    let mut tiff = Vec::with_capacity(128);
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&0x002Au16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    // IFD0 entry count = 4
+    tiff.extend_from_slice(&4u16.to_le_bytes());
+
+    let data_start: u32 = 8 + 2 + 4 * 12 + 4;
+    let make_off = data_start;
+    let model_off = make_off + make.len() as u32;
+    let dt_off = model_off + model.len() as u32;
+    let gps_off = dt_off + datetime.len() as u32;
+
+    let push_entry = |buf: &mut Vec<u8>, tag: u16, field_type: u16, count: u32, val: u32| {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&field_type.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    };
+    push_entry(&mut tiff, 0x010F, 2, make.len() as u32, make_off);
+    push_entry(&mut tiff, 0x0110, 2, model.len() as u32, model_off);
+    push_entry(&mut tiff, 0x0132, 2, datetime.len() as u32, dt_off);
+    push_entry(&mut tiff, 0x8825, 4, 1, gps_off);
+    // Next IFD offset = 0
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(make);
+    tiff.extend_from_slice(model);
+    tiff.extend_from_slice(datetime);
+    // Minimal 0-entry GPS IFD
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+
+    let seg_len = u16::try_from(2 + 6 + tiff.len()).unwrap_or(u16::MAX);
+    let mut out = Vec::with_capacity(jpeg.len() + 4 + 6 + tiff.len());
+    out.extend_from_slice(&jpeg[..2]);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(b"Exif\0\0");
+    out.extend_from_slice(&tiff);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+fn encode_rgb_jpeg_with_exif(img: &image::RgbImage, quality: u8) -> Option<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut raw, quality);
+    enc.encode_image(img).ok()?;
+    Some(inject_jpeg_app1_exif(&raw))
+}
+
+/// Create two deterministic sample PNG/JPEG images in temp storage for `--test-overlay-image`.
+/// The JPEG includes synthetic EXIF GPS, Camera Make/Model, and DateTime tags so the
+/// Pouch-Pull privacy audit badge shows `GPS 1 · 카메라 1`.
+fn build_demo_image_samples() -> Vec<PathBuf> {
+    let root = std::env::temp_dir().join("metapouch_demo_images");
+    if let Err(err) = fs::create_dir_all(&root) {
+        eprintln!("MetaPouch: failed to create demo image dir: {err}");
+    }
+    let png_path = root.join("sample_photo.png");
+    let jpg_path = root.join("sample_banner.jpg");
+    let img = image::RgbImage::from_fn(256, 160, |x, y| {
+        image::Rgb([(x % 256) as u8, ((y * 2) % 256) as u8, 210])
+    });
+    if let Err(err) = img.save(&png_path) {
+        eprintln!("MetaPouch: failed to write demo png: {err}");
+    }
+    if let Some(jpeg_exif) = encode_rgb_jpeg_with_exif(&img, 92) {
+        if let Err(err) = fs::write(&jpg_path, jpeg_exif) {
+            eprintln!("MetaPouch: failed to write demo jpg: {err}");
+        }
+    } else if let Err(err) = img.save(&jpg_path) {
+        eprintln!("MetaPouch: failed to write fallback demo jpg: {err}");
+    }
+    vec![png_path, jpg_path]
+}
+
+/// Create a detailed colorful synthetic JPEG carrying EXIF GPS + Camera + DateTime tags
+/// for `--test-loupe`.
+fn build_demo_loupe_image() -> Option<PathBuf> {
+    let root = std::env::temp_dir().join("metapouch_demo_loupe");
+    fs::create_dir_all(&root).ok()?;
+    let jpg_path = root.join("metapy_sunset_exif.jpg");
+    let w = 960_u32;
+    let h = 600_u32;
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        let fx = x as f32 / w as f32;
+        let fy = y as f32 / h as f32;
+        // Sunset sky gradient + rolling hills + sun disc + crisp geometric grid detail
+        let dx = fx - 0.72;
+        let dy = (fy - 0.30) * (h as f32 / w as f32);
+        let dist = (dx * dx + dy * dy).sqrt();
+        let hill_a = 0.62 + (fx * 9.0).sin() * 0.06 + (fx * 21.0).cos() * 0.02;
+        let hill_b = 0.74 + (fx * 6.5 + 1.1).sin() * 0.07;
+
+        let (mut r, mut g, mut b) = if fy > hill_b {
+            (28.0 + fx * 30.0, 32.0 + fy * 45.0, 74.0 + (1.0 - fx) * 40.0)
+        } else if fy > hill_a {
+            (
+                76.0 + (1.0 - fy) * 80.0,
+                56.0 + (fx * 12.0).sin().abs() * 32.0,
+                116.0 + fx * 58.0,
+            )
+        } else {
+            let sky_r = 250.0 - fy * 65.0;
+            let sky_g = 112.0 + fy * 95.0;
+            let sky_b = 165.0 + (1.0 - fy) * 70.0;
+            (sky_r, sky_g, sky_b)
+        };
+
+        if dist < 0.095 {
+            let t = (1.0 - dist / 0.095).powf(0.55);
+            r = r + (255.0 - r) * t;
+            g = g + (236.0 - g) * t;
+            b = b + (168.0 - b) * t;
+        }
+        // Subtle crisp checker accents near bottom corners to show JPEG compression clearly
+        if (x / 12 + y / 12).is_multiple_of(2) && fy > hill_b + 0.06 {
+            r = (r + 18.0).min(255.0);
+            g = (g + 24.0).min(255.0);
+            b = (b + 36.0).min(255.0);
+        }
+        // High-frequency horizontal detail line across the horizon
+        if (y == 372 || y == 373) && x % 4 < 2 {
+            r = 255.0;
+            g = 220.0;
+            b = 190.0;
+        }
+        image::Rgb([r as u8, g as u8, b as u8])
+    });
+    let bytes = encode_rgb_jpeg_with_exif(&img, 96)?;
+    fs::write(&jpg_path, bytes).ok()?;
+    Some(jpg_path)
+}
+
+/// Create two deterministic `.mpch` archives containing added, removed, modified, and
+/// unchanged entries for `--test-diff`.
+fn build_demo_diff_archives() -> Option<(PathBuf, PathBuf)> {
+    let root_a = std::env::temp_dir().join("metapouch_diff_src_a");
+    let root_b = std::env::temp_dir().join("metapouch_diff_src_b");
+    if let Err(err) = fs::remove_dir_all(&root_a)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("MetaPouch: failed to clear demo diff dir A: {err}");
+    }
+    if let Err(err) = fs::remove_dir_all(&root_b)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("MetaPouch: failed to clear demo diff dir B: {err}");
+    }
+    fs::create_dir_all(root_a.join("src")).ok()?;
+    fs::create_dir_all(root_b.join("src")).ok()?;
+    fs::create_dir_all(root_a.join("assets")).ok()?;
+    fs::create_dir_all(root_b.join("assets")).ok()?;
+
+    // Unchanged entries
+    fs::write(
+        root_a.join("src/common.rs"),
+        "pub const VERSION: &str = \"1.0\";\n".repeat(40),
+    )
+    .ok()?;
+    fs::write(
+        root_b.join("src/common.rs"),
+        "pub const VERSION: &str = \"1.0\";\n".repeat(40),
+    )
+    .ok()?;
+    fs::write(root_a.join("README.md"), "# Meta-Pouch Sample\n".repeat(30)).ok()?;
+    fs::write(root_b.join("README.md"), "# Meta-Pouch Sample\n".repeat(30)).ok()?;
+
+    // Modified entries
+    fs::write(
+        root_a.join("src/engine.rs"),
+        "pub fn compress_v1() {}\n".repeat(50),
+    )
+    .ok()?;
+    fs::write(
+        root_b.join("src/engine.rs"),
+        "pub fn compress_v2_smart_extract() { /* faster */ }\n".repeat(65),
+    )
+    .ok()?;
+    fs::write(
+        root_a.join("assets/config.json"),
+        concat!(
+            "{\n",
+            "  \"app\": \"Meta-Pouch\",\n",
+            "  \"version\": \"1.0.0\",\n",
+            "  \"preset\": \"none\",\n",
+            "  \"respect_gitignore\": false,\n",
+            "  \"smart_extract\": false,\n",
+            "  \"threads\": 4\n",
+            "}\n"
+        ),
+    )
+    .ok()?;
+    fs::write(
+        root_b.join("assets/config.json"),
+        concat!(
+            "{\n",
+            "  \"app\": \"Meta-Pouch\",\n",
+            "  \"version\": \"2.0.0\",\n",
+            "  \"preset\": \"dev_clean\",\n",
+            "  \"respect_gitignore\": true,\n",
+            "  \"custom_excludes\": [\"*.log\", \"secret/**\"],\n",
+            "  \"smart_extract\": true,\n",
+            "  \"threads\": 4\n",
+            "}\n"
+        ),
+    )
+    .ok()?;
+
+    // Removed entry (only in A)
+    fs::write(
+        root_a.join("src/legacy_helper.rs"),
+        "// deprecated helper\n".repeat(45),
+    )
+    .ok()?;
+    fs::write(
+        root_a.join("assets/old_banner.txt"),
+        "legacy v1 banner\n".repeat(25),
+    )
+    .ok()?;
+
+    // Added entries (only in B)
+    fs::write(
+        root_b.join("src/archive_diff.rs"),
+        "pub fn diff_archives() {}\n".repeat(60),
+    )
+    .ok()?;
+    fs::write(
+        root_b.join("src/image_diet.rs"),
+        "pub fn optimize_images() {}\n".repeat(55),
+    )
+    .ok()?;
+    fs::write(
+        root_b.join("assets/metapy_badge.txt"),
+        "fresh v2 badge\n".repeat(35),
+    )
+    .ok()?;
+
+    let arc_a = std::env::temp_dir().join("metapouch_diff_v1.mpch");
+    let arc_b = std::env::temp_dir().join("metapouch_diff_v2.mpch");
+    let opts = CompressOptions {
+        format: Some(FormatId::Mpch),
+        codec: Some(CodecId::Zstd),
+        level: Some(3),
+        ..CompressOptions::default()
+    };
+    FastArcEngine::compress(
+        &[
+            root_a.join("README.md"),
+            root_a.join("src"),
+            root_a.join("assets"),
+        ],
+        &arc_a,
+        &opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .ok()?;
+    FastArcEngine::compress(
+        &[
+            root_b.join("README.md"),
+            root_b.join("src"),
+            root_b.join("assets"),
+        ],
+        &arc_b,
+        &opts,
+        &NoopProgress,
+        &CancelToken::new(),
+    )
+    .ok()?;
+    Some((arc_a, arc_b))
 }
 
 /// Create a deterministic showcase `.mpch` archive in temp storage containing Korean logs,

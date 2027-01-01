@@ -269,6 +269,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 overwrite: !no_overwrite,
                 filter_entries: if only.is_empty() { None } else { Some(only) },
                 verify_checksums: !no_verify,
+                smart_extract: false,
                 credentials: build_credentials(password, keyfile),
             };
             let stats = FastArcEngine::extract(&archive, &output, &opts, &NoopProgress, &cancel)?;

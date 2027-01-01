@@ -131,7 +131,7 @@ Copyright (c) 2026 Kim Jae-eon. All rights reserved.\par
 Meta-Pouch may be installed and used completely free of charge by individuals, students, non-profit organizations, all businesses (including SMBs, mid-sized companies, and large enterprises), and government or public institutions.\par
 \par
 2. PRIVACY & SUSTAINABILITY\par
-Meta-Pouch runs locally on your PC with zero telemetry, zero cookies, and zero third-party ad SDKs. Optional brief direct-sponsor notices obey a 1-hour cooldown (<=15s) and can be dismissed immediately or turned off in Modules settings. An optional paid Pro plan may be offered separately for ad-free builds, offline deployment packages, and priority support.\par
+Meta-Pouch runs locally on your PC with zero telemetry, zero cookies, and zero third-party ad SDKs. Optional brief direct-sponsor notices appear only inside the main window, obey a 1-hour cooldown (<=15s), and can be dismissed immediately or turned off in Modules settings (disabling both remote feed requests and sponsor display).\par
 \par
 3. RESTRICTIONS & AUTHORIZED DISTRIBUTION\par
 Unauthorized resale or modification is prohibited. Redistribution and installation of unmodified official packages via Microsoft Store, Snap Store, Flathub, and official MetaPouch-Public releases are expressly authorized. Third-party open-source and SIL OFL-1.1 font notices are included in THIRD_PARTY_NOTICES.txt.\par

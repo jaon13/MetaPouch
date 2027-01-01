@@ -11,11 +11,13 @@ use egui::{
     Stroke, Ui, Vec2,
 };
 use fastarc_core::{
-    ArchiveInfo, CancelToken, CipherId, CodecId, CompressOptions, DecryptCredentials,
-    EncryptionConfig, EntryMeta, ExtractOptions, FormatId,
+    ArchiveDiffReport, ArchiveInfo, CancelToken, CipherId, CleanExcludePreset, CodecId,
+    CompressOptions, DecryptCredentials, DiffStatus, EncryptionConfig, EntryMeta, EntryTextDiff,
+    ExcludeDryRunSummary, ExtractOptions, FormatId, TextDiffLineKind, format_unified_text_diff,
 };
 use zeroize::Zeroize;
 
+use crate::app_log;
 use crate::assistant::overlay::{OverlayAction, OverlayAdContent, OverlayState};
 use crate::assistant::pocket::{
     load_pocket, pocket_out_copy, pocket_out_move, save_pocket, unique_dest_path,
@@ -39,15 +41,21 @@ use crate::feed::{
 };
 use crate::fonts;
 use crate::i18n::{
-    LanguagePref, UiLanguage, fmt_ai_inbox_err, fmt_ai_inbox_sent, fmt_archive_stats,
-    fmt_cipher_plain, fmt_compress_stats, fmt_count_short, fmt_delete_confirm, fmt_encrypt_ready,
-    fmt_finished_headline, fmt_finished_toast, fmt_items_ready, fmt_moved_to_trash,
-    fmt_opened_headline, fmt_opened_toast, fmt_password_strength, fmt_pocket_added,
-    fmt_pocket_badge, fmt_pocket_out_done, fmt_quip_compress_done, fmt_update_badge, tr,
+    LanguagePref, UiLanguage, clean_preset_label, fmt_ai_inbox_err, fmt_ai_inbox_sent,
+    fmt_archive_stats, fmt_cipher_plain, fmt_compress_stats, fmt_count_short, fmt_delete_confirm,
+    fmt_diff_headline, fmt_encrypt_ready, fmt_exclude_dry_run, fmt_exif_badge,
+    fmt_finished_headline, fmt_finished_toast, fmt_img_diet_toast, fmt_items_ready,
+    fmt_moved_to_trash, fmt_opened_headline, fmt_opened_toast, fmt_password_strength,
+    fmt_patch_exported_toast, fmt_pocket_added, fmt_pocket_badge, fmt_pocket_out_done,
+    fmt_quip_compress_done, fmt_quip_img_diet_done, fmt_trash_after_extract, fmt_update_badge, tr,
+};
+use crate::image_diet::{
+    ExifPrivacyAudit, ImageDietFormat, ImageDietOptions, ImageLoupePreview, ImageMaxDim,
+    audit_exif_privacy, is_supported_image_path,
 };
 use crate::settings::{
-    AD_SHOW_DURATION_SECS, DEFAULT_AD_COOLDOWN_SECS, JellyMood, MetaPouchSettings,
-    QuickCompressConfig, QuickCompressFormat, QuickCompressLevel,
+    AD_SHOW_DURATION_SECS, DEFAULT_AD_COOLDOWN_SECS, ExcludeProfile, JellyMood, MetaPouchSettings,
+    QuickCompressConfig, QuickCompressFormat, QuickCompressLevel, parse_custom_excludes,
 };
 use crate::theme::{
     CleanroomPalette, ThemeVariant, apply_cleanroom_visuals, lerp_color, mood_accent,
@@ -63,6 +71,17 @@ enum AppMode {
     #[default]
     Archive,
     Compress,
+    Diff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DiffFilter {
+    #[default]
+    All,
+    Added,
+    Removed,
+    Modified,
+    Unchanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -248,6 +267,7 @@ enum JobKind {
     Compress,
     Extract,
     Verify,
+    ImageDiet,
 }
 
 #[derive(Debug, Clone)]
@@ -272,6 +292,46 @@ struct DupCheckResult {
     bytes_a: u64,
     bytes_b: u64,
 }
+
+struct LoupeState {
+    open: bool,
+    path: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+    opts: ImageDietOptions,
+    split: f32,
+    req_id: u64,
+    loading: bool,
+    error: Option<String>,
+    preview: Option<ImageLoupePreview>,
+    orig_tex: Option<egui::TextureHandle>,
+    diet_tex: Option<egui::TextureHandle>,
+    exif_audit: ExifPrivacyAudit,
+    last_requested: Option<(PathBuf, ImageDietOptions)>,
+    debounce_at: Option<Instant>,
+}
+
+impl Default for LoupeState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            path: None,
+            paths: Vec::new(),
+            opts: ImageDietOptions::default(),
+            split: 0.5,
+            req_id: 0,
+            loading: false,
+            error: None,
+            preview: None,
+            orig_tex: None,
+            diet_tex: None,
+            exif_audit: ExifPrivacyAudit::default(),
+            last_requested: None,
+            debounce_at: None,
+        }
+    }
+}
+
+type ExcludeDryRunKey = (Vec<PathBuf>, CleanExcludePreset, bool, String);
 
 struct CompressState {
     inputs: Vec<PathBuf>,
@@ -315,6 +375,9 @@ impl CompressState {
     fn build_options(
         &self,
         preset: CompressPreset,
+        clean_preset: CleanExcludePreset,
+        respect_gitignore: bool,
+        custom_excludes: Vec<String>,
         encryption: Option<EncryptionConfig>,
     ) -> CompressOptions {
         let format = preset.format();
@@ -326,6 +389,9 @@ impl CompressState {
             chunk_size: self.level.chunk_size(),
             align_4k: format == FormatId::Mpch && self.align_4k,
             skip_incompressible: self.skip_incompressible,
+            clean_preset,
+            respect_gitignore,
+            custom_excludes,
             encryption,
             ..CompressOptions::default()
         }
@@ -415,7 +481,27 @@ pub struct FastArcApp {
     quick_jump_query: String,
     toasts: ToastHost,
     pending_open: Option<PathBuf>,
+    pending_diff: Option<(PathBuf, PathBuf)>,
     pending_ctx_cmd: Option<ContextCommand>,
+    diff_report: Option<ArchiveDiffReport>,
+    diff_loading: bool,
+    diff_pair: Option<(PathBuf, PathBuf)>,
+    diff_filter: DiffFilter,
+    diff_return_mode: AppMode,
+    diff_text_req_id: u64,
+    diff_selected_path: Option<String>,
+    diff_text_loading: bool,
+    diff_text: Option<EntryTextDiff>,
+    diff_text_error: Option<String>,
+    diff_auto_select_path: Option<String>,
+    diff_search: String,
+    diff_focus_search: bool,
+    diff_hunk_idx: usize,
+    diff_scroll_to_hunk: Option<usize>,
+    exclude_dry_run_req_id: u64,
+    exclude_dry_run_key: Option<ExcludeDryRunKey>,
+    exclude_dry_run: Option<ExcludeDryRunSummary>,
+    loupe: LoupeState,
     assistant: AssistantHandle,
     overlay: OverlayState,
     overlay_tx: Sender<OverlayAction>,
@@ -427,6 +513,7 @@ pub struct FastArcApp {
     exit_requested_at: Option<Instant>,
     main_chrome_applied: bool,
     demo_mode: bool,
+    cli_theme_override: bool,
     main_ad_started_at: Option<Instant>,
     demo_ad_stage: usize,
     metapy_quip: Option<(String, Instant)>,
@@ -452,18 +539,23 @@ impl FastArcApp {
         demo_mode: bool,
         tray_mode: bool,
         cli_lang: Option<UiLanguage>,
+        cli_theme: Option<ThemeVariant>,
     ) -> Self {
         let mut settings = MetaPouchSettings::load();
         if tray_mode {
             settings.assistant_enabled = true;
         }
+        if let Some(t) = cli_theme {
+            // In-memory override only; never writes to saved settings.json.
+            settings.dark_mode = t == ThemeVariant::Dark;
+        }
         let active_lang = cli_lang.unwrap_or_else(|| settings.language.resolve());
         let s = tr(active_lang);
-        let theme = if settings.dark_mode {
+        let theme = cli_theme.unwrap_or(if settings.dark_mode {
             ThemeVariant::Dark
         } else {
             ThemeVariant::Light
-        };
+        });
         let font_loaded = fonts::install_fonts_for_language(&cc.egui_ctx, active_lang);
         apply_cleanroom_visuals(&cc.egui_ctx, theme);
 
@@ -527,10 +619,13 @@ impl FastArcApp {
             (None, None)
         };
 
-        let main_ad_started_at = if !demo_mode
-            && !tray_mode
-            && settings.is_ad_cooldown_ready(now_unix_secs(), DEFAULT_AD_COOLDOWN_SECS)
-        {
+        let main_ad_started_at = if should_start_main_ad(
+            demo_mode,
+            tray_mode,
+            cli_theme.is_some(),
+            settings.online_feed_enabled,
+            settings.is_ad_cooldown_ready(now_unix_secs(), DEFAULT_AD_COOLDOWN_SECS),
+        ) {
             settings.last_ad_shown_unix_secs = now_unix_secs();
             settings.save();
             Some(Instant::now())
@@ -584,7 +679,27 @@ impl FastArcApp {
             quick_jump_query: String::new(),
             toasts,
             pending_open: initial_archive,
+            pending_diff: None,
             pending_ctx_cmd: initial_ctx_cmd,
+            diff_report: None,
+            diff_loading: false,
+            diff_pair: None,
+            diff_filter: DiffFilter::All,
+            diff_return_mode: initial_mode,
+            diff_text_req_id: 0,
+            diff_selected_path: None,
+            diff_text_loading: false,
+            diff_text: None,
+            diff_text_error: None,
+            diff_auto_select_path: None,
+            diff_search: String::new(),
+            diff_focus_search: false,
+            diff_hunk_idx: 0,
+            diff_scroll_to_hunk: None,
+            exclude_dry_run_req_id: 0,
+            exclude_dry_run_key: None,
+            exclude_dry_run: None,
+            loupe: LoupeState::default(),
             assistant,
             overlay,
             overlay_tx,
@@ -596,6 +711,7 @@ impl FastArcApp {
             exit_requested_at: None,
             main_chrome_applied: false,
             demo_mode,
+            cli_theme_override: cli_theme.is_some(),
             main_ad_started_at,
             demo_ad_stage: 0,
             metapy_quip: None,
@@ -637,6 +753,13 @@ impl FastArcApp {
                         s.headline_drop_files.to_owned()
                     } else {
                         fmt_items_ready(new_lang, self.compress.inputs.len())
+                    }
+                }
+                AppMode::Diff => {
+                    if let Some(report) = &self.diff_report {
+                        fmt_diff_headline(new_lang, report.added, report.removed, report.modified)
+                    } else {
+                        s.headline_diffing.to_owned()
                     }
                 }
             };
@@ -693,7 +816,7 @@ impl FastArcApp {
         }
         if let Some(job) = &self.active_job {
             return match job.kind {
-                JobKind::Compress => MetapyVisualState::Compressing,
+                JobKind::Compress | JobKind::ImageDiet => MetapyVisualState::Compressing,
                 JobKind::Extract => MetapyVisualState::Extracting,
                 JobKind::Verify => MetapyVisualState::Verifying,
             };
@@ -710,6 +833,9 @@ impl FastArcApp {
     }
 
     fn save_settings(&self) {
+        if self.cli_theme_override {
+            return;
+        }
         self.settings.save();
     }
 
@@ -727,6 +853,200 @@ impl FastArcApp {
             self.preview_req_id = 1;
         }
         self.preview_req_id
+    }
+
+    fn next_diff_text_req_id(&mut self) -> u64 {
+        self.diff_text_req_id = self.diff_text_req_id.wrapping_add(1);
+        if self.diff_text_req_id == 0 {
+            self.diff_text_req_id = 1;
+        }
+        self.diff_text_req_id
+    }
+
+    fn clear_diff_text_state(&mut self) {
+        let _ = self.next_diff_text_req_id();
+        self.diff_selected_path = None;
+        self.diff_text_loading = false;
+        self.diff_text = None;
+        self.diff_text_error = None;
+        self.diff_hunk_idx = 0;
+        self.diff_scroll_to_hunk = None;
+    }
+
+    fn export_diff_patch(&mut self, ctx: &egui::Context) {
+        let s = tr(self.active_lang);
+        if self.active_job.is_some() {
+            self.toasts
+                .push(ToastKind::Warning, s.toast_wait_active_job);
+            return;
+        }
+        let Some((arc_a, arc_b)) = self.diff_pair.clone() else {
+            return;
+        };
+        let Some(out_patch) = rfd::FileDialog::new()
+            .set_file_name("patch.mpch")
+            .add_filter("Meta-Pouch Patch", &["mpch"])
+            .save_file()
+        else {
+            return;
+        };
+        let cancel = CancelToken::new();
+        self.chart.clear();
+        self.live_mb_s = 0.0;
+        self.status_headline = s.headline_patch_export.to_owned();
+        self.active_job = Some(ActiveJob {
+            kind: JobKind::Compress,
+            label: s.job_patch_export.to_owned(),
+            cancel: cancel.clone(),
+            files_done: 0,
+            files_total: None,
+            current_entry: String::new(),
+        });
+        let opts = CompressOptions {
+            format: Some(FormatId::Mpch),
+            codec: Some(CodecId::Zstd),
+            level: Some(6),
+            ..CompressOptions::default()
+        };
+        self.worker
+            .export_diff_patch(arc_a, arc_b, out_patch, opts, cancel, ctx.clone());
+    }
+
+    fn maybe_refresh_exclude_dry_run(&mut self, ctx: &egui::Context) {
+        if self.compress.inputs.is_empty() {
+            self.exclude_dry_run_key = None;
+            self.exclude_dry_run = None;
+            return;
+        }
+        let key: ExcludeDryRunKey = (
+            self.compress.inputs.clone(),
+            self.settings.clean_preset,
+            self.settings.respect_gitignore,
+            self.settings.custom_excludes.clone(),
+        );
+        if self.exclude_dry_run_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.exclude_dry_run_key = Some(key);
+        self.exclude_dry_run_req_id = self.exclude_dry_run_req_id.wrapping_add(1).max(1);
+        let req_id = self.exclude_dry_run_req_id;
+        self.worker.preview_excludes(
+            req_id,
+            self.compress.inputs.clone(),
+            self.settings.clean_preset,
+            self.settings.respect_gitignore,
+            parse_custom_excludes(&self.settings.custom_excludes),
+            ctx.clone(),
+        );
+    }
+
+    fn open_loupe(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        let Some(first) = paths.first().cloned() else {
+            return;
+        };
+        let audit = audit_exif_privacy(&paths);
+        self.loupe.open = true;
+        self.loupe.path = Some(first.clone());
+        self.loupe.paths = paths;
+        self.loupe.opts = self.settings.image_diet;
+        self.loupe.split = 0.5;
+        self.loupe.error = None;
+        self.loupe.exif_audit = audit;
+        self.loupe.last_requested = None;
+        self.loupe.debounce_at = None;
+        self.request_loupe_preview(first, ctx);
+    }
+
+    fn request_loupe_preview(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.loupe.req_id = self.loupe.req_id.wrapping_add(1).max(1);
+        let req_id = self.loupe.req_id;
+        self.loupe.loading = true;
+        self.loupe.error = None;
+        self.loupe.last_requested = Some((path.clone(), self.loupe.opts));
+        self.worker
+            .build_loupe_preview(req_id, path, self.loupe.opts, 760, ctx.clone());
+    }
+
+    /// Launch directly into Compress mode with the Image Diet Loupe Split view open (`--test-loupe`).
+    pub fn show_test_loupe(&mut self, sample_path: PathBuf) {
+        self.main_ad_started_at = None;
+        self.mode = AppMode::Compress;
+        self.compress.clear_inputs();
+        self.compress.push_input(sample_path.clone());
+        let audit = audit_exif_privacy(std::slice::from_ref(&sample_path));
+        self.loupe.open = true;
+        self.loupe.path = Some(sample_path.clone());
+        self.loupe.paths = vec![sample_path];
+        self.loupe.opts = self.settings.image_diet;
+        self.loupe.split = 0.5;
+        self.loupe.exif_audit = audit;
+        self.loupe.last_requested = None;
+        self.loupe.debounce_at = Some(Instant::now());
+        self.status_headline = fmt_items_ready(self.active_lang, 1);
+    }
+
+    fn request_diff_entry_text(&mut self, entry_path: String, ctx: &egui::Context) {
+        let Some((arc_a, arc_b)) = self.diff_pair.clone() else {
+            return;
+        };
+        let req_id = self.next_diff_text_req_id();
+        self.diff_selected_path = Some(entry_path.clone());
+        self.diff_text_loading = true;
+        self.diff_text = None;
+        self.diff_text_error = None;
+        self.worker.diff_entry_text(
+            req_id,
+            arc_a,
+            arc_b,
+            entry_path,
+            PREVIEW_MAX_BYTES,
+            ctx.clone(),
+        );
+    }
+
+    fn extract_diff_changed(&mut self, ctx: &egui::Context) {
+        let s = tr(self.active_lang);
+        if self.active_job.is_some() {
+            self.toasts
+                .push(ToastKind::Warning, s.toast_wait_active_job);
+            return;
+        }
+        let (Some((_, arc_b)), Some(report)) = (self.diff_pair.clone(), self.diff_report.as_ref())
+        else {
+            return;
+        };
+        let changed_entries: Vec<String> = report
+            .entries
+            .iter()
+            .filter(|e| matches!(e.status, DiffStatus::Added | DiffStatus::Modified))
+            .map(|e| e.path.clone())
+            .collect();
+        if changed_entries.is_empty() {
+            self.toasts.push(ToastKind::Info, s.diff_empty);
+            return;
+        }
+        let Some(out_dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let cancel = CancelToken::new();
+        self.chart.clear();
+        self.live_mb_s = 0.0;
+        self.status_headline = s.headline_extracting.to_owned();
+        self.active_job = Some(ActiveJob {
+            kind: JobKind::Extract,
+            label: s.diff_extract_changed.to_owned(),
+            cancel: cancel.clone(),
+            files_done: 0,
+            files_total: Some(changed_entries.len() as u64),
+            current_entry: String::new(),
+        });
+        let opts = ExtractOptions {
+            filter_entries: Some(changed_entries),
+            smart_extract: false,
+            ..ExtractOptions::default()
+        };
+        self.worker
+            .extract(arc_b, out_dir, None, false, opts, cancel, ctx.clone());
     }
 
     fn clear_archive_contents(&mut self) {
@@ -825,6 +1145,10 @@ impl FastArcApp {
         self.compress.keyfile = None;
         self.compress.encrypt_on = false;
         self.compress.show_pw = false;
+        self.loupe = LoupeState::default();
+        self.exclude_dry_run = None;
+        self.exclude_dry_run_key = None;
+        self.diff_search.clear();
         self.mode = AppMode::Compress;
         self.status_headline = tr(self.active_lang).headline_drop_files.to_owned();
         if let Some(rect) = crate::assistant::park_main_window_to_tray() {
@@ -835,8 +1159,15 @@ impl FastArcApp {
         crate::assistant::trim_working_set();
     }
 
+    fn is_main_window_visible(&self) -> bool {
+        !self.parked_in_tray && !self.tray_minimize_pending
+    }
+
     /// Restore the main window from the system tray and re-apply native rounded corners.
     fn restore_main_window(&mut self, ctx: &egui::Context) {
+        self.overlay.hide();
+        self.overlay.close_viewport_if_needed(ctx);
+        self.assistant.suppress_current_selection();
         if cfg!(target_os = "windows") {
             let _ok = crate::assistant::unpark_main_window_from_tray(self.saved_window_rect);
             self.parked_in_tray = false;
@@ -911,6 +1242,100 @@ impl FastArcApp {
         self.overlay.open_compress_sheet(&self.settings);
     }
 
+    /// Force the floating Explorer overlay visible WITH the Pouch-Pull Image Diet sheet open.
+    pub fn show_test_overlay_image(&mut self, sample_paths: Vec<PathBuf>) {
+        self.main_ad_started_at = None;
+        self.settings.assistant_enabled = true;
+        self.settings.img_tools = true;
+        self.overlay.update_selection(
+            sample_paths,
+            (960.0, 500.0),
+            (0.0, 0.0, 1920.0, 1040.0),
+            false,
+            &self.settings,
+        );
+        self.overlay.open_image_diet_sheet(&self.settings);
+    }
+
+    /// Launch directly into Archive Diff mode comparing `archive_a` and `archive_b` (`--test-diff`).
+    pub fn show_test_diff(&mut self, archive_a: PathBuf, archive_b: PathBuf) {
+        self.main_ad_started_at = None;
+        self.mode = AppMode::Diff;
+        self.diff_return_mode = AppMode::Compress;
+        self.diff_pair = Some((archive_a.clone(), archive_b.clone()));
+        self.diff_loading = true;
+        self.diff_report = None;
+        self.diff_filter = DiffFilter::All;
+        self.diff_search.clear();
+        self.clear_diff_text_state();
+        self.diff_auto_select_path = Some("assets/config.json".to_owned());
+        self.status_headline = tr(self.active_lang).headline_diffing.to_owned();
+        self.pending_diff = Some((archive_a, archive_b));
+    }
+
+    fn start_diff_archives(&mut self, archive_a: PathBuf, archive_b: PathBuf, ctx: &egui::Context) {
+        if self.mode != AppMode::Diff {
+            self.diff_return_mode = self.mode;
+        }
+        self.mode = AppMode::Diff;
+        self.diff_pair = Some((archive_a.clone(), archive_b.clone()));
+        self.diff_report = None;
+        self.diff_loading = true;
+        self.diff_filter = DiffFilter::All;
+        self.clear_diff_text_state();
+        self.status_headline = tr(self.active_lang).headline_diffing.to_owned();
+        self.worker.diff_archives(archive_a, archive_b, ctx.clone());
+    }
+
+    fn prompt_diff_pair(&mut self, ctx: &egui::Context) {
+        let Some(files) = rfd::FileDialog::new()
+            .add_filter(
+                "Archives",
+                &[
+                    "zip", "mpch", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst",
+                    "tzst", "lz4", "tlz4", "rar", "cab", "iso", "lzh", "ar", "deb",
+                ],
+            )
+            .pick_files()
+        else {
+            return;
+        };
+        if files.len() >= 2 {
+            self.start_diff_archives(files[0].clone(), files[1].clone(), ctx);
+        } else if let Some(first) = files.first()
+            && let Some(second) = rfd::FileDialog::new().pick_file()
+        {
+            self.start_diff_archives(first.clone(), second, ctx);
+        }
+    }
+
+    fn start_image_diet(
+        &mut self,
+        paths: Vec<PathBuf>,
+        opts: ImageDietOptions,
+        ctx: &egui::Context,
+    ) {
+        if self.active_job.is_some() || paths.is_empty() {
+            return;
+        }
+        self.settings.image_diet = opts;
+        self.save_settings();
+        self.overlay.sync_shared(&self.settings);
+        let cancel = CancelToken::new();
+        let s = tr(self.active_lang);
+        self.status_headline = s.headline_img_diet.to_owned();
+        self.active_job = Some(ActiveJob {
+            kind: JobKind::ImageDiet,
+            label: s.job_img_diet.to_owned(),
+            cancel: cancel.clone(),
+            files_done: 0,
+            files_total: Some(paths.len() as u64),
+            current_entry: String::new(),
+        });
+        self.worker
+            .optimize_images(paths, opts, cancel, ctx.clone());
+    }
+
     fn build_sponsor_ad_content(&self) -> OverlayAdContent {
         let s = tr(self.active_lang);
         let remote_ad = if self.settings.online_feed_enabled && !self.demo_mode {
@@ -962,8 +1387,10 @@ impl FastArcApp {
                         job.files_total = files_total;
                         job.current_entry = entry;
                     }
-                    self.live_mb_s = mb_s;
-                    self.chart.push(mb_s);
+                    if mb_s > 0.0 {
+                        self.live_mb_s = mb_s;
+                        self.chart.push(mb_s);
+                    }
                 }
                 WorkerEvent::Opened {
                     req_id,
@@ -1135,6 +1562,7 @@ impl FastArcApp {
                     label,
                     stats,
                     open_after,
+                    trash_after,
                 } => {
                     let finished_kind = self.active_job.as_ref().map(|j| j.kind);
                     self.active_job = None;
@@ -1155,6 +1583,13 @@ impl FastArcApp {
                     }
                     self.status_headline =
                         fmt_finished_headline(self.active_lang, &label, stats.throughput_mb_s);
+                    app_log::log_line(
+                        "INFO",
+                        &format!(
+                            "job finished: {label} ({:.1} MiB/s, {:.0} ms, ratio={:.1}%)",
+                            stats.throughput_mb_s, stats.elapsed_ms, stats.ratio_pct
+                        ),
+                    );
                     self.toasts.push(
                         ToastKind::Success,
                         fmt_finished_toast(
@@ -1165,9 +1600,144 @@ impl FastArcApp {
                             stats.ratio_pct,
                         ),
                     );
+                    if let Some(archive_to_trash) = trash_after {
+                        let name = file_name_display(&archive_to_trash);
+                        match crate::assistant::move_paths_to_trash(std::slice::from_ref(
+                            &archive_to_trash,
+                        )) {
+                            Ok(_) => {
+                                self.assistant.clear_last_selection();
+                                self.toasts.push(
+                                    ToastKind::Info,
+                                    fmt_trash_after_extract(self.active_lang, &name),
+                                );
+                            }
+                            Err(err) => {
+                                self.toasts.push(ToastKind::Danger, err);
+                            }
+                        }
+                    }
                     if let Some(path) = open_after {
                         self.open_archive_path(path, None, ctx);
                     }
+                }
+                WorkerEvent::ArchiveDiffReady(report) => {
+                    self.diff_loading = false;
+                    self.status_headline = fmt_diff_headline(
+                        self.active_lang,
+                        report.added,
+                        report.removed,
+                        report.modified,
+                    );
+                    self.diff_pair = Some((report.archive_a.clone(), report.archive_b.clone()));
+                    let auto_path = self
+                        .diff_auto_select_path
+                        .take()
+                        .filter(|target| report.entries.iter().any(|e| &e.path == target));
+                    self.diff_report = Some(report);
+                    self.mode = AppMode::Diff;
+                    if let Some(target) = auto_path {
+                        self.request_diff_entry_text(target, ctx);
+                    }
+                }
+                WorkerEvent::DiffEntryTextLoaded { req_id, diff } => {
+                    if req_id != self.diff_text_req_id {
+                        continue;
+                    }
+                    self.diff_text_loading = false;
+                    self.diff_text_error = None;
+                    self.diff_text = Some(diff);
+                    self.diff_hunk_idx = 0;
+                    self.diff_scroll_to_hunk = None;
+                }
+                WorkerEvent::DiffEntryTextFailed {
+                    req_id,
+                    path,
+                    error,
+                } => {
+                    if req_id != self.diff_text_req_id {
+                        continue;
+                    }
+                    self.diff_text_loading = false;
+                    self.diff_text = None;
+                    self.diff_text_error = Some(format!("{path}: {error}"));
+                }
+                WorkerEvent::ImageDietFinished(summary) => {
+                    self.active_job = None;
+                    let saved_bytes = summary.bytes_saved().max(0) as u64;
+                    let saved_pct = if summary.original_bytes > 0 {
+                        (saved_bytes as f64 / summary.original_bytes as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    self.done_until = Some(Instant::now() + Duration::from_secs(2));
+                    self.metapy_phys.celebrate_jump(self.settings.mood);
+                    self.set_metapy_quip(fmt_quip_img_diet_done(self.active_lang, saved_pct), 3.8);
+                    let toast = fmt_img_diet_toast(
+                        self.active_lang,
+                        summary.succeeded,
+                        summary.failed,
+                        &format_bytes(saved_bytes),
+                        saved_pct,
+                    );
+                    self.status_headline = toast.clone();
+                    self.toasts.push(
+                        if summary.failed == 0 {
+                            ToastKind::Success
+                        } else {
+                            ToastKind::Warning
+                        },
+                        toast,
+                    );
+                }
+                WorkerEvent::ExcludeDryRunReady { req_id, summary } => {
+                    if req_id == self.exclude_dry_run_req_id {
+                        self.exclude_dry_run = Some(summary);
+                    }
+                }
+                WorkerEvent::LoupePreviewReady { req_id, preview } => {
+                    if req_id != self.loupe.req_id {
+                        continue;
+                    }
+                    let size = [preview.width, preview.height];
+                    let orig_img =
+                        egui::ColorImage::from_rgba_unmultiplied(size, &preview.orig_rgba);
+                    let diet_img =
+                        egui::ColorImage::from_rgba_unmultiplied(size, &preview.diet_rgba);
+                    self.loupe.orig_tex = Some(ctx.load_texture(
+                        "loupe_orig_tex",
+                        orig_img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                    self.loupe.diet_tex = Some(ctx.load_texture(
+                        "loupe_diet_tex",
+                        diet_img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                    self.loupe.preview = Some(preview);
+                    self.loupe.loading = false;
+                    self.loupe.error = None;
+                }
+                WorkerEvent::LoupePreviewFailed { req_id, error } => {
+                    if req_id != self.loupe.req_id {
+                        continue;
+                    }
+                    self.loupe.loading = false;
+                    self.loupe.error = Some(error);
+                }
+                WorkerEvent::PatchExportFinished { out_path, stats } => {
+                    self.active_job = None;
+                    self.done_until = Some(Instant::now() + Duration::from_secs(2));
+                    self.metapy_phys.trigger_done_hop(self.settings.mood);
+                    let toast = fmt_patch_exported_toast(
+                        self.active_lang,
+                        stats.added_count,
+                        stats.modified_count,
+                        stats.removed_count,
+                        &format_bytes(stats.output_bytes),
+                    );
+                    self.status_headline = format!("{} · {}", toast, file_name_display(&out_path));
+                    self.toasts.push(ToastKind::Success, toast);
                 }
                 WorkerEvent::DictTrained { out_path, size } => {
                     self.toasts.push(
@@ -1184,8 +1754,12 @@ impl FastArcApp {
                     if was_verify {
                         self.last_verify_ok = Some(false);
                     }
+                    app_log::log_line("ERROR", &format!("worker error: {msg}"));
                     self.status_headline = tr(self.active_lang).headline_error.to_owned();
                     self.toasts.push(ToastKind::Danger, msg);
+                    if self.parked_in_tray {
+                        self.restore_main_window(ctx);
+                    }
                 }
             }
         }
@@ -1230,6 +1804,7 @@ impl FastArcApp {
         }
         self.status_headline = fmt_items_ready(self.active_lang, self.compress.inputs.len());
         self.maybe_trigger_dup_check(ctx);
+        self.maybe_refresh_exclude_dry_run(ctx);
         self.toasts.push(
             ToastKind::Info,
             fmt_items_ready(self.active_lang, self.compress.inputs.len()),
@@ -1427,13 +2002,25 @@ impl FastArcApp {
             files_total: Some(self.entries.len() as u64),
             current_entry: String::new(),
         });
+        let smart_parent = (self.settings.smart_extract && filter.is_none())
+            .then(|| archive.parent().map(PathBuf::from))
+            .flatten();
+        let trash_source = self.settings.trash_after_extract && filter.is_none();
         let opts = ExtractOptions {
             filter_entries: filter,
+            smart_extract: self.settings.smart_extract,
             credentials: self.unlocked_creds.clone(),
             ..ExtractOptions::default()
         };
-        self.worker
-            .extract(archive, out_dir, opts, cancel, ctx.clone());
+        self.worker.extract(
+            archive,
+            out_dir,
+            smart_parent,
+            trash_source,
+            opts,
+            cancel,
+            ctx.clone(),
+        );
     }
 
     fn start_test(&mut self, ctx: &egui::Context) {
@@ -1552,9 +2139,21 @@ impl FastArcApp {
             current_entry: String::new(),
         });
 
-        let opts = self
-            .compress
-            .build_options(self.compress.preset, encryption);
+        app_log::log_line(
+            "INFO",
+            &format!(
+                "job start compress: {} items -> {}",
+                self.compress.inputs.len(),
+                output_path.display()
+            ),
+        );
+        let opts = self.compress.build_options(
+            self.compress.preset,
+            self.settings.clean_preset,
+            self.settings.respect_gitignore,
+            parse_custom_excludes(&self.settings.custom_excludes),
+            encryption,
+        );
         self.worker.compress(
             self.compress.inputs.clone(),
             output_path,
@@ -1671,6 +2270,12 @@ impl FastArcApp {
                             .as_deref()
                             .map_or_else(|| s.archive_default_title.to_owned(), file_name_display),
                         AppMode::Compress => s.new_archive_title.to_owned(),
+                        AppMode::Diff => match &self.diff_pair {
+                            Some((a, b)) => {
+                                format!("{} ↔ {}", file_name_display(a), file_name_display(b))
+                            }
+                            None => s.diff_title.to_owned(),
+                        },
                     };
                     ui.add(
                         egui::Label::new(
@@ -1818,6 +2423,9 @@ impl FastArcApp {
                             AppMode::Compress => {
                                 let _ =
                                     quiet_chip_button(ui, s.tab_compress, true, accent_a, palette);
+                            }
+                            AppMode::Diff => {
+                                let _ = quiet_chip_button(ui, s.tab_diff, true, accent_a, palette);
                             }
                         }
 
@@ -2120,11 +2728,61 @@ impl FastArcApp {
                                     .checkbox(&mut self.settings.metapy_pocket, s.opt_pocket)
                                     .changed();
                                 changed |= ui
+                                    .checkbox(&mut self.settings.smart_extract, s.opt_smart_extract)
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.settings.trash_after_extract,
+                                        s.opt_trash_after_extract,
+                                    )
+                                    .changed();
+                                changed |= ui
                                     .checkbox(
                                         &mut self.settings.clean_compress,
                                         s.opt_clean_compress,
                                     )
                                     .changed();
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for preset in [
+                                        CleanExcludePreset::None,
+                                        CleanExcludePreset::OsJunk,
+                                        CleanExcludePreset::DevClean,
+                                    ] {
+                                        if quiet_chip_button(
+                                            ui,
+                                            clean_preset_label(preset, s),
+                                            self.settings.clean_preset == preset,
+                                            accent_a,
+                                            palette,
+                                        ) {
+                                            self.settings.clean_preset = preset;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                changed |= ui
+                                    .checkbox(
+                                        &mut self.settings.respect_gitignore,
+                                        s.opt_respect_gitignore,
+                                    )
+                                    .changed();
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(s.custom_excludes_label)
+                                            .size(11.0)
+                                            .color(palette.text_muted),
+                                    );
+                                    changed |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.settings.custom_excludes,
+                                            )
+                                            .hint_text(s.custom_excludes_hint)
+                                            .desired_width(ui.available_width().max(80.0)),
+                                        )
+                                        .changed();
+                                });
                                 changed |= ui
                                     .checkbox(&mut self.settings.img_tools, s.opt_img_tools)
                                     .changed();
@@ -2315,15 +2973,19 @@ impl FastArcApp {
                 self.metapy_phys.spawn_droplets(5, true, self.settings.mood);
             }
             self.metapy_phys.set_speaking(elapsed_in_stage < 2.25);
-        } else if busy_or_locked {
+        } else if busy_or_locked || !self.settings.online_feed_enabled {
             self.main_ad_started_at = None;
             self.metapy_phys.set_speaking(false);
         } else {
             if self.main_ad_started_at.is_none()
-                && !self.parked_in_tray
-                && self
-                    .settings
-                    .is_ad_cooldown_ready(now_unix_secs(), DEFAULT_AD_COOLDOWN_SECS)
+                && should_start_main_ad(
+                    self.demo_mode,
+                    self.parked_in_tray,
+                    self.cli_theme_override,
+                    self.settings.online_feed_enabled,
+                    self.settings
+                        .is_ad_cooldown_ready(now_unix_secs(), DEFAULT_AD_COOLDOWN_SECS),
+                )
             {
                 self.settings.last_ad_shown_unix_secs = now_unix_secs();
                 self.save_settings();
@@ -2633,11 +3295,17 @@ impl FastArcApp {
                     let line2 = if self.locked && self.entries.is_empty() {
                         Some(s.headline_header_only_locked.to_owned())
                     } else {
+                        let compressed_str =
+                            if info.total_compressed == 0 && info.total_uncompressed > 0 {
+                                format_bytes(info.file_size)
+                            } else {
+                                format_bytes(info.total_compressed)
+                            };
                         Some(fmt_archive_stats(
                             self.active_lang,
                             info.entry_count,
                             &format_bytes(info.total_uncompressed),
-                            &format_bytes(info.total_compressed),
+                            &compressed_str,
                             info.ratio_pct,
                         ))
                     };
@@ -2664,6 +3332,26 @@ impl FastArcApp {
                         self.active_lang,
                         self.compress.inputs.len(),
                         &format_bytes(total_bytes),
+                    )
+                });
+                (line1, line2)
+            }
+            AppMode::Diff => {
+                let line1 = match &self.diff_pair {
+                    Some((a, b)) => format!("{} ↔ {}", file_name_display(a), file_name_display(b)),
+                    None => s.diff_title.to_owned(),
+                };
+                let line2 = self.diff_report.as_ref().map(|r| {
+                    format!(
+                        "+{} {} · -{} {} · ~{} {} · ={} {}",
+                        r.added,
+                        s.diff_added,
+                        r.removed,
+                        s.diff_removed,
+                        r.modified,
+                        s.diff_modified,
+                        r.unchanged,
+                        s.diff_unchanged
                     )
                 });
                 (line1, line2)
@@ -2791,6 +3479,7 @@ impl FastArcApp {
                 match self.mode {
                     AppMode::Archive => self.show_archive_contents(ctx, ui, palette, accent_a),
                     AppMode::Compress => self.show_compress_contents(ctx, ui, palette, accent_a),
+                    AppMode::Diff => self.show_diff_contents(ctx, ui, palette, accent_a),
                 }
             });
     }
@@ -2963,7 +3652,43 @@ impl FastArcApp {
                 && quiet_chip_button(ui, s.btn_clear, false, accent_a, palette)
             {
                 self.compress.clear_inputs();
+                self.loupe.open = false;
+                self.exclude_dry_run = None;
+                self.exclude_dry_run_key = None;
                 self.status_headline = s.headline_drop_files.to_owned();
+            }
+            let two_archives = self.compress.inputs.len() == 2
+                && self
+                    .compress
+                    .inputs
+                    .iter()
+                    .all(|p| p.is_file() && FormatId::from_path(p).is_some());
+            if two_archives && quiet_chip_button(ui, s.ov_archive_diff, false, accent_a, palette) {
+                let a = self.compress.inputs[0].clone();
+                let b = self.compress.inputs[1].clone();
+                self.start_diff_archives(a, b, ctx);
+            }
+            let all_images = self.settings.img_tools
+                && !self.compress.inputs.is_empty()
+                && self
+                    .compress
+                    .inputs
+                    .iter()
+                    .all(|p| !p.is_dir() && is_supported_image_path(p));
+            if all_images
+                && quiet_chip_button(ui, s.loupe_compare_btn, self.loupe.open, accent_a, palette)
+            {
+                if self.loupe.open {
+                    self.loupe.open = false;
+                } else {
+                    let imgs = self.compress.inputs.clone();
+                    self.open_loupe(imgs, ctx);
+                }
+            }
+            if all_images && quiet_chip_button(ui, s.ov_image_diet, false, accent_a, palette) {
+                let imgs = self.compress.inputs.clone();
+                let opts = self.settings.image_diet;
+                self.start_image_diet(imgs, opts, ctx);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3009,7 +3734,11 @@ impl FastArcApp {
         });
 
         ui.add_space(6.0);
-        self.show_compress_settings_bar(ui, palette, accent_a);
+        if self.loupe.open {
+            self.show_loupe_panel(ctx, ui, palette, accent_a);
+            return;
+        }
+        self.show_compress_settings_bar(ctx, ui, palette, accent_a);
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
@@ -3136,11 +3865,336 @@ impl FastArcApp {
                 fmt_items_ready(self.active_lang, self.compress.inputs.len())
             };
             self.maybe_trigger_dup_check(ctx);
+            self.maybe_refresh_exclude_dry_run(ctx);
+        }
+    }
+
+    fn show_loupe_panel(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        palette: &CleanroomPalette,
+        accent_a: Color32,
+    ) {
+        let s = tr(self.active_lang);
+        let (_, accent_b, _) = mood_accent(self.settings.mood);
+        if let Some(due) = self.loupe.debounce_at
+            && Instant::now() >= due
+        {
+            self.loupe.debounce_at = None;
+            if let Some(path) = self.loupe.path.clone() {
+                self.request_loupe_preview(path, ctx);
+            }
+        }
+
+        let card_border = if self.theme == ThemeVariant::Dark {
+            Color32::from_rgb(0x36, 0x3C, 0x6A)
+        } else {
+            Color32::from_rgb(0xA6, 0xAE, 0xD4)
+        };
+        let mut close_loupe = false;
+        let mut start_diet = false;
+        let mut opts_changed = false;
+
+        // Header row: title + filename + EXIF privacy badge + close button
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(s.loupe_title)
+                    .strong()
+                    .size(12.5)
+                    .color(palette.text_primary),
+            );
+            if let Some(p) = &self.loupe.path {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(file_name_display(p))
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.text_muted),
+                    )
+                    .truncate(),
+                );
+            }
+            if let Some(exif_txt) = fmt_exif_badge(
+                self.active_lang,
+                self.loupe.exif_audit.gps_files,
+                self.loupe.exif_audit.camera_files,
+                self.loupe.exif_audit.datetime_files,
+            ) {
+                let is_gps = self.loupe.exif_audit.gps_files > 0;
+                let (fg, bg) = if is_gps {
+                    (palette.warning, palette.warning_bg)
+                } else {
+                    (accent_a, palette.neutral_badge_bg)
+                };
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0_f32, fg))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(exif_txt).strong().size(10.5).color(fg));
+                    });
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if quiet_chip_button(ui, s.loupe_close, false, accent_a, palette) {
+                    close_loupe = true;
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // Split Before/After canvas
+        let controls_reserve = 112.0_f32;
+        let canvas_h = (ui.available_height() - controls_reserve).max(160.0);
+        let canvas_w = ui.available_width().max(220.0);
+        let (canvas_rect, canvas_resp) =
+            ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), Sense::click_and_drag());
+        let canvas_bg = if self.theme == ThemeVariant::Dark {
+            Color32::from_rgb(0x0B, 0x0D, 0x1A)
+        } else {
+            Color32::from_rgb(0xEC, 0xEF, 0xF9)
+        };
+        ui.painter()
+            .rect_filled(canvas_rect, CornerRadius::same(12), canvas_bg);
+        ui.painter().rect_stroke(
+            canvas_rect,
+            CornerRadius::same(12),
+            Stroke::new(1.0_f32, card_border),
+            egui::StrokeKind::Inside,
+        );
+
+        if let (Some(orig_tex), Some(diet_tex), Some(prev)) = (
+            &self.loupe.orig_tex,
+            &self.loupe.diet_tex,
+            &self.loupe.preview,
+        ) {
+            let pw = prev.width.max(1) as f32;
+            let ph = prev.height.max(1) as f32;
+            let inner = canvas_rect.shrink(6.0);
+            let scale = (inner.width() / pw).min(inner.height() / ph);
+            let draw_size = Vec2::new(pw * scale, ph * scale);
+            let img_rect = Rect::from_center_size(inner.center(), draw_size);
+
+            if (canvas_resp.dragged() || canvas_resp.clicked())
+                && let Some(pos) = canvas_resp.interact_pointer_pos()
+            {
+                self.loupe.split = ((pos.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
+            }
+            if canvas_resp.hovered() || canvas_resp.dragged() {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+
+            let split = self.loupe.split.clamp(0.0, 1.0);
+            let split_x = img_rect.left() + img_rect.width() * split;
+            let left_rect = Rect::from_min_max(img_rect.min, Pos2::new(split_x, img_rect.max.y));
+            let right_rect = Rect::from_min_max(Pos2::new(split_x, img_rect.min.y), img_rect.max);
+
+            if left_rect.width() > 0.5 {
+                let uv_left = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(split, 1.0));
+                ui.painter()
+                    .image(orig_tex.id(), left_rect, uv_left, Color32::WHITE);
+            }
+            if right_rect.width() > 0.5 {
+                let uv_right = Rect::from_min_max(Pos2::new(split, 0.0), Pos2::new(1.0, 1.0));
+                ui.painter()
+                    .image(diet_tex.id(), right_rect, uv_right, Color32::WHITE);
+            }
+
+            // Vertical curtain line and circular drag handle
+            ui.painter().line_segment(
+                [
+                    Pos2::new(split_x, img_rect.top()),
+                    Pos2::new(split_x, img_rect.bottom()),
+                ],
+                Stroke::new(2.0_f32, Color32::WHITE),
+            );
+            let handle_c = Pos2::new(split_x, img_rect.center().y);
+            ui.painter().circle_filled(handle_c, 13.0, accent_a);
+            ui.painter()
+                .circle_stroke(handle_c, 13.0, Stroke::new(1.8_f32, Color32::WHITE));
+            ui.painter().text(
+                handle_c,
+                Align2::CENTER_CENTER,
+                "◄►",
+                FontId::proportional(9.5),
+                Color32::WHITE,
+            );
+
+            // Corner Before / After labels
+            let tag_bg = Color32::from_rgba_unmultiplied(0x0D, 0x0F, 0x1E, 210);
+            let before_rect =
+                Rect::from_min_size(img_rect.min + Vec2::splat(8.0), Vec2::new(56.0, 20.0));
+            ui.painter()
+                .rect_filled(before_rect, CornerRadius::same(6), tag_bg);
+            ui.painter().text(
+                before_rect.center(),
+                Align2::CENTER_CENTER,
+                s.loupe_before,
+                FontId::proportional(10.0),
+                Color32::WHITE,
+            );
+            let after_rect = Rect::from_min_size(
+                Pos2::new(img_rect.right() - 68.0, img_rect.top() + 8.0),
+                Vec2::new(60.0, 20.0),
+            );
+            ui.painter()
+                .rect_filled(after_rect, CornerRadius::same(6), accent_a);
+            ui.painter().text(
+                after_rect.center(),
+                Align2::CENTER_CENTER,
+                s.loupe_after,
+                FontId::proportional(10.0),
+                Color32::WHITE,
+            );
+        } else if let Some(err) = &self.loupe.error {
+            ui.painter().text(
+                canvas_rect.center(),
+                Align2::CENTER_CENTER,
+                err,
+                FontId::proportional(12.0),
+                palette.danger,
+            );
+        } else {
+            ui.painter().text(
+                canvas_rect.center(),
+                Align2::CENTER_CENTER,
+                s.loupe_loading,
+                FontId::proportional(12.5),
+                palette.text_muted,
+            );
+        }
+
+        ui.add_space(6.0);
+
+        // Live byte delta bar
+        ui.horizontal(|ui| {
+            if let Some(prev) = &self.loupe.preview {
+                let delta_pct = if prev.orig_bytes > 0 {
+                    ((prev.diet_bytes as f64 - prev.orig_bytes as f64) / prev.orig_bytes as f64)
+                        * 100.0
+                } else {
+                    0.0
+                };
+                let delta_col = if prev.diet_bytes <= prev.orig_bytes {
+                    palette.success
+                } else {
+                    palette.warning
+                };
+                let delta_txt = format!(
+                    "{} -> {} ({delta_pct:+.1}%)",
+                    format_bytes(prev.orig_bytes),
+                    format_bytes(prev.diet_bytes),
+                );
+                ui.label(
+                    RichText::new(delta_txt)
+                        .monospace()
+                        .strong()
+                        .size(11.5)
+                        .color(delta_col),
+                );
+                ui.label(
+                    RichText::new(format!("· {}×{}", prev.width, prev.height))
+                        .monospace()
+                        .size(10.5)
+                        .color(palette.text_muted),
+                );
+            }
+            if self.loupe.loading {
+                ui.label(
+                    RichText::new(s.loupe_loading)
+                        .size(10.5)
+                        .color(palette.text_muted),
+                );
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // Controls card: format chips + max-dim chips + Q60..Q95 slider + EXIF strip + Start CTA
+        egui::Frame::new()
+            .fill(palette.card_bg)
+            .stroke(Stroke::new(1.0_f32, card_border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    for (fmt, lbl) in [
+                        (ImageDietFormat::Auto, s.img_fmt_auto),
+                        (ImageDietFormat::Jpeg, "JPEG"),
+                        (ImageDietFormat::WebP, "WebP"),
+                        (ImageDietFormat::Png, "PNG"),
+                    ] {
+                        if quiet_chip_button(
+                            ui,
+                            lbl,
+                            self.loupe.opts.format == fmt,
+                            accent_a,
+                            palette,
+                        ) {
+                            self.loupe.opts.format = fmt;
+                            opts_changed = true;
+                        }
+                    }
+                    ui.separator();
+                    for (dim, lbl) in [
+                        (ImageMaxDim::Original, s.img_dim_orig),
+                        (ImageMaxDim::Px2560, "2560"),
+                        (ImageMaxDim::Px1920, "1920"),
+                        (ImageMaxDim::Px1280, "1280"),
+                    ] {
+                        if quiet_chip_button(
+                            ui,
+                            lbl,
+                            self.loupe.opts.max_dim == dim,
+                            accent_a,
+                            palette,
+                        ) {
+                            self.loupe.opts.max_dim = dim;
+                            opts_changed = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    opts_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.loupe.opts.quality, 60..=95)
+                                .prefix("Q")
+                                .text(s.loupe_quality),
+                        )
+                        .changed();
+                    opts_changed |= ui
+                        .checkbox(&mut self.loupe.opts.strip_exif, s.img_strip_exif)
+                        .changed();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if gradient_cta_button(ui, s.img_start, accent_a, accent_b, 118.0, 28.0) {
+                            start_diet = true;
+                        }
+                    });
+                });
+            });
+
+        if opts_changed {
+            self.loupe.debounce_at = Some(Instant::now() + Duration::from_millis(120));
+            ctx.request_repaint_after(Duration::from_millis(130));
+        }
+        if start_diet {
+            let paths = self.loupe.paths.clone();
+            let opts = self.loupe.opts;
+            self.start_image_diet(paths, opts, ctx);
+        }
+        if close_loupe {
+            self.loupe.open = false;
         }
     }
 
     fn show_compress_settings_bar(
         &mut self,
+        ctx: &egui::Context,
         ui: &mut Ui,
         palette: &CleanroomPalette,
         accent_a: Color32,
@@ -3217,13 +4271,640 @@ impl FastArcApp {
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(14.0, 4.0);
+                    ui.spacing_mut().item_spacing = egui::vec2(10.0, 4.0);
+                    ui.label(
+                        RichText::new(s.clean_preset_label)
+                            .size(11.0)
+                            .strong()
+                            .color(palette.text_muted),
+                    );
+                    let clean_items = [
+                        (
+                            self.settings.clean_preset == CleanExcludePreset::None,
+                            s.clean_none,
+                        ),
+                        (
+                            self.settings.clean_preset == CleanExcludePreset::OsJunk,
+                            s.clean_os_junk,
+                        ),
+                        (
+                            self.settings.clean_preset == CleanExcludePreset::DevClean,
+                            s.clean_dev_clean,
+                        ),
+                    ];
+                    let clean_presets = [
+                        CleanExcludePreset::None,
+                        CleanExcludePreset::OsJunk,
+                        CleanExcludePreset::DevClean,
+                    ];
+                    let mut new_preset = None;
+                    segmented_pill(ui, palette, accent_a, &clean_items, |idx| {
+                        new_preset = Some(clean_presets[idx]);
+                    });
+                    if let Some(p) = new_preset
+                        && p != self.settings.clean_preset
+                    {
+                        self.settings.clean_preset = p;
+                        self.save_settings();
+                        self.overlay.sync_shared(&self.settings);
+                    }
+                    ui.separator();
                     ui.checkbox(&mut self.compress.skip_incompressible, s.opt_skip_incomp);
                     if is_mpch {
                         ui.checkbox(&mut self.compress.align_4k, s.opt_align_4k);
                     }
                 });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                    let mut exclude_changed = ui
+                        .checkbox(
+                            &mut self.settings.respect_gitignore,
+                            s.opt_respect_gitignore,
+                        )
+                        .changed();
+                    ui.separator();
+                    ui.label(
+                        RichText::new(s.custom_excludes_label)
+                            .size(11.0)
+                            .strong()
+                            .color(palette.text_muted),
+                    );
+                    let excl_w = (ui.available_width() - 4.0).max(120.0);
+                    exclude_changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.settings.custom_excludes)
+                                .hint_text(s.custom_excludes_hint)
+                                .desired_width(excl_w),
+                        )
+                        .changed();
+                    if exclude_changed {
+                        self.save_settings();
+                        self.overlay.sync_shared(&self.settings);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    ui.label(
+                        RichText::new(s.exclude_profile_label)
+                            .size(11.0)
+                            .strong()
+                            .color(palette.text_muted),
+                    );
+                    let mut profile_changed = false;
+                    for &profile in ExcludeProfile::ALL {
+                        let active = profile.is_active_in(&self.settings.custom_excludes);
+                        if quiet_chip_button(ui, profile.label(s), active, accent_a, palette) {
+                            self.settings.custom_excludes =
+                                profile.toggle_in(&self.settings.custom_excludes);
+                            profile_changed = true;
+                        }
+                    }
+                    if profile_changed {
+                        self.save_settings();
+                        self.overlay.sync_shared(&self.settings);
+                    }
+                    if let Some(summary) = &self.exclude_dry_run {
+                        let (fg, bg) = if summary.excluded_files > 0 {
+                            (palette.warning, palette.warning_bg)
+                        } else {
+                            (palette.text_muted, palette.neutral_badge_bg)
+                        };
+                        let pill_txt = fmt_exclude_dry_run(
+                            self.active_lang,
+                            summary.excluded_files,
+                            &format_bytes(summary.excluded_bytes),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let tip = if summary.sample_excluded.is_empty() {
+                                pill_txt.clone()
+                            } else {
+                                summary.sample_excluded.join("\n")
+                            };
+                            egui::Frame::new()
+                                .fill(bg)
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(pill_txt).size(10.5).color(fg));
+                                })
+                                .response
+                                .on_hover_text(tip);
+                        });
+                    }
+                });
+                self.maybe_refresh_exclude_dry_run(ctx);
             });
+    }
+
+    fn show_diff_contents(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        palette: &CleanroomPalette,
+        accent_a: Color32,
+    ) {
+        let s = tr(self.active_lang);
+        let mut extract_changed_clicked = false;
+        let mut export_patch_clicked = false;
+        let has_changed_entries = self
+            .diff_report
+            .as_ref()
+            .is_some_and(|r| r.added > 0 || r.modified > 0);
+        let pair_label = match &self.diff_pair {
+            Some((a, b)) => format!("{}  ↔  {}", file_name_display(a), file_name_display(b)),
+            None => s.diff_title.to_owned(),
+        };
+        ui.add(
+            egui::Label::new(
+                RichText::new(&pair_label)
+                    .strong()
+                    .size(13.0)
+                    .color(palette.text_primary),
+            )
+            .truncate(),
+        )
+        .on_hover_text(pair_label);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            if has_changed_entries
+                && quiet_chip_button(ui, s.diff_extract_changed, true, palette.success, palette)
+            {
+                extract_changed_clicked = true;
+            }
+            if has_changed_entries
+                && quiet_chip_button(ui, s.diff_patch_btn, false, accent_a, palette)
+            {
+                export_patch_clicked = true;
+            }
+            if quiet_chip_button(ui, s.diff_open_pair, false, accent_a, palette) {
+                self.prompt_diff_pair(ctx);
+            }
+            if quiet_chip_button(ui, s.diff_back, false, accent_a, palette) {
+                self.mode = if self.diff_return_mode == AppMode::Diff {
+                    AppMode::Compress
+                } else {
+                    self.diff_return_mode
+                };
+            }
+        });
+
+        if export_patch_clicked {
+            self.export_diff_patch(ctx);
+        }
+        if extract_changed_clicked {
+            self.extract_diff_changed(ctx);
+        }
+
+        ui.add_space(6.0);
+        if self.diff_loading {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new(s.diff_loading)
+                        .size(13.0)
+                        .color(palette.text_muted),
+                );
+            });
+            return;
+        }
+        let Some(report) = self.diff_report.as_ref() else {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new(s.diff_empty)
+                        .size(13.0)
+                        .color(palette.text_muted),
+                );
+            });
+            return;
+        };
+
+        // Summary pills, clickable status filter bar, and compact path search (`/`)
+        let no_text_focus = !ctx.wants_keyboard_input();
+        if no_text_focus && ctx.input(|i| i.key_pressed(egui::Key::Slash)) {
+            self.diff_focus_search = true;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            let total = report.entries.len();
+            let filters = [
+                (DiffFilter::All, format!("{} {total}", s.cat_all), accent_a),
+                (
+                    DiffFilter::Added,
+                    format!("+{} {}", report.added, s.diff_added),
+                    palette.success,
+                ),
+                (
+                    DiffFilter::Removed,
+                    format!("-{} {}", report.removed, s.diff_removed),
+                    palette.danger,
+                ),
+                (
+                    DiffFilter::Modified,
+                    format!("~{} {}", report.modified, s.diff_modified),
+                    palette.warning,
+                ),
+                (
+                    DiffFilter::Unchanged,
+                    format!("={} {}", report.unchanged, s.diff_unchanged),
+                    palette.text_muted,
+                ),
+            ];
+            for (kind, lbl, col) in filters {
+                if quiet_chip_button(ui, &lbl, self.diff_filter == kind, col, palette) {
+                    self.diff_filter = kind;
+                }
+            }
+            let search_resp = ui.add(
+                egui::TextEdit::singleline(&mut self.diff_search)
+                    .hint_text(s.diff_search_hint)
+                    .desired_width(146.0),
+            );
+            if self.diff_focus_search {
+                search_resp.request_focus();
+                self.diff_focus_search = false;
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let search_lower = self.diff_search.trim().to_ascii_lowercase();
+        let visible: Vec<_> = report
+            .entries
+            .iter()
+            .filter(|e| match self.diff_filter {
+                DiffFilter::All => true,
+                DiffFilter::Added => e.status == DiffStatus::Added,
+                DiffFilter::Removed => e.status == DiffStatus::Removed,
+                DiffFilter::Modified => e.status == DiffStatus::Modified,
+                DiffFilter::Unchanged => e.status == DiffStatus::Unchanged,
+            })
+            .filter(|e| {
+                search_lower.is_empty() || e.path.to_ascii_lowercase().contains(&search_lower)
+            })
+            .cloned()
+            .collect();
+
+        if no_text_focus && !visible.is_empty() {
+            let down = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown));
+            let up = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
+            if down || up {
+                let cur_idx = self
+                    .diff_selected_path
+                    .as_deref()
+                    .and_then(|sel| visible.iter().position(|e| e.path == sel));
+                let next_idx = if down {
+                    cur_idx.map_or(0, |i| (i + 1) % visible.len())
+                } else {
+                    cur_idx.map_or(visible.len() - 1, |i| {
+                        if i == 0 { visible.len() - 1 } else { i - 1 }
+                    })
+                };
+                let next_path = visible[next_idx].path.clone();
+                self.request_diff_entry_text(next_path, ctx);
+            }
+        }
+
+        if visible.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new(s.diff_empty)
+                        .size(12.5)
+                        .color(palette.text_muted),
+                );
+            });
+            return;
+        }
+
+        let has_drawer = self.diff_selected_path.is_some();
+        let avail_h = ui.available_height().max(180.0);
+        let list_h = if has_drawer {
+            (avail_h * 0.44).max(110.0)
+        } else {
+            (avail_h - 24.0).max(110.0)
+        };
+        let mut clicked_path: Option<String> = None;
+        let selected_ref = self.diff_selected_path.as_deref();
+
+        ui.allocate_ui(Vec2::new(ui.available_width(), list_h), |ui| {
+            ScrollArea::vertical()
+                .id_salt("archive_diff_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (idx, entry) in visible.into_iter().enumerate() {
+                        let is_selected = selected_ref == Some(entry.path.as_str());
+                        let (badge, fg, row_tint) = match entry.status {
+                            DiffStatus::Added => ("+", palette.success, palette.success_bg),
+                            DiffStatus::Removed => ("-", palette.danger, palette.danger_bg),
+                            DiffStatus::Modified => ("~", palette.warning, palette.warning_bg),
+                            DiffStatus::Unchanged => (
+                                "=",
+                                palette.text_muted,
+                                if idx.is_multiple_of(2) {
+                                    palette.row_bg
+                                } else {
+                                    palette.row_stripe
+                                },
+                            ),
+                        };
+                        let size_txt = match (entry.size_a, entry.size_b) {
+                            (None, Some(b)) => format!("—  →  {}", format_bytes(b)),
+                            (Some(a), None) => format!("{}  →  —", format_bytes(a)),
+                            (Some(a), Some(b)) if a != b => {
+                                format!("{}  →  {}", format_bytes(a), format_bytes(b))
+                            }
+                            (Some(a), Some(_)) => format_bytes(a),
+                            (None, None) => "-".to_owned(),
+                        };
+                        let row_stroke = if is_selected {
+                            Stroke::new(1.3_f32, accent_a)
+                        } else {
+                            Stroke::NONE
+                        };
+                        let frame_resp = egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(
+                                row_tint.r(),
+                                row_tint.g(),
+                                row_tint.b(),
+                                if is_selected {
+                                    240
+                                } else if entry.status == DiffStatus::Unchanged {
+                                    150
+                                } else {
+                                    200
+                                },
+                            ))
+                            .stroke(row_stroke)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(badge)
+                                            .monospace()
+                                            .strong()
+                                            .size(12.5)
+                                            .color(fg),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&entry.path)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(
+                                                    if entry.status == DiffStatus::Unchanged
+                                                        && !is_selected
+                                                    {
+                                                        palette.text_muted
+                                                    } else {
+                                                        palette.text_primary
+                                                    },
+                                                ),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(size_txt)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(fg),
+                                            );
+                                        },
+                                    );
+                                });
+                            });
+                        let click_resp = ui
+                            .interact(
+                                frame_resp.response.rect,
+                                ui.id().with(("diff_row", idx, &entry.path)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if click_resp.clicked() {
+                            clicked_path = Some(entry.path);
+                        }
+                        ui.add_space(3.0);
+                    }
+                });
+        });
+
+        if let Some(path) = clicked_path {
+            self.request_diff_entry_text(path, ctx);
+        }
+
+        if let Some(sel_path) = self.diff_selected_path.clone() {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            let mut close_drawer = false;
+            let mut copy_unified = false;
+            let hunk_starts: Vec<usize> = self
+                .diff_text
+                .as_ref()
+                .filter(|d| !d.is_binary)
+                .map(|d| {
+                    d.lines
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, line)| {
+                            let is_changed = line.kind != TextDiffLineKind::Context;
+                            let prev_ctx =
+                                i == 0 || d.lines[i - 1].kind == TextDiffLineKind::Context;
+                            (is_changed && prev_ctx).then_some(i)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let drawer_bg = if self.theme == ThemeVariant::Dark {
+                Color32::from_rgb(0x0C, 0x0E, 0x1E)
+            } else {
+                Color32::from_rgb(0xF6, 0xF7, 0xFE)
+            };
+            let drawer_h = ui.available_height().max(96.0);
+            egui::Frame::new()
+                .fill(drawer_bg)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(ui.available_width(), drawer_h - 14.0));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&sel_path)
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(accent_a),
+                            )
+                            .truncate(),
+                        );
+                        if let Some(diff) = &self.diff_text
+                            && diff.truncated
+                        {
+                            ui.label(
+                                RichText::new(format!("· {}", s.diff_text_truncated))
+                                    .size(10.0)
+                                    .color(palette.warning),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×").size(13.0).color(palette.text_muted),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                close_drawer = true;
+                            }
+                            if self.diff_text.is_some()
+                                && quiet_chip_button(ui, s.diff_copy_btn, false, accent_a, palette)
+                            {
+                                copy_unified = true;
+                            }
+                            if !hunk_starts.is_empty() {
+                                if ui
+                                    .small_button("▼")
+                                    .on_hover_text(s.diff_hunk_next_tip)
+                                    .clicked()
+                                {
+                                    self.diff_hunk_idx =
+                                        (self.diff_hunk_idx + 1) % hunk_starts.len();
+                                    self.diff_scroll_to_hunk =
+                                        Some(hunk_starts[self.diff_hunk_idx]);
+                                }
+                                if ui
+                                    .small_button("▲")
+                                    .on_hover_text(s.diff_hunk_prev_tip)
+                                    .clicked()
+                                {
+                                    self.diff_hunk_idx = if self.diff_hunk_idx == 0 {
+                                        hunk_starts.len() - 1
+                                    } else {
+                                        self.diff_hunk_idx - 1
+                                    };
+                                    self.diff_scroll_to_hunk =
+                                        Some(hunk_starts[self.diff_hunk_idx]);
+                                }
+                                let shown_idx = (self.diff_hunk_idx % hunk_starts.len()) + 1;
+                                ui.label(
+                                    RichText::new(format!("{shown_idx}/{}", hunk_starts.len()))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(palette.text_muted),
+                                );
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    if self.diff_text_loading {
+                        ui.label(
+                            RichText::new(s.diff_text_loading)
+                                .size(11.5)
+                                .color(palette.text_muted),
+                        );
+                    } else if let Some(err) = &self.diff_text_error {
+                        ui.label(RichText::new(err).size(11.0).color(palette.danger));
+                    } else if let Some(diff) = &self.diff_text {
+                        if diff.is_binary {
+                            ui.label(
+                                RichText::new(s.diff_text_binary)
+                                    .size(11.5)
+                                    .color(palette.text_muted),
+                            );
+                        } else if diff.lines.is_empty() {
+                            ui.label(
+                                RichText::new(s.diff_text_empty)
+                                    .size(11.5)
+                                    .color(palette.text_muted),
+                            );
+                        } else {
+                            let added_bg = if self.theme == ThemeVariant::Dark {
+                                Color32::from_rgba_unmultiplied(0x16, 0xA3, 0x4A, 48)
+                            } else {
+                                Color32::from_rgba_unmultiplied(0x16, 0xA3, 0x4A, 32)
+                            };
+                            let removed_bg = if self.theme == ThemeVariant::Dark {
+                                Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 48)
+                            } else {
+                                Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 30)
+                            };
+                            let scroll_target = self.diff_scroll_to_hunk.take();
+                            ScrollArea::both()
+                                .id_salt("diff_text_drawer_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for (line_idx, line) in diff.lines.iter().enumerate() {
+                                        let (prefix, fg, bg) = match line.kind {
+                                            TextDiffLineKind::Added => {
+                                                ("+", palette.success, added_bg)
+                                            }
+                                            TextDiffLineKind::Removed => {
+                                                ("-", palette.danger, removed_bg)
+                                            }
+                                            TextDiffLineKind::Context => {
+                                                (" ", palette.text_muted, Color32::TRANSPARENT)
+                                            }
+                                        };
+                                        let old_no = line.old_line.map_or_else(
+                                            || "   ".to_owned(),
+                                            |n| format!("{n:>3}"),
+                                        );
+                                        let new_no = line.new_line.map_or_else(
+                                            || "   ".to_owned(),
+                                            |n| format!("{n:>3}"),
+                                        );
+                                        let rendered =
+                                            format!("{old_no} {new_no} {prefix} {}", line.text);
+                                        let row_r = ui.available_width();
+                                        let row_resp = egui::Frame::new()
+                                            .fill(bg)
+                                            .inner_margin(egui::Margin::symmetric(6, 1))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(row_r.max(200.0));
+                                                ui.label(
+                                                    RichText::new(rendered)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(fg),
+                                                );
+                                            });
+                                        if scroll_target == Some(line_idx) {
+                                            row_resp
+                                                .response
+                                                .scroll_to_me(Some(egui::Align::Center));
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                });
+            if copy_unified && let Some(diff) = &self.diff_text {
+                ctx.copy_text(format_unified_text_diff(diff));
+                self.toasts.push(ToastKind::Success, s.diff_copy_toast);
+            }
+            if close_drawer {
+                self.clear_diff_text_state();
+            }
+        } else {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(s.diff_text_hint)
+                    .size(10.5)
+                    .color(palette.text_muted),
+            );
+        }
     }
 
     fn show_action_capsule(&mut self, ctx: &egui::Context, palette: &CleanroomPalette) {
@@ -3465,6 +5146,30 @@ impl FastArcApp {
                                 },
                             );
                         }
+                        AppMode::Diff => {
+                            if quiet_chip_button(ui, s.diff_open_pair, false, accent_a, palette) {
+                                self.prompt_diff_pair(ctx);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if gradient_cta_button(
+                                        ui,
+                                        s.diff_back,
+                                        accent_a,
+                                        accent_b,
+                                        124.0,
+                                        34.0,
+                                    ) {
+                                        self.mode = if self.diff_return_mode == AppMode::Diff {
+                                            AppMode::Compress
+                                        } else {
+                                            self.diff_return_mode
+                                        };
+                                    }
+                                },
+                            );
+                        }
                     }
                 });
             });
@@ -3600,6 +5305,11 @@ impl FastArcApp {
                     work_area,
                     is_fullscreen,
                 } => {
+                    if self.is_main_window_visible() {
+                        self.overlay.hide();
+                        self.overlay.close_viewport_if_needed(ctx);
+                        continue;
+                    }
                     self.overlay.update_selection(
                         paths.clone(),
                         anchor,
@@ -3607,18 +5317,6 @@ impl FastArcApp {
                         is_fullscreen,
                         &self.settings,
                     );
-                    if self.overlay.visible
-                        && !self.overlay.is_ad_stage_active()
-                        && self
-                            .settings
-                            .is_ad_cooldown_ready(now_unix_secs(), DEFAULT_AD_COOLDOWN_SECS)
-                    {
-                        self.settings.last_ad_shown_unix_secs = now_unix_secs();
-                        self.save_settings();
-                        let content = self.build_sponsor_ad_content();
-                        self.overlay
-                            .trigger_ad_stage(content, AD_SHOW_DURATION_SECS);
-                    }
                     if self.overlay.visible
                         && self.settings.dup_check
                         && paths.len() == 2
@@ -4030,6 +5728,7 @@ impl FastArcApp {
                 }
                 OverlayAction::ExtractFolder(archive) => {
                     self.overlay.hide();
+                    self.restore_main_window(ctx);
                     let parent = archive.parent().map(PathBuf::from).unwrap_or_default();
                     let stem = archive
                         .file_stem()
@@ -4040,6 +5739,7 @@ impl FastArcApp {
                 }
                 OverlayAction::ExtractHere(archive) => {
                     self.overlay.hide();
+                    self.restore_main_window(ctx);
                     let parent = archive.parent().map(PathBuf::from).unwrap_or_default();
                     self.run_overlay_extract(archive, parent, ctx);
                 }
@@ -4049,8 +5749,24 @@ impl FastArcApp {
                     self.pending_archive_action = Some(PendingArchiveAction::Verify);
                     self.open_archive_path(archive, None, ctx);
                 }
+                OverlayAction::DiffArchives(a, b) => {
+                    self.overlay.hide();
+                    self.restore_main_window(ctx);
+                    self.start_diff_archives(a, b, ctx);
+                }
+                OverlayAction::OptimizeImages { paths, opts } => {
+                    self.overlay.hide();
+                    self.restore_main_window(ctx);
+                    self.start_image_diet(paths, opts, ctx);
+                }
+                OverlayAction::SetCleanPreset(preset) => {
+                    self.settings.clean_preset = preset;
+                    self.save_settings();
+                    self.overlay.sync_shared(&self.settings);
+                }
                 OverlayAction::CompressWithConfig { paths, config } => {
                     self.overlay.hide();
+                    self.restore_main_window(ctx);
                     self.run_overlay_compress_cfg(paths, config, ctx);
                 }
                 OverlayAction::OpenCompressInMain { paths, config } => {
@@ -4124,6 +5840,7 @@ impl FastArcApp {
                     self.pocket_popover_open = false;
                     self.persist_pocket();
                     self.overlay.hide();
+                    self.restore_main_window(ctx);
                     if !items.is_empty() {
                         let dest_dir = items[0]
                             .parent()
@@ -4180,6 +5897,7 @@ impl FastArcApp {
     fn run_overlay_extract(&mut self, archive: PathBuf, out_dir: PathBuf, ctx: &egui::Context) {
         let s = tr(self.active_lang);
         if self.active_job.is_some() {
+            app_log::log_line("WARN", "run_overlay_extract ignored: active job running");
             self.toasts
                 .push(ToastKind::Warning, s.toast_wait_active_job);
             return;
@@ -4196,9 +5914,33 @@ impl FastArcApp {
             files_total: None,
             current_entry: String::new(),
         });
-        let opts = ExtractOptions::default();
-        self.worker
-            .extract(archive, out_dir, opts, cancel, ctx.clone());
+        app_log::log_line(
+            "INFO",
+            &format!(
+                "job start extract: {} -> {}",
+                archive.display(),
+                out_dir.display()
+            ),
+        );
+        let smart_parent = self
+            .settings
+            .smart_extract
+            .then(|| archive.parent().map(PathBuf::from))
+            .flatten();
+        let trash_source = self.settings.trash_after_extract;
+        let opts = ExtractOptions {
+            smart_extract: self.settings.smart_extract,
+            ..ExtractOptions::default()
+        };
+        self.worker.extract(
+            archive,
+            out_dir,
+            smart_parent,
+            trash_source,
+            opts,
+            cancel,
+            ctx.clone(),
+        );
     }
 
     fn run_overlay_compress_cfg(
@@ -4207,7 +5949,18 @@ impl FastArcApp {
         config: QuickCompressConfig,
         ctx: &egui::Context,
     ) {
-        if self.active_job.is_some() || paths.is_empty() {
+        if self.active_job.is_some() {
+            app_log::log_line(
+                "WARN",
+                "run_overlay_compress_cfg ignored: active job running",
+            );
+            self.toasts.push(
+                ToastKind::Warning,
+                tr(self.active_lang).toast_wait_active_job,
+            );
+            return;
+        }
+        if paths.is_empty() {
             return;
         }
         let first = &paths[0];
@@ -4232,8 +5985,21 @@ impl FastArcApp {
             files_total: Some(paths.len() as u64),
             current_entry: String::new(),
         });
+        app_log::log_line(
+            "INFO",
+            &format!(
+                "job start quick_compress: {} items -> {}",
+                paths.len(),
+                output.display()
+            ),
+        );
         let threads = (self.compress.threads_pref > 0).then_some(self.compress.threads_pref);
-        let opts = config.to_compress_options(threads);
+        let opts = config.to_compress_options(
+            threads,
+            self.settings.clean_preset,
+            self.settings.respect_gitignore,
+            parse_custom_excludes(&self.settings.custom_excludes),
+        );
         self.worker
             .compress(paths, output, opts, cancel, ctx.clone());
     }
@@ -4244,7 +6010,15 @@ impl FastArcApp {
         preset: CompressPreset,
         ctx: &egui::Context,
     ) {
-        if self.active_job.is_some() || paths.is_empty() {
+        if self.active_job.is_some() {
+            app_log::log_line("WARN", "run_overlay_compress ignored: active job running");
+            self.toasts.push(
+                ToastKind::Warning,
+                tr(self.active_lang).toast_wait_active_job,
+            );
+            return;
+        }
+        if paths.is_empty() {
             return;
         }
         let first = &paths[0];
@@ -4265,7 +6039,15 @@ impl FastArcApp {
         preset: CompressPreset,
         ctx: &egui::Context,
     ) {
-        if self.active_job.is_some() || paths.is_empty() {
+        if self.active_job.is_some() {
+            app_log::log_line("WARN", "run_compress_to_output ignored: active job running");
+            self.toasts.push(
+                ToastKind::Warning,
+                tr(self.active_lang).toast_wait_active_job,
+            );
+            return;
+        }
+        if paths.is_empty() {
             return;
         }
         let cancel = CancelToken::new();
@@ -4281,7 +6063,21 @@ impl FastArcApp {
             files_total: Some(paths.len() as u64),
             current_entry: String::new(),
         });
-        let opts = self.compress.build_options(preset, None);
+        app_log::log_line(
+            "INFO",
+            &format!(
+                "job start compress_to_output: {} items -> {}",
+                paths.len(),
+                output.display()
+            ),
+        );
+        let opts = self.compress.build_options(
+            preset,
+            self.settings.clean_preset,
+            self.settings.respect_gitignore,
+            parse_custom_excludes(&self.settings.custom_excludes),
+            None,
+        );
         self.worker
             .compress(paths, output, opts, cancel, ctx.clone());
     }
@@ -4369,6 +6165,9 @@ impl eframe::App for FastArcApp {
         if let Some(path) = self.pending_open.take() {
             self.open_archive_path(path, None, ctx);
         }
+        if let Some((a, b)) = self.pending_diff.take() {
+            self.start_diff_archives(a, b, ctx);
+        }
         if let Some(cmd) = self.pending_ctx_cmd.take() {
             self.handle_context_command(cmd, ctx);
         }
@@ -4378,6 +6177,11 @@ impl eframe::App for FastArcApp {
         self.drain_feed_results();
         self.drain_worker_events(ctx);
 
+        if self.is_main_window_visible() && self.overlay.visible {
+            self.overlay.hide();
+        }
+        self.overlay.close_viewport_if_needed(ctx);
+
         // Zero-CPU tray sleep: when parked with no overlay/job pending, skip all physics,
         // hidden OpenGL UI painting, and repaint timers. The assistant thread calls
         // `ctx.request_repaint()` immediately on Explorer selection, tray click, or IPC.
@@ -4385,6 +6189,7 @@ impl eframe::App for FastArcApp {
             && !self.overlay.visible
             && self.active_job.is_none()
             && self.pending_open.is_none()
+            && self.pending_diff.is_none()
             && self.pending_ctx_cmd.is_none()
             && !self.tray_minimize_pending
         {
@@ -4891,6 +6696,17 @@ fn password_strength(
     }
 }
 
+#[must_use]
+const fn should_start_main_ad(
+    demo_mode: bool,
+    suppressed_mode: bool,
+    cli_theme_override: bool,
+    online_feed_enabled: bool,
+    cooldown_ready: bool,
+) -> bool {
+    !demo_mode && !suppressed_mode && !cli_theme_override && online_feed_enabled && cooldown_ready
+}
+
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4955,5 +6771,20 @@ const fn cipher_display_name(cipher: CipherId, lang: UiLanguage) -> &'static str
         CipherId::XChaCha20Poly1305 => "XChaCha20-Poly1305",
         CipherId::WinZipAes256 => "WinZip AES-256",
         CipherId::SevenZAes256 => "7z AES-256",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_start_main_ad;
+
+    #[test]
+    fn main_ad_requires_online_feed_and_no_suppression() {
+        assert!(should_start_main_ad(false, false, false, true, true));
+        assert!(!should_start_main_ad(false, false, false, false, true));
+        assert!(!should_start_main_ad(false, false, false, true, false));
+        assert!(!should_start_main_ad(true, false, false, true, true));
+        assert!(!should_start_main_ad(false, true, false, true, true));
+        assert!(!should_start_main_ad(false, false, true, true, true));
     }
 }

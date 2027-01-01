@@ -24,3 +24,6 @@ Thumbs.db
 *.msixbundle
 *.pfx
 *.cer
+
+# Local analysis index
+/.xray

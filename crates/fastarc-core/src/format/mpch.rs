@@ -22,9 +22,9 @@ use crate::codec;
 use crate::crypto::{self, MPCH_CRYPTO_HEADER_LEN, MpchAead, MpchCryptoParams, MpchKeys};
 use crate::error::{FastArcError, Result};
 use crate::io_util::{
-    DirCache, PositionalRead, adaptive_small_file_threads, build_filter_set, collect_inputs,
-    is_likely_incompressible, matches_filter, run_in_pool, sanitize_archive_path, set_handle_mtime,
-    write_file_with_mtime,
+    DirCache, PositionalRead, adaptive_small_file_threads, build_filter_set,
+    collect_inputs_with_rules, is_likely_incompressible, matches_filter, run_in_pool,
+    sanitize_archive_path, set_handle_mtime, write_file_with_mtime,
 };
 use crate::types::{
     ArchiveInfo, CancelToken, CipherId, CodecId, CompressOptions, DecryptCredentials, EntryMeta,
@@ -227,7 +227,12 @@ pub fn compress_mpch(
 ) -> Result<OperationStats> {
     let started = Instant::now();
     let crypto_ctx = prepare_encrypt_context(opts)?;
-    let items = collect_inputs(inputs)?;
+    let items = collect_inputs_with_rules(
+        inputs,
+        opts.clean_preset,
+        opts.respect_gitignore,
+        &opts.custom_excludes,
+    )?;
     let requested_codec = opts.codec.unwrap_or(CodecId::Zstd);
     let chunk_size = opts.resolved_chunk_size();
     let solid_threshold = (chunk_size as u64 / 2).max(SOLID_FILE_THRESHOLD);
@@ -722,11 +727,8 @@ pub fn info_mpch(archive_path: &Path) -> Result<ArchiveInfo> {
         total_uncompressed += b.uncompressed_len;
         total_compressed += b.compressed_len;
     }
-    let ratio_pct = if total_uncompressed > 0 {
-        (file_size as f64 / total_uncompressed as f64) * 100.0
-    } else {
-        100.0
-    };
+    let ratio_pct =
+        crate::types::compute_archive_ratio_pct(total_uncompressed, total_compressed, file_size);
     let mut codec_counts: Vec<(CodecId, usize)> = codec_map.into_iter().collect();
     codec_counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     Ok(ArchiveInfo {
@@ -1669,4 +1671,40 @@ fn hex_short(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::NoopProgress;
+
+    #[test]
+    fn info_mpch_uses_payload_ratio_for_tiny_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("tiny.txt");
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz!\n";
+        assert_eq!(payload.len(), 38);
+        fs::write(&src, payload)?;
+
+        let archive = dir.path().join("tiny.mpch");
+        let opts = CompressOptions::default();
+        let cancel = CancelToken::new();
+        compress_mpch(
+            std::slice::from_ref(&src),
+            &archive,
+            &opts,
+            &NoopProgress,
+            &cancel,
+        )?;
+
+        let info = info_mpch(&archive)?;
+        assert_eq!(info.total_uncompressed, 38);
+        assert!(info.file_size > 4000);
+        assert!(
+            (info.ratio_pct - 100.0).abs() < 1.0,
+            "got ratio_pct={}",
+            info.ratio_pct
+        );
+        Ok(())
+    }
 }

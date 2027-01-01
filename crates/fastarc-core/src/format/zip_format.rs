@@ -16,8 +16,8 @@ use crate::crypto;
 use crate::error::{FastArcError, Result};
 use crate::io_util::{
     DirCache, PositionalRead, SourceItem, adaptive_small_file_threads, build_filter_set,
-    collect_inputs, decode_zip_name, is_likely_incompressible, matches_filter, run_in_pool,
-    sanitize_archive_path, set_handle_mtime, write_file_with_mtime,
+    collect_inputs_with_rules, decode_zip_name, is_likely_incompressible, matches_filter,
+    run_in_pool, sanitize_archive_path, set_handle_mtime, write_file_with_mtime,
 };
 use crate::types::{
     CancelToken, CipherId, CodecId, CompressOptions, DecryptCredentials, EntryMeta, ExtractOptions,
@@ -105,7 +105,12 @@ pub fn compress_zip(
     cancel: &CancelToken,
 ) -> Result<OperationStats> {
     let started = Instant::now();
-    let items = collect_inputs(inputs)?;
+    let items = collect_inputs_with_rules(
+        inputs,
+        opts.clean_preset,
+        opts.respect_gitignore,
+        &opts.custom_excludes,
+    )?;
     let requested_codec = opts.codec.unwrap_or(CodecId::Deflate);
     let requested_method = requested_codec.zip_method().ok_or_else(|| {
         FastArcError::UnsupportedCodec(format!(
