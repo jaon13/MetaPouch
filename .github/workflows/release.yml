@@ -428,19 +428,35 @@ jobs:
   publish-store:
     name: Submit MSIX to Microsoft Store
     needs: [prepare, build-windows]
-    if: ${{ (github.event_name != 'workflow_dispatch' || inputs.publish_store) && vars.MSSTORE_APP_ID != '' && secrets.MSSTORE_CLIENT_SECRET != '' }}
+    if: ${{ (github.event_name != 'workflow_dispatch' || inputs.publish_store) && vars.MSSTORE_APP_ID != '' }}
     runs-on: windows-latest
     steps:
+      - name: Check Partner Center credentials
+        id: check
+        env:
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:MSSTORE_CLIENT_SECRET)) {
+            Write-Host "NOTICE: MSSTORE_CLIENT_SECRET secret is not configured; skipping Microsoft Store submission."
+            "ready=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "ready=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
       - name: Download MSIX artifact
+        if: steps.check.outputs.ready == 'true'
         uses: actions/download-artifact@v4
         with:
           name: metapouch-windows-msix
           path: dist
 
       - name: Setup Microsoft Store CLI
+        if: steps.check.outputs.ready == 'true'
         uses: microsoft/setup-msstore-cli@v1
 
       - name: Configure Partner Center credentials
+        if: steps.check.outputs.ready == 'true'
         shell: pwsh
         run: |
           msstore reconfigure `
@@ -450,6 +466,7 @@ jobs:
             --clientSecret "${{ secrets.MSSTORE_CLIENT_SECRET }}"
 
       - name: Publish MSIX to Microsoft Store
+        if: steps.check.outputs.ready == 'true'
         shell: pwsh
         run: |
           $msix = Get-ChildItem dist/*.msix | Select-Object -First 1
