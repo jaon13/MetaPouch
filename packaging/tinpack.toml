@@ -1,7 +1,7 @@
 [app]
 id = "jaon13.MetaPouch"
 name = "Meta-Pouch"
-version = "0.1.0"
+version = "0.1.1"
 publisher = "Kim Jae-eon"
 description_ko = "매타피(Metapy)와 함께하는 초고속 순수 Rust 멀티코어 압축·암호화 유틸리티"
 description_en = "Fast pure-Rust multi-core archive compression and encryption workbench with Metapy"

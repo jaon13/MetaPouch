@@ -1,6 +1,6 @@
 name: meta-pouch
 base: core24
-version: '0.1.0'
+version: '0.1.1'
 title: Meta-Pouch
 summary: Fast, local-first archive manager and encryptor
 description: |
@@ -39,7 +39,7 @@ apps:
 parts:
   metapouch:
     plugin: dump
-    source: https://github.com/jaon13/MetaPouch-Public/releases/download/v0.1.0/Meta-Pouch-0.1.0-linux-x86_64.tar.gz
+    source: https://github.com/jaon13/MetaPouch-Public/releases/download/v0.1.1/Meta-Pouch-0.1.1-linux-x86_64.tar.gz
     source-type: tar
     stage-packages:
       - curl

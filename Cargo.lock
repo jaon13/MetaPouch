@@ -1266,7 +1266,7 @@ checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "fastarc-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "crc32fast",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "fastarc-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "fastarc-core",
@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "fastarc-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "fastarc-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "crc32fast",

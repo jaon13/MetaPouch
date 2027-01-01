@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "latest_version": "0.1.0",
+  "latest_version": "0.1.1",
   "store_url": "ms-windows-store://pdp/?productid=9N3NNPJR0C6P",
   "release_url": "https://github.com/jaon13/MetaPouch-Public/releases/latest",
   "ads": [
